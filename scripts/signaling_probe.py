@@ -118,7 +118,8 @@ def pair(bins, uri, role, private, shared):
     with lab() as start, socket.socket() as backend:
         node = start(bins, network, VIP_A if role == "a" else VIP_B, host, peer=uri,
                      private=private, p2p_only=True, online=True)
-        service = 42337
+        # Separate rounds also work while the previous loopback connection is in TIME_WAIT.
+        service = 42337 if private else 42338
         if role == "b":
             backend.bind((LO, service))
             backend.listen(1)
@@ -179,7 +180,7 @@ def main():
             result = pair(args.bins, public_endpoint(os.environ["M0_PUBLIC_PEER"]), args.role, private, shared)
         except (RuntimeError, OSError) as err:
             # CLI and sockets can carry identifying addresses; only emit a category.
-            result = dict(client_private=private, error=type(err).__name__)
+            result = dict(client_private=private, error=type(err).__name__, errno=getattr(err, "errno", None))
         print(json.dumps(result), flush=True)
         ok &= result.get("echo", False)
     if not ok:
