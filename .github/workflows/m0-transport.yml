@@ -19,10 +19,22 @@ jobs:
         with: {toolchain: '1.95.0'}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with: {workspaces: easytier-src}
+      - name: Install locked protobuf compiler
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'protoc.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'm0-protoc'
+          curl.exe -fsSLo $zip https://github.com/protocolbuffers/protobuf/releases/download/v31.1/protoc-31.1-win64.zip
+          if ((Get-FileHash $zip).Hash -ne '70381b116ab0d71cb6a5177d9b17c7c13415866603a0fd40d513dafe32d56c35') { throw 'protoc digest mismatch' }
+          Expand-Archive $zip -DestinationPath $dir
+          "$dir/bin" >> $env:GITHUB_PATH
+          "PROTOC=$dir/bin/protoc.exe" >> $env:GITHUB_ENV
+          "PROTOC_INCLUDE=$dir/include" >> $env:GITHUB_ENV
       - name: Build the pinned core and CLI
         working-directory: easytier-src
         shell: bash
         env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
           CARGO_PROFILE_RELEASE_LTO: 'false'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
         run: |
