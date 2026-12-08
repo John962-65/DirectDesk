@@ -25,8 +25,8 @@ def inspect(path, positive):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--official-control", action="store_true")
+    p.add_argument("--expect-packet", "--official-control", dest="expect_packet", action="store_true")
     p.add_argument("binaries", type=Path, nargs="+")
     args = p.parse_args()
     for binary in args.binaries:
-        inspect(binary, args.official_control)
+        inspect(binary, args.expect_packet)

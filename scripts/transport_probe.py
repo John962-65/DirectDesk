@@ -35,8 +35,10 @@ def receive(sock, size):
     return bytes(data)
 
 
-def probe(sender, proto, backend, allowed):
+def probe(sender, proto, backend, allowed, previous_port=None):
     local_port = free_port()
+    while local_port == previous_port:
+        local_port = free_port()
     bind = f"{LO}:{local_port}"
     dst = f"{VIP_B}:{backend.getsockname()[1]}"
     sender.cli("port-forward", "add", proto, bind, dst, mutate=True)
@@ -88,8 +90,8 @@ def main(binary_dir):
         b.cli("whitelist", "set-tcp", str(tcp.getsockname()[1]), mutate=True)
         b.cli("whitelist", "set-udp", str(udp.getsockname()[1]), mutate=True)
         acl(b, tcp.getsockname()[1], udp.getsockname()[1])
-        for _ in range(2):
-            probe(a, "tcp", tcp, True)
+        first_port = probe(a, "tcp", tcp, True)
+        probe(a, "tcp", tcp, True, previous_port=first_port)
         probe(a, "udp", udp, True)
         b.cli("whitelist", "set-tcp", "0", mutate=True)
         b.cli("whitelist", "set-udp", "0", mutate=True)

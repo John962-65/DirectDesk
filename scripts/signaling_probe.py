@@ -13,7 +13,7 @@ import time
 from urllib.parse import urlsplit
 
 from spike_node import LO, VIP_A, VIP_B, free_port, identity, lab, until
-from transport_probe import receive
+from transport_probe import probe, receive
 
 
 def connected(node):
@@ -42,6 +42,27 @@ def controls(bins):
                 print(json.dumps(dict(server_private=server_private, same_identity=same_identity,
                                       client_private=private, admitted=expected)), flush=True)
                 node.close()
+
+
+def relay_only_controls(bins):
+    with lab() as start, socket.socket() as backend:
+        network = identity()
+        relay = start(bins, network, "192.0.2.203", "m0-private-relay")
+        seed = next(s for s in relay.ready()["listeners"] if s.startswith("tcp://"))
+        backend.bind((LO, 0))
+        backend.listen(2)
+        offline = {"disable_p2p": True}
+        b = start(bins, network, VIP_B, "m0-receiver", peer=seed, extra_flags=offline)
+        b.cli("whitelist", "set-tcp", str(backend.getsockname()[1]), mutate=True)
+        for only_direct in (True, False):
+            a = start(bins, network, VIP_A, "m0-sender", peer=seed,
+                      p2p_only=only_direct, extra_flags=offline)
+            route = until("relay-only route", lambda: a.peer_named(b.hostname))
+            if not route["cost"].lower().startswith("relay"):
+                raise RuntimeError("fixture did not establish the relay-only topology")
+            probe(a, "tcp", backend, not only_direct)
+            print(json.dumps(dict(relay_only=True, p2p_only=only_direct, echo=not only_direct)))
+            a.close()
 
 
 def public_endpoint(uri):
@@ -169,7 +190,8 @@ def main():
     parser.add_argument("--role", choices=["a", "b"])
     args = parser.parse_args()
     if args.mode == "controls":
-        return controls(args.bins)
+        controls(args.bins)
+        return relay_only_controls(args.bins)
     private_dir = Path(os.environ["M0_PRIVATE_DIR"])
     if args.mode == "keys":
         return keys(private_dir, args.role)

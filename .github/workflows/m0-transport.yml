@@ -50,6 +50,19 @@ jobs:
             easytier-src/target/release/easytier-core.exe
             easytier-src/target/release/easytier-cli.exe
           if-no-files-found: error
+      - name: Build the feature-only control from the unchanged source
+        working-directory: easytier-src
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+        run: |
+          git apply --reverse ../patches/easytier-2.6.4-zero-npcap.patch
+          git diff --exit-code
+          cargo build --locked --release -p easytier --no-default-features --features smoltcp,socks5,kcp,quic,websocket,aes-gcm --bin easytier-core
+          python -m pip install --disable-pip-version-check pefile==2024.8.26
+          python ../scripts/pe_imports.py --expect-packet target/release/easytier-core.exe
   verify:
     needs: build
     runs-on: windows-2022
