@@ -1,0 +1,113 @@
+name: M0 RustDesk baseline
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  bridge:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with: {submodules: recursive, persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with: {toolchain: '1.75.0', components: rustfmt}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with: {workspaces: upstream/rustdesk, shared-key: frb-1.80.1}
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with: {channel: stable, flutter-version: '3.22.3', cache: true}
+      - name: Generate the release's native bridge with upstream's locked generator
+        working-directory: upstream/rustdesk
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -yqq install libclang-dev libgtk-3-dev
+          cargo install --locked cargo-expand --version 1.0.95
+          cargo install --locked flutter_rust_bridge_codegen --features uuid --version 1.80.1
+          sed -i 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          (cd flutter && flutter pub get --enforce-lockfile)
+          flutter_rust_bridge_codegen --rust-input src/flutter_ffi.rs --dart-output flutter/lib/generated_bridge.dart --c-output flutter/macos/Runner/bridge_generated.h
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: baseline-bridge
+          if-no-files-found: error
+          path: |
+            upstream/rustdesk/src/bridge_generated*.rs
+            upstream/rustdesk/flutter/lib/generated_bridge*.dart
+            upstream/rustdesk/flutter/macos/Runner/bridge_generated.h
+  desktop:
+    needs: bridge
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2022, triplet: x64-windows-static, rust: '1.75.0'}
+          - {os: ubuntu-22.04, triplet: x64-linux, rust: '1.75.0'}
+          - {os: macos-26-intel, triplet: x64-osx, rust: '1.81.0'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with: {submodules: recursive, persist-credentials: false}
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: microsoft/vcpkg
+          ref: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          path: vcpkg
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: baseline-bridge, path: upstream/rustdesk}
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with: {toolchain: '${{ matrix.rust }}'}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with: {workspaces: upstream/rustdesk}
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with: {channel: stable, flutter-version: '3.24.5', cache: true}
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get install -yqq clang cmake ninja-build nasm libclang-dev libgtk-3-dev libasound2-dev libpulse-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xtest0-dev libxdo-dev libxfixes-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev libva-dev libvdpau-dev libwayland-dev wayland-protocols
+      - name: macOS NASM 2.16.03
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSLO https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          echo '0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip' | shasum -a 256 -c -
+          unzip -qo nasm-2.16.03-macosx.zip
+          echo "$PWD/nasm-2.16.03" >> "$GITHUB_PATH"
+      - name: Windows Flutter engine from the locked upstream release recipe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          curl.exe -fsSLo engine.zip https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip
+          if ((Get-FileHash engine.zip).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'Engine digest mismatch' }
+          Expand-Archive engine.zip -DestinationPath engine
+          Copy-Item engine/* "$env:FLUTTER_ROOT/bin/cache/artifacts/engine/windows-x64-release/" -Force -Recurse
+      - name: Apply upstream Flutter SDK patch
+        shell: bash
+        run: |
+          patch="$PWD/upstream/rustdesk/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          root="$(dirname "$(dirname "$(which flutter)")")"
+          git -C "$root" apply --reverse --check "$patch" 2>/dev/null || git -C "$root" apply "$patch"
+      - name: Cache installed codec libraries
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        id: codecs
+        with:
+          path: vcpkg/installed
+          key: codecs-${{ matrix.os }}-${{ matrix.triplet }}-9e593bb-${{ hashFiles('upstream/rustdesk/res/vcpkg/**','upstream/rustdesk/vcpkg.json') }}
+      - name: Build software codec libraries
+        if: steps.codecs.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          TRIPLET: ${{ matrix.triplet }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          else
+            ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          fi
+          vcpkg/vcpkg install --classic --overlay-ports="$PWD/upstream/rustdesk/res/vcpkg" --triplet "$TRIPLET" aom libyuv libvpx opus
+      - name: Build and inspect the desktop bundle
+        env:
+          VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+          CARGO_INCREMENTAL: '0'
+        run: python scripts/baseline_build.py

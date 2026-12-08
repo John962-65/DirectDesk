@@ -28,7 +28,7 @@ jobs:
         run: |
           git apply --check ../patches/easytier-2.6.4-zero-npcap.patch
           git apply ../patches/easytier-2.6.4-zero-npcap.patch
-          features=smoltcp,kcp,quic,websocket,aes-gcm
+          features=smoltcp,socks5,kcp,quic,websocket,aes-gcm
           cargo tree --locked -p easytier --no-default-features --features "$features" -i pnet_datalink
           cargo build --locked --release -p easytier --no-default-features --features "$features" --bin easytier-core --bin easytier-cli
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
