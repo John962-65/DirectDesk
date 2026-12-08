@@ -89,7 +89,7 @@ jobs:
           root="$(dirname "$(dirname "$(which flutter)")")"
           git -C "$root" apply --reverse --check "$patch" 2>/dev/null || git -C "$root" apply "$patch"
       - name: Cache installed codec libraries
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         id: codecs
         with:
           path: vcpkg/installed
@@ -106,6 +106,12 @@ jobs:
             ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
           fi
           vcpkg/vcpkg install --classic --overlay-ports="$PWD/upstream/rustdesk/res/vcpkg" --triplet "$TRIPLET" aom libyuv libvpx opus
+      - name: Save compiled codec libraries
+        if: steps.codecs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: vcpkg/installed
+          key: ${{ steps.codecs.outputs.cache-primary-key }}
       - name: Build and inspect the desktop bundle
         env:
           VCPKG_ROOT: ${{ github.workspace }}/vcpkg

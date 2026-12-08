@@ -4,7 +4,6 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
-import sys
 
 
 def run(*args, cwd=None, env=None):
@@ -25,6 +24,9 @@ def main():
     cargo_env["CARGO_TARGET_DIR"] = str(src / "target")
     if target == "macos":
         cargo_env["MACOSX_DEPLOYMENT_TARGET"] = "10.14"
+    if target == "windows":
+        # build.py builds this workspace member separately before it assembles the bundle.
+        run("cargo", "build", "--locked", "--release", "-p", "dylib_virtual_display", cwd=src, env=cargo_env)
     run("cargo", "build", "--locked", "--lib", "--release", "--features", "flutter", cwd=src, env=cargo_env)
     if target == "macos":
         run("cargo", "build", "--locked", "--bin", "service", "--release", "--features", "flutter", cwd=src, env=cargo_env)
@@ -35,11 +37,11 @@ def main():
         gen = ui / "lib/generated_bridge.dart"
         gen.write_text(gen.read_text().replace("ffi.NativeFunction<ffi.Bool Function(DartPort",
                                                "ffi.NativeFunction<ffi.Uint8 Function(DartPort"))
-    run(flutter, "build", target, "--release", cwd=ui, env=cargo_env)
+    run(flutter, "build", target, "--release", "--no-pub", cwd=ui, env=cargo_env)
     if target == "windows":
         bundle = ui / "build/windows/x64/runner/Release"
-        shutil.copy2(src / "target/release/deps/dylib_virtual_display.dll", bundle)
-        outputs = [bundle / "rustdesk.exe", bundle / "librustdesk.dll"]
+        shutil.copy2(src / "target/release/dylib_virtual_display.dll", bundle)
+        outputs = [bundle / name for name in ("rustdesk.exe", "librustdesk.dll", "dylib_virtual_display.dll")]
     elif target == "linux":
         bundle = ui / "build/linux/x64/release/bundle"
         outputs = [bundle / "rustdesk", bundle / "lib/librustdesk.so"]
