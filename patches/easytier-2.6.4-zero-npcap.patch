@@ -1,0 +1,33 @@
+diff --git a/easytier/src/common/network.rs b/easytier/src/common/network.rs
+index 9097ad6..c1e982a 100644
+--- a/easytier/src/common/network.rs
++++ b/easytier/src/common/network.rs
+@@ -298,18 +298,16 @@ impl IPCollector {
+                 .map(Self::convert_windows_interface)
+                 .collect(),
+             Err(e) => {
+-                tracing::warn!(
+-                    ?e,
+-                    "failed to enumerate interfaces via network-interface, falling back to pnet"
+-                );
+-                match std::panic::catch_unwind(pnet::datalink::interfaces) {
+-                    Ok(ifaces) => ifaces,
+-                    Err(_) => {
+-                        tracing::error!(
+-                            "failed to enumerate interfaces via both network-interface and pnet"
+-                        );
+-                        Vec::new()
+-                    }
++                // Raw adapter enumeration requires Packet.dll on Windows.
++                #[cfg(feature = "faketcp")]
++                {
++                    tracing::warn!(?e, "interface enumeration failed, trying pnet");
++                    std::panic::catch_unwind(pnet::datalink::interfaces).unwrap_or_default()
++                }
++                #[cfg(not(feature = "faketcp"))]
++                {
++                    tracing::warn!(?e, "could not enumerate Windows interfaces");
++                    Vec::new()
+                 }
+             }
+         }

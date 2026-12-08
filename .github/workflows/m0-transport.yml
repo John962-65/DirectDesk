@@ -1,0 +1,60 @@
+name: M0 Windows transport
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with: {persist-credentials: false}
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: EasyTier/EasyTier
+          ref: 8428a89d2dabc94c97d370ec607c6ca142473626
+          path: easytier-src
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with: {toolchain: '1.95.0'}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with: {workspaces: easytier-src}
+      - name: Build the pinned core and CLI
+        working-directory: easytier-src
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+        run: |
+          git apply --check ../patches/easytier-2.6.4-zero-npcap.patch
+          git apply ../patches/easytier-2.6.4-zero-npcap.patch
+          features=smoltcp,kcp,quic,websocket,aes-gcm
+          cargo tree --locked -p easytier --no-default-features --features "$features" -i pnet_datalink
+          cargo build --locked --release -p easytier --no-default-features --features "$features" --bin easytier-core --bin easytier-cli
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: zero-tun-x64
+          path: |
+            easytier-src/target/release/easytier-core.exe
+            easytier-src/target/release/easytier-cli.exe
+          if-no-files-found: error
+  verify:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: zero-tun-x64, path: staging}
+      - name: Verify clean runner, both PE tables and the real data path
+        shell: pwsh
+        working-directory: staging
+        run: |
+          if ((Get-ChildItem -File).Count -ne 2) { throw 'Unexpected staged files' }
+          ../scripts/clean_windows.ps1
+          python -m pip install --disable-pip-version-check pefile==2024.8.26
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python ../scripts/pe_imports.py easytier-core.exe easytier-cli.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python ../scripts/transport_probe.py .
