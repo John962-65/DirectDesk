@@ -26,6 +26,18 @@ def checkout(source, destination, rev):
 
 
 def main():
+    # Keep the accepted core-v0.2.0 base immutable and apply the protocol extension locally.
+    core = ROOT / "build/directlink"
+    checkout(ROOT / "upstream/directlink", core, "be56eb8113f421365843c9314fe7324ab55dc128")
+    core_patch = ROOT / "patches/directlink-core-v0.2.0-m4.patch"
+    paths = [line.split(" b/", 1)[1] for line in core_patch.read_text().splitlines() if line.startswith("diff --git ")]
+    tracked = git(core, "ls-files", "--", *paths).splitlines()
+    git(core, "restore", "--source=HEAD", "--", *tracked)
+    for name in set(paths) - set(tracked):
+        (core / name).unlink(missing_ok=True)
+    git(core, "apply", "--whitespace=nowarn", str(core_patch))
+    # All three embedded crates share DirectDesk's resolution and unit-test targets.
+    (core / "Cargo.toml").unlink(missing_ok=True)
     checkout(UPSTREAM, DESKTOP, REV)
     common = "libs/hbb_common"
     checkout(UPSTREAM / common, DESKTOP / common, git(UPSTREAM, "rev-parse", f"HEAD:{common}"))
@@ -42,6 +54,7 @@ def main():
     desktop_deps = '[target.\'cfg(not(any(target_os = "android", target_os = "ios")))\'.dependencies]'
     manifest = manifest.replace(desktop_deps, desktop_deps + '\ndirectlink-bridge.workspace = true\ndirectlink-core.workspace = true\ndirectlink-platform.workspace = true')
     manifest = manifest.replace('uuid = { version = "1.3"', 'uuid = { version = "=1.29.3"')
+    manifest = manifest.replace('ctrlc = "3.2"', 'ctrlc = { version = "3.2", features = ["termination"] }')
     windows = '[target.\'cfg(target_os = "windows")\'.dependencies]'
     manifest = manifest.replace(windows, windows + '\nsocket2 = "0.6"')
     manifest = manifest.replace('winapi = { version = "0.3", features = [\n', 'winapi = { version = "0.3", features = [\n    "winsock2",\n', 1)

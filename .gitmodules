@@ -1,3 +1,6 @@
 [submodule "upstream/rustdesk"]
 	path = upstream/rustdesk
 	url = https://github.com/rustdesk/rustdesk.git
+[submodule "upstream/directlink"]
+	path = upstream/directlink
+	url = https://github.com/John962-65/DirectLink

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'controller.dart';
 import 'models.dart';
+import 'trust_panel.dart';
 
 class DevicesPage extends StatelessWidget {
   final DirectLinkController controller;
@@ -72,7 +73,9 @@ class DevicesPage extends StatelessWidget {
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         SwitchListTile(
             title: const Text('允许被 DirectLink 同网控制'),
-            subtitle: const Text('开启后，同网设备可请求 RustDesk 连接。'),
+            subtitle: Text(controller.status.managed
+                ? '后台服务托管 · 关闭窗口后仍可接受连接。'
+                : '开启后，同网设备可请求 RustDesk 连接。'),
             value: controller.status.controlled,
             onChanged: ready
                 ? (enabled) async {
@@ -156,6 +159,7 @@ class DevicesPage extends StatelessWidget {
                       onPressed: ready ? () => editUser(context, device) : null,
                       icon: const Icon(Icons.manage_accounts_outlined)),
                 ]))),
+      if (controller.status.online) TrustPanel(controller: controller),
     ]);
   }
 }

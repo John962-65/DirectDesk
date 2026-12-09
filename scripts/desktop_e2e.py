@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import resource
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -145,7 +146,7 @@ class Screen:
         )
 
 
-def private(binary, bundle):
+def private(binary, bundle, managed):
     from PIL import ImageGrab
 
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
@@ -248,6 +249,9 @@ def private(binary, bundle):
         import pyatspi
 
         pyatspi.Registry.getDesktop(0)
+        if managed:
+            service = background(stack, [app / "rustdesk", "--service"], env)
+            wait("protected service listener", lambda: any(Path("/tmp").glob("*-service/ipc_service")))
         client = background(stack, [app / "rustdesk"], env)
         screen = Screen(client.pid)
 
@@ -271,23 +275,57 @@ def private(binary, bundle):
             ["xdotool", "windowsize", win, "1100", "800", "windowmove", win, "10", "10"]
         )
         screen.see("尚未加入私有网络")
+        if managed:
+            screen.see("后台服务托管")
         screen.click("前往配对")
+        run(["xdotool", "windowactivate", "--sync", win])
         screen.click("粘贴配对码")
         # The input never occurs in argv or the test log.
         run(
             ["xdotool", "type", "--clearmodifiers", "--delay", "1", "--file", "-"],
             input=invite.encode(),
         )
-        screen.click("加入网络")
+        # Dart receives key events asynchronously. Wait for the protected editor to
+        # consume the entire invite before activating the join action.
+        def invite_entered():
+            field = screen.find("粘贴配对码")
+            return field and field.queryText().characterCount == len(invite)
+
+        wait("pairing input received", invite_entered, timeout=12)
+        screen.click("加入网络", exact=True)
         screen.see("退出并切换网络")
         profile = wait(
             "GUI profile",
-            lambda: next(client_config.rglob("DirectDesk/config.toml"), None),
+            lambda: next(client_config.rglob(("DirectDesk-Service" if managed else "DirectDesk") + "/config.toml"), None),
         )
         pidfile = root / "client.pid"
         wait("GUI sidecar", pidfile.is_file)
         clientfd = os.pidfd_open(int(pidfile.read_text()))
         stack.callback(os.close, clientfd)
+        if managed:
+            pid = int(pidfile.read_text())
+            run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
+            assert client.wait(timeout=20) == 0
+            assert service.poll() is None and not select.select([clientfd], [], [], 0)[0]
+            # Reopening the real Flutter runner must attach to the same profile and child.
+            client = background(stack, [app / "rustdesk"], env)
+            screen = Screen(client.pid)
+            screen.see("后台服务托管")
+            screen.click("配对与网络")
+            screen.see("退出并切换网络")
+            assert int(pidfile.read_text()) == pid
+            win = wait("reopened window", lambda: next(iter(windows()), None))
+            run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
+            assert client.wait(timeout=20) == 0
+            assert not select.select([clientfd], [], [], 0)[0]
+            service.terminate()
+            assert service.wait(timeout=30) == 0
+            release_check(clientfd)
+            assert not (profile.parent / "control.json").exists()
+            host.exit()
+            release_check(hostfd)
+            print("PASS release Flutter GUI attaches to native service, closes, reattaches to the same Sidecar, and explicit service stop reaps it", flush=True)
+            return
         screen.click("显示配对码")
         screen.click("复制配对码")
 
@@ -417,12 +455,13 @@ def main():
     p.add_argument("test_binary", type=Path)
     p.add_argument("bundle", type=Path)
     p.add_argument("--isolated", action="store_true")
+    p.add_argument("--service", action="store_true", help="launch the release service and reopen the attached window")
     args = p.parse_args()
     binary, bundle = args.test_binary.resolve(strict=True), args.bundle.resolve(
         strict=True
     )
     if args.isolated:
-        private(binary, bundle)
+        private(binary, bundle, args.service)
         return
     cmd = [
         "bwrap",
@@ -460,6 +499,8 @@ def main():
         "TOKIO_WORKER_THREADS",
         "2",
     ]
+    if args.service:
+        cmd += ["--uid", "0", "--gid", "0"]
     if os.environ.get("LD_LIBRARY_PATH"):
         cmd += ["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]]
     subprocess.run(
@@ -476,7 +517,7 @@ def main():
             str(binary),
             str(bundle),
             "--isolated",
-        ],
+        ] + (["--service"] if args.service else []),
         check=True,
     )
 

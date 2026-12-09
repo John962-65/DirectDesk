@@ -1,0 +1,1164 @@
+diff --git a/crates/directlink-core/Cargo.toml b/crates/directlink-core/Cargo.toml
+index d8a014e..0aff2bc 100644
+--- a/crates/directlink-core/Cargo.toml
++++ b/crates/directlink-core/Cargo.toml
+@@ -24,3 +24,4 @@ hmac = "0.12"
+ attohttpc = { version = "0.30", default-features = false }
+ roxmltree = "0.21"
+ socket2 = "0.6"
++ring = "0.17"
+diff --git a/crates/directlink-core/src/daemon.rs b/crates/directlink-core/src/daemon.rs
+index 585d8e6..81f29a5 100644
+--- a/crates/directlink-core/src/daemon.rs
++++ b/crates/directlink-core/src/daemon.rs
+@@ -26,6 +26,8 @@ use uuid::Uuid;
+ 
+ #[derive(Serialize, Deserialize)]
+ pub enum Request {
++    ProxyTargets,
++    Trust(crate::trust::TrustRequest),
+     CustomService {
+         port: u16,
+         protocol: Protocol,
+@@ -309,6 +311,8 @@ pub fn request_for(home: &Path, profile_id: Option<Uuid>, request: Request) -> R
+ }
+ 
+ struct Supervisor<'a> {
++    trust: Arc<std::sync::Mutex<crate::trust::Authority>>,
++    unhealthy: Option<Instant>,
+     home: &'a Path,
+     bins: Binaries,
+     profile: Profile,
+@@ -358,6 +362,7 @@ fn configure(
+ }
+ 
+ #[cfg(test)]
++#[allow(clippy::items_after_test_module)]
+ mod desktop_tests {
+     use super::*;
+     use crate::config::{Network, DEFAULT_SUBNET};
+@@ -417,6 +422,10 @@ fn conflicting_ip(p: &Profile, peers: &[Peer]) -> Result<Option<Ipv4Addr>> {
+ 
+ impl Supervisor<'_> {
+     fn restart(&mut self) {
++        self.unhealthy = None;
++        if let Ok(mut trust) = self.trust.lock() {
++            trust.invalidate();
++        }
+         self.maintenance.take();
+         self.sidecar.take();
+         self.pool = ForwardPool::default();
+@@ -427,11 +436,6 @@ impl Supervisor<'_> {
+         if Instant::now() < self.next {
+             return Ok(());
+         }
+-        if self.maintenance.as_ref().is_some_and(|m| m.needs_rebind()) {
+-            self.restart();
+-            self.next = Instant::now();
+-            return Ok(());
+-        }
+         if self.sidecar.is_none() {
+             crate::maintenance::prepare_system_routes(&self.profile, stop)?;
+             if stop.load(Ordering::Acquire) {
+@@ -468,30 +472,173 @@ impl Supervisor<'_> {
+                 self.profile.clone(),
+                 &self.secret,
+                 s.metadata.as_ref().map(|m| m.try_clone()).transpose()?,
++                self.trust.clone(),
+             ));
+             s.ready = true;
+         }
+-        let peers = s.cli.peers()?;
+-        if let Some(ip) = conflicting_ip(&self.profile, &peers)? {
++        // A failed campus path or a transient RPC error must not tear down unrelated sessions.
++        let observation = (|| -> Result<_> {
++            let peers = s.cli.peers()?;
++            let collision = conflicting_ip(&self.profile, &peers)?;
++            if collision.is_none() {
++                self.pool.reconcile(&s.cli, &peers, &self.profile)?;
++                if !self.pool.entries().is_empty() {
++                    let identities = devices::identities(&s.cli.device_routes()?);
++                    self.pool.reconcile_identities(&s.cli, &identities)?;
++                    self.pool.reap_sessions(&s.cli, self.home)?;
++                }
++            }
++            Ok(collision)
++        })();
++        let collision = match observation {
++            Ok(value) => {
++                self.unhealthy = None;
++                value
++            }
++            Err(error) => {
++                let now = Instant::now();
++                self.next = now + Duration::from_secs(1);
++                if now.duration_since(*self.unhealthy.get_or_insert(now)) >= Duration::from_secs(12)
++                {
++                    return Err(error);
++                }
++                return Ok(());
++            }
++        };
++        if let Some(ip) = collision {
+             let mut updated = self.profile.clone();
+             updated.virtual_ip = ip;
+             updated.save(self.home)?;
+             self.profile = updated;
+             bail!("virtual address collision resolved; restarting with the new address");
+         }
+-        self.pool.reconcile(&s.cli, &peers, &self.profile)?;
+-        if !self.pool.entries().is_empty() {
+-            let identities = devices::identities(&s.cli.device_routes()?);
+-            self.pool.reconcile_identities(&s.cli, &identities)?;
+-            self.pool.reap_sessions(&s.cli, self.home)?;
+-        }
+         if s.started.elapsed() >= Duration::from_secs(30) {
+             self.backoff = Duration::from_millis(250);
+         }
+         self.next = Instant::now() + Duration::from_secs(2);
+         Ok(())
+     }
++    fn set_metadata(&mut self, enabled: bool) -> Result<()> {
++        if self.profile.auth_metadata == enabled {
++            return Ok(());
++        }
++        let mut next = self.profile.clone();
++        next.auth_metadata = enabled;
++        next.validate()?;
++        // Reserve before opening the ACL. Keep the old listener until revocation is verified.
++        let listener = if let Some(sidecar) = self.sidecar.as_ref() {
++            if (enabled || next.acceleration.upnp) && sidecar.metadata.is_none() {
++                Some(directlink_platform::network::metadata_listener(
++                    next.virtual_ip,
++                    crate::config::METADATA_PORT,
++                )?)
++            } else {
++                None
++            }
++        } else {
++            None
++        };
++        next.save(self.home)?;
++        self.profile = next;
++        if let Some(s) = self.sidecar.as_mut() {
++            if !s.ready {
++                self.restart();
++                return Ok(());
++            }
++            if let Err(e) = apply_ports(&s.cli, &self.profile) {
++                self.restart();
++                return Err(e);
++            }
++            self.maintenance.take();
++            if listener.is_some() {
++                s.metadata = listener;
++            }
++            if !enabled && !self.profile.acceleration.upnp {
++                s.metadata.take();
++            }
++            self.maintenance = Some(crate::maintenance::Maintenance::start(
++                s.cli.clone(),
++                self.profile.clone(),
++                &self.secret,
++                s.metadata.as_ref().map(|m| m.try_clone()).transpose()?,
++                self.trust.clone(),
++            ));
++        }
++        Ok(())
++    }
++    fn trust_request(&mut self, r: crate::trust::TrustRequest) -> Result<Value> {
++        use crate::trust::{self, TrustRequest::*};
++        let me = self.profile.node_id;
++        match r {
++            Status => Ok(self.trust.lock().unwrap().status()),
++            Identity => Ok(json!(trust::public_key(&trust::identity(
++                self.home,
++                me,
++                self.profile.storage,
++                true
++            )?))),
++            RequestGrant {
++                device,
++                challenge,
++                channel,
++            } => {
++                let key = trust::identity(self.home, me, self.profile.storage, false)?;
++                let s = self
++                    .sidecar
++                    .as_ref()
++                    .filter(|s| s.ready)
++                    .context("sidecar unavailable")?;
++                let selector = devices::identities(&s.cli.device_routes()?)
++                    .remove(&device)
++                    .context("peer offline or ambiguous")?;
++                let peers = s.cli.peers()?;
++                let (_, ip) = resolve(&peers, &selector, &self.profile)?;
++                Ok(json!(crate::discovery::request_grant(
++                    &s.cli,
++                    &self.profile,
++                    &self.secret,
++                    device,
++                    ip,
++                    challenge,
++                    trust::proof(&key, me, device, challenge, channel)
++                )?))
++            }
++            Open { host } => Ok(json!(self.trust.lock().unwrap().open(host))),
++            Redeem {
++                challenge,
++                grant,
++                channel,
++            } => Ok(json!(self
++                .trust
++                .lock()
++                .unwrap()
++                .redeem(challenge, grant, channel))),
++            SetMode(_) | Pin { .. } | Revoke(_) => {
++                if let SetMode(true) = r {
++                    self.set_metadata(true)?;
++                }
++                self.trust.lock().unwrap().configure(self.home, me, &r)?;
++                if let SetMode(false) = r {
++                    self.set_metadata(false)?;
++                }
++                Ok(Value::Null)
++            }
++        }
++    }
+     fn handle(&mut self, r: Request) -> Result<Value> {
++        if let Request::Trust(op) = r {
++            return self.trust_request(op);
++        }
++        if matches!(r, Request::ProxyTargets) {
++            if !self.profile.acceleration.proxy_guard {
++                return Ok(Value::Null);
++            }
++            return Ok(json!(crate::maintenance::proxy_targets(
++                self.sidecar.as_ref().map(|s| &s.cli),
++                &self.profile,
++                &AtomicBool::new(false)
++            )));
++        }
+         if matches!(r, Request::EmbeddedInfo) {
+             self.bins.verify_embedded()?;
+             return Ok(json!({"device": self.profile.node_id}));
+@@ -501,14 +648,7 @@ impl Supervisor<'_> {
+             return Ok(Value::Null);
+         }
+         if let Request::AuthMetadataEnabled(enabled) = r {
+-            if self.profile.auth_metadata != enabled {
+-                let mut next = self.profile.clone();
+-                next.auth_metadata = enabled;
+-                next.save(self.home)?;
+-                self.profile = next;
+-                self.restart();
+-                self.next = Instant::now();
+-            }
++            self.set_metadata(enabled)?;
+             return Ok(Value::Null);
+         }
+         if let Request::CustomService {
+@@ -681,7 +821,9 @@ impl Supervisor<'_> {
+                 })?;
+                 Ok(json!({"disconnected":true}))
+             }
+-            Request::EmbeddedInfo
++            Request::ProxyTargets
++            | Request::Trust(_)
++            | Request::EmbeddedInfo
+             | Request::LeaveNetwork
+             | Request::SshUsername { .. }
+             | Request::AuthMetadataEnabled(_)
+@@ -743,6 +885,11 @@ pub(crate) fn run_with_store(
+     let path = home.join("control.json");
+     atomic_write(&path, &serde_json::to_vec(&endpoint)?)?;
+     let mut state = Supervisor {
++        trust: Arc::new(std::sync::Mutex::new(crate::trust::Authority::load(
++            home,
++            profile.node_id,
++        )?)),
++        unhealthy: None,
+         home,
+         bins,
+         profile,
+diff --git a/crates/directlink-core/src/discovery/auth.rs b/crates/directlink-core/src/discovery/auth.rs
+index ea243b5..fef8a0f 100644
+--- a/crates/directlink-core/src/discovery/auth.rs
++++ b/crates/directlink-core/src/discovery/auth.rs
+@@ -38,23 +38,36 @@ impl Challenges {
+         let Content::AuthQuery { to, challenge } = msg.content else {
+             return None;
+         };
+-        if to != me || challenge.is_nil() {
++        if !self.accept(me, msg.from, to, challenge, now) {
+             return None;
+         }
++        Some(Content::AuthInfo {
++            to: msg.from,
++            challenge,
++            authorization: Authorization::Interactive,
++        })
++    }
++    pub fn accept(
++        &mut self,
++        me: Uuid,
++        from: Uuid,
++        to: Uuid,
++        challenge: Uuid,
++        now: Instant,
++    ) -> bool {
++        if to != me || challenge.is_nil() {
++            return false;
++        }
+         self.0.retain(|_, expires| *expires > now);
+         // Keep every accepted challenge until even a future-dated frame has expired.
+-        if self.0.len() >= 1024 || self.0.contains_key(&(msg.from, challenge)) {
+-            return None;
++        if self.0.len() >= 1024 || self.0.contains_key(&(from, challenge)) {
++            return false;
+         }
+         self.0.insert(
+-            (msg.from, challenge),
++            (from, challenge),
+             now + Duration::from_secs(2 * CLOCK_SKEW_SECS + 1),
+         );
+-        Some(Content::AuthInfo {
+-            to: msg.from,
+-            challenge,
+-            authorization: Authorization::Interactive,
+-        })
++        true
+     }
+ }
+ 
+@@ -97,9 +110,61 @@ pub(crate) fn query_auth(
+     device: Uuid,
+     ip: Ipv4Addr,
+ ) -> Result<AuthMetadata> {
++    ensure!(p.auth_metadata, "authentication metadata disabled");
++    with_peer(cli, p, device, ip, |bind| {
++        exchange(bind, p, &GroupKey::derive(p, secret), device)
++    })
++}
++
++pub(crate) fn request_grant(
++    cli: &impl ForwardControl,
++    p: &Profile,
++    secret: &Secret,
++    device: Uuid,
++    ip: Ipv4Addr,
++    session: Uuid,
++    proof: crate::trust::DeviceProof,
++) -> Result<Option<Uuid>> {
++    let key = GroupKey::derive(p, secret);
++    with_peer(cli, p, device, ip, |bind| {
++        let mut stream = TcpStream::connect_timeout(&bind.into(), Duration::from_secs(1))?;
++        let challenge = Uuid::new_v4();
++        write_message(
++            &mut stream,
++            &key.sign(
++                p.node_id,
++                Content::SessionQuery {
++                    to: device,
++                    challenge,
++                    session,
++                    proof,
++                },
++            ),
++        )?;
++        match read_message(&mut stream, &key, p.node_id)? {
++            Message {
++                from,
++                content:
++                    Content::SessionReply {
++                        to,
++                        challenge: echoed,
++                        grant,
++                    },
++                ..
++            } if from == device && to == p.node_id && echoed == challenge => Ok(grant),
++            _ => bail!("invalid session metadata reply"),
++        }
++    })
++}
++fn with_peer<T>(
++    cli: &impl ForwardControl,
++    p: &Profile,
++    device: Uuid,
++    ip: Ipv4Addr,
++    query: impl FnOnce(SocketAddrV4) -> Result<T>,
++) -> Result<T> {
+     ensure!(
+-        p.auth_metadata
+-            && !device.is_nil()
++        !device.is_nil()
+             && device != p.node_id
+             && p.network.subnet_cidr.contains(&ip)
+             && ip > p.network.relay_ip()
+@@ -128,7 +193,7 @@ pub(crate) fn query_auth(
+             cli.forwards()?.contains(&rule),
+             "metadata forward unavailable"
+         );
+-        exchange(bind, p, &GroupKey::derive(p, secret), device)
++        query(bind)
+     })();
+     remove_rules(cli, std::slice::from_ref(&rule)).map_err(|_| UncertainRules)?;
+     result
+diff --git a/crates/directlink-core/src/discovery/beacon.rs b/crates/directlink-core/src/discovery/beacon.rs
+index 0f36fd6..98546af 100644
+--- a/crates/directlink-core/src/discovery/beacon.rs
++++ b/crates/directlink-core/src/discovery/beacon.rs
+@@ -27,6 +27,17 @@ pub(super) enum Content {
+         challenge: Uuid,
+         authorization: super::Authorization,
+     },
++    SessionQuery {
++        to: Uuid,
++        challenge: Uuid,
++        session: Uuid,
++        proof: crate::trust::DeviceProof,
++    },
++    SessionReply {
++        to: Uuid,
++        challenge: Uuid,
++        grant: Option<Uuid>,
++    },
+     Lan {
+         ip: Ipv4Addr,
+         ports: Ports,
+@@ -64,7 +75,10 @@ impl GroupKey {
+     pub(super) fn sign(&self, from: Uuid, content: Content) -> Vec<u8> {
+         let auth = matches!(
+             content,
+-            Content::AuthQuery { .. } | Content::AuthInfo { .. }
++            Content::AuthQuery { .. }
++                | Content::AuthInfo { .. }
++                | Content::SessionQuery { .. }
++                | Content::SessionReply { .. }
+         );
+         let bytes = serde_json::to_vec(&Message {
+             from,
+@@ -104,7 +118,10 @@ impl GroupKey {
+         (auth
+             == matches!(
+                 msg.content,
+-                Content::AuthQuery { .. } | Content::AuthInfo { .. }
++                Content::AuthQuery { .. }
++                    | Content::AuthInfo { .. }
++                    | Content::SessionQuery { .. }
++                    | Content::SessionReply { .. }
+             )
+             && msg.from != me
+             && !msg.from.is_nil()
+diff --git a/crates/directlink-core/src/discovery/mod.rs b/crates/directlink-core/src/discovery/mod.rs
+index 3ec1b99..5ad3727 100644
+--- a/crates/directlink-core/src/discovery/mod.rs
++++ b/crates/directlink-core/src/discovery/mod.rs
+@@ -1,5 +1,5 @@
+ mod auth;
+-pub(crate) use auth::query_auth;
++pub(crate) use auth::{query_auth, request_grant};
+ pub use auth::{AuthMetadata, Authorization};
+ mod beacon;
+ mod connectors;
+@@ -71,8 +71,6 @@ pub struct DiscoveryStatus {
+     pub owned_connectors: usize,
+     pub connectors: Vec<String>,
+     pub metadata: &'static str,
+-    #[serde(skip)]
+-    pub rebind: bool,
+ }
+ 
+ fn open_lan() -> Result<UdpSocket> {
+@@ -161,6 +159,7 @@ fn serve_meta(
+     listener: TcpListener,
+     learned: std::sync::mpsc::SyncSender<(Uuid, Ipv4Addr)>,
+     wan: Arc<Mutex<Option<Ipv4Addr>>>,
++    authority: &Mutex<crate::trust::Authority>,
+     key: GroupKey,
+     p: &Profile,
+     stop: &AtomicBool,
+@@ -182,6 +181,32 @@ fn serve_meta(
+             continue;
+         };
+         if p.auth_metadata {
++            if let Content::SessionQuery {
++                to,
++                challenge,
++                session,
++                ref proof,
++            } = msg.content
++            {
++                if challenges.accept(p.node_id, msg.from, to, challenge, Instant::now()) {
++                    let grant = authority
++                        .lock()
++                        .ok()
++                        .and_then(|mut auth| auth.issue(p.node_id, msg.from, session, proof));
++                    let _ = write_message(
++                        &mut stream,
++                        &key.sign(
++                            p.node_id,
++                            Content::SessionReply {
++                                to: msg.from,
++                                challenge,
++                                grant,
++                            },
++                        ),
++                    );
++                }
++                continue;
++            }
+             if let Some(reply) = challenges.reply(p.node_id, &msg, Instant::now()) {
+                 let _ = write_message(&mut stream, &key.sign(p.node_id, reply));
+                 continue;
+@@ -395,6 +420,7 @@ pub(crate) fn run(
+     p: &Profile,
+     key: GroupKey,
+     meta: Option<TcpListener>,
++    authority: &Mutex<crate::trust::Authority>,
+     stop: &AtomicBool,
+     report: impl Fn(DiscoveryStatus),
+ ) {
+@@ -404,8 +430,9 @@ pub(crate) fn run(
+         if let Some(s) = meta {
+             let w = wan.clone();
+             let k = key.clone();
+-            scope.spawn(move || serve_meta(s, send, w, k, p, stop));
++            scope.spawn(move || serve_meta(s, send, w, authority, k, p, stop));
+         }
++        let mut wake = crate::wake::WakeClock::default();
+         let mut net = Network::default();
+         let mut book = Book::new(&p.network.relay_urls);
+         let mut lan = None;
+@@ -417,18 +444,14 @@ pub(crate) fn run(
+             stage: "waiting_peer",
+         };
+         let mut listeners = Vec::new();
+-        let mut contacted = false;
+-        let mut changed: Option<Instant> = None;
+         let now = Instant::now();
+         let (mut check, mut broadcast, mut renew, mut poll) = (now, now, now, now);
+         while !stop.load(Ordering::Acquire) {
+             let now = Instant::now();
+-            if now >= check {
++            let resumed = wake.changed();
++            if now >= check || resumed {
+                 let current = Network::read(p.network.subnet_cidr);
+-                if net != current {
+-                    if contacted {
+-                        changed = Some(now);
+-                    }
++                if net != current || resumed {
+                     book.forget();
+                     query.clear(cli);
+                     for _ in received.try_iter() {}
+@@ -437,6 +460,7 @@ pub(crate) fn run(
+                     lease.take();
+                     lan.take();
+                     net = current;
++                    poll = now;
+                     broadcast = now;
+                     renew = now;
+                 }
+@@ -477,15 +501,6 @@ pub(crate) fn run(
+                         }
+                     }
+                 }
+-                if query.stage == "verified" && lease.is_some() {
+-                    contacted = true;
+-                    changed = None;
+-                }
+-                // After a real link change 2.6.4 can report P2P while a previously
+-                // working overlay stream still times out. Reopen our carrier sockets once.
+-                let rebind = lease.is_some()
+-                    && !query.known.is_empty()
+-                    && changed.is_some_and(|t| t.elapsed() >= Duration::from_secs(15));
+                 let synced = book.sync(cli, now).is_ok();
+                 report(DiscoveryStatus {
+                     lan: if !p.acceleration.lan {
+@@ -504,7 +519,6 @@ pub(crate) fn run(
+                     } else {
+                         "unavailable"
+                     },
+-                    rebind,
+                     metadata: query.stage,
+                     owned_connectors: book.owned().len(),
+                     connectors: book.owned().iter().cloned().collect(),
+diff --git a/crates/directlink-core/src/lib.rs b/crates/directlink-core/src/lib.rs
+index 21d4834..c2af540 100644
+--- a/crates/directlink-core/src/lib.rs
++++ b/crates/directlink-core/src/lib.rs
+@@ -12,3 +12,6 @@ pub mod forwarder;
+ mod maintenance;
+ pub mod secret;
+ pub mod sidecar;
++pub mod trust;
++mod wake;
++pub use wake::WakeClock;
+diff --git a/crates/directlink-core/src/maintenance.rs b/crates/directlink-core/src/maintenance.rs
+index 7c1aec1..55ef790 100644
+--- a/crates/directlink-core/src/maintenance.rs
++++ b/crates/directlink-core/src/maintenance.rs
+@@ -36,7 +36,13 @@ pub(crate) struct Maintenance {
+     report: Shared,
+ }
+ impl Maintenance {
+-    pub fn start(cli: Cli, p: Profile, secret: &Secret, meta: Option<TcpListener>) -> Self {
++    pub fn start(
++        cli: Cli,
++        p: Profile,
++        secret: &Secret,
++        meta: Option<TcpListener>,
++        authority: Arc<Mutex<crate::trust::Authority>>,
++    ) -> Self {
+         let key = GroupKey::derive(&p, secret);
+         let stop = Arc::new(AtomicBool::new(false));
+         let report = Arc::new(Mutex::new(Report {
+@@ -69,7 +75,6 @@ impl Maintenance {
+                 },
+                 owned_connectors: 0,
+                 connectors: Vec::new(),
+-                rebind: false,
+                 metadata: "waiting_peer",
+             },
+         }));
+@@ -86,7 +91,7 @@ impl Maintenance {
+         if p.acceleration.lan || p.acceleration.upnp || p.auth_metadata {
+             let (stop, shared) = (stop.clone(), report.clone());
+             workers.push(thread::spawn(move || {
+-                discovery::run(&cli, &p, key, meta, &stop, |s| {
++                discovery::run(&cli, &p, key, meta, &authority, &stop, |s| {
+                     shared.lock().unwrap().discovery = s
+                 })
+             }));
+@@ -97,9 +102,6 @@ impl Maintenance {
+             report,
+         }
+     }
+-    pub fn needs_rebind(&self) -> bool {
+-        self.report.lock().unwrap().discovery.rebind
+-    }
+     pub fn report(&self) -> Report {
+         self.report.lock().unwrap().clone()
+     }
+@@ -150,29 +152,34 @@ pub(crate) fn prepare_system_routes(p: &Profile, stop: &AtomicBool) -> anyhow::R
+     }
+     Ok(())
+ }
++pub(crate) fn proxy_targets(cli: Option<&Cli>, p: &Profile, stop: &AtomicBool) -> Vec<IpNet> {
++    let mut wanted = configured_exclusions(p, stop);
++    if let Some(routes) = cli.and_then(|c| c.device_routes().ok()) {
++        for route in routes
++            .iter()
++            .filter(|r| r.identity().is_some_and(|(id, _)| id != p.node_id))
++        {
++            for ip in route.carrier_ips() {
++                if network::public_v4(ip) {
++                    wanted.insert(IpNet::V4(ip.into()));
++                }
++            }
++        }
++    }
++    wanted.into_iter().collect()
++}
+ fn guard(cli: &Cli, p: &Profile, stop: &AtomicBool, shared: &Shared) {
+     let mut last = None;
+     let mut due = Instant::now();
++    let mut wake = crate::wake::WakeClock::default();
+     while !stop.load(Ordering::Acquire) {
+         let net = Network::read(p.network.subnet_cidr);
+-        if last.as_ref() != Some(&net) || Instant::now() >= due {
+-            let mut wanted = configured_exclusions(p, stop);
+-            if let Ok(routes) = cli.device_routes() {
+-                for route in routes
+-                    .iter()
+-                    .filter(|r| r.identity().is_some_and(|(id, _)| id != p.node_id))
+-                {
+-                    for ip in route.carrier_ips() {
+-                        if network::public_v4(ip) {
+-                            wanted.insert(IpNet::V4(ip.into()));
+-                        }
+-                    }
+-                }
+-            }
++        if wake.changed() || last.as_ref() != Some(&net) || Instant::now() >= due {
++            let wanted = proxy_targets(Some(cli), p, stop);
+             if stop.load(Ordering::Acquire) {
+                 return;
+             }
+-            let status = proxy_guard::review(&wanted.into_iter().collect::<Vec<_>>());
++            let status = proxy_guard::review(&wanted);
+             shared.lock().unwrap().proxy = status;
+             last = Some(net);
+             due = Instant::now() + Duration::from_secs(30);
+diff --git a/crates/directlink-core/src/secret.rs b/crates/directlink-core/src/secret.rs
+index 48e3c55..0e582b4 100644
+--- a/crates/directlink-core/src/secret.rs
++++ b/crates/directlink-core/src/secret.rs
+@@ -105,6 +105,7 @@ pub(crate) fn finish_leave(home: &Path, store: &dyn SecretStore) -> Result<()> {
+         let p = Profile::load_path(&journal)?;
+         remove_if_present(&home.join("easytier.toml"))?;
+         remove_if_present(&home.join("control.json"))?;
++        crate::trust::forget(home, p.node_id, p.storage)?;
+         store.remove(&p)?;
+         remove_if_present(&journal)?;
+         directlink_platform::sync_directory(home)?;
+diff --git a/crates/directlink-core/src/trust.rs b/crates/directlink-core/src/trust.rs
+new file mode 100644
+index 0000000..3751eef
+--- /dev/null
++++ b/crates/directlink-core/src/trust.rs
+@@ -0,0 +1,328 @@
++//! Per-profile device pins and single-use grants for embedded desktop sessions.
++use crate::secret::Storage;
++use anyhow::{anyhow, ensure, Context, Result};
++use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
++use rand::{rngs::OsRng, RngCore};
++use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
++use serde::{Deserialize, Serialize};
++use std::{
++    collections::BTreeMap,
++    path::Path,
++    time::{Duration, Instant, SystemTime},
++};
++use uuid::Uuid;
++use zeroize::Zeroizing;
++
++#[derive(Serialize, Deserialize)]
++pub(crate) struct DeviceProof {
++    pub channel: DesktopChannel,
++    signature: String,
++}
++#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++pub struct DesktopChannel {
++    pub client: [u8; 32],
++    pub host: [u8; 32],
++}
++#[derive(Serialize, Deserialize)]
++pub enum TrustRequest {
++    Status,
++    Identity,
++    SetMode(bool),
++    Pin {
++        device: Uuid,
++        public_key: String,
++    },
++    Revoke(Uuid),
++    Open {
++        host: [u8; 32],
++    },
++    Redeem {
++        challenge: Uuid,
++        grant: Uuid,
++        channel: DesktopChannel,
++    },
++    RequestGrant {
++        device: Uuid,
++        challenge: Uuid,
++        channel: DesktopChannel,
++    },
++}
++
++#[derive(Clone, Default, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Policy {
++    enabled: bool,
++    pins: BTreeMap<Uuid, String>,
++}
++struct Pending {
++    monotonic: Instant,
++    wall: SystemTime,
++    host: [u8; 32],
++    issued: Option<(Uuid, Uuid, DesktopChannel)>,
++}
++impl Pending {
++    fn alive(&self, now: Instant, wall: SystemTime) -> bool {
++        const TTL: Duration = Duration::from_secs(30);
++        now.duration_since(self.monotonic) < TTL
++            && wall.duration_since(self.wall).is_ok_and(|v| v < TTL)
++    }
++}
++#[derive(Default)]
++pub(crate) struct Authority {
++    policy: Policy,
++    pending: BTreeMap<Uuid, Pending>,
++}
++impl Authority {
++    pub fn load(home: &Path, me: Uuid) -> Result<Self> {
++        let path = home.join(format!("trust-{me}.json"));
++        let policy = if path.try_exists()? {
++            serde_json::from_slice(&directlink_platform::read_private(&path)?)?
++        } else {
++            Policy::default()
++        };
++        Ok(Self {
++            policy,
++            pending: BTreeMap::new(),
++        })
++    }
++    pub fn status(&self) -> serde_json::Value {
++        serde_json::json!({"enabled": self.policy.enabled, "devices": self.policy.pins.keys().collect::<Vec<_>>()})
++    }
++    pub fn configure(&mut self, home: &Path, me: Uuid, request: &TrustRequest) -> Result<()> {
++        let mut next = self.policy.clone();
++        match request {
++            TrustRequest::SetMode(v) => next.enabled = *v,
++            TrustRequest::Revoke(id) => {
++                next.pins.remove(id);
++            }
++            TrustRequest::Pin { device, public_key } => {
++                ensure!(
++                    next.enabled && *device != me && !device.is_nil(),
++                    "invalid trust enrollment"
++                );
++                ensure!(
++                    next.pins.contains_key(device) || next.pins.len() < 256,
++                    "too many trusted devices"
++                );
++                ensure!(
++                    public_key.len() == 43 && B64.decode(public_key)?.len() == 32,
++                    "invalid device key"
++                );
++                next.pins.insert(*device, public_key.clone());
++            }
++            _ => anyhow::bail!("invalid policy change"),
++        }
++        directlink_platform::atomic_write(
++            &home.join(format!("trust-{me}.json")),
++            &serde_json::to_vec(&next)?,
++        )?;
++        self.policy = next;
++        self.pending.clear();
++        Ok(())
++    }
++    pub fn open(&mut self, host: [u8; 32]) -> Option<Uuid> {
++        let (now, wall) = (Instant::now(), SystemTime::now());
++        self.pending.retain(|_, p| p.alive(now, wall));
++        if !self.policy.enabled || self.policy.pins.is_empty() || self.pending.len() >= 256 {
++            return None;
++        }
++        let id = Uuid::new_v4();
++        self.pending.insert(
++            id,
++            Pending {
++                monotonic: now,
++                wall,
++                host,
++                issued: None,
++            },
++        );
++        Some(id)
++    }
++    pub fn issue(
++        &mut self,
++        me: Uuid,
++        from: Uuid,
++        session: Uuid,
++        proof: &DeviceProof,
++    ) -> Option<Uuid> {
++        if !self.policy.enabled || proof.signature.len() != 86 {
++            return None;
++        }
++        let entry = self.pending.get_mut(&session)?;
++        if entry.host != proof.channel.host
++            || entry.issued.is_some()
++            || !entry.alive(Instant::now(), SystemTime::now())
++        {
++            return None;
++        }
++        let pk = B64.decode(self.policy.pins.get(&from)?).ok()?;
++        UnparsedPublicKey::new(&ED25519, pk)
++            .verify(
++                &binding(from, me, session, &proof.channel),
++                &B64.decode(&proof.signature).ok()?,
++            )
++            .ok()?;
++        let grant = Uuid::new_v4();
++        entry.issued = Some((from, grant, proof.channel));
++        Some(grant)
++    }
++    pub fn redeem(&mut self, session: Uuid, grant: Uuid, channel: DesktopChannel) -> bool {
++        self.pending.remove(&session).is_some_and(|p| {
++            self.policy.enabled
++                && p.alive(Instant::now(), SystemTime::now())
++                && p.issued.is_some_and(|(from, expected, signed)| {
++                    self.policy.pins.contains_key(&from) && expected == grant && channel == signed
++                })
++        })
++    }
++    pub fn invalidate(&mut self) {
++        self.pending.clear();
++    }
++}
++fn binding(from: Uuid, to: Uuid, session: Uuid, channel: &DesktopChannel) -> Vec<u8> {
++    [
++        b"DirectDesk desktop login v1\0".as_slice(),
++        from.as_bytes(),
++        to.as_bytes(),
++        session.as_bytes(),
++        &channel.client,
++        &channel.host,
++    ]
++    .concat()
++}
++fn account(me: Uuid) -> String {
++    format!("desktop-signing-{me}")
++}
++pub(crate) fn identity(
++    home: &Path,
++    me: Uuid,
++    storage: Storage,
++    create: bool,
++) -> Result<Ed25519KeyPair> {
++    let marker = home.join(format!("device-{me}.enrolled"));
++    if !marker.try_exists()? {
++        ensure!(create, "device identity not enrolled");
++        directlink_platform::write_new(&marker, b"1")?;
++    }
++    let seed = match storage {
++        Storage::HeadlessFile => {
++            let path = home.join(account(me));
++            if create && !path.try_exists()? {
++                let mut seed = Zeroizing::new([0u8; 32]);
++                OsRng.fill_bytes(&mut *seed);
++                directlink_platform::write_new(&path, seed.as_slice())?;
++            }
++            Zeroizing::new(directlink_platform::read_headless_credential(&path)?)
++        }
++        Storage::Keyring => directlink_platform::device_seed(&account(me), create, || {
++            let mut seed = vec![0u8; 32];
++            OsRng.fill_bytes(&mut seed);
++            seed
++        })?,
++    };
++    Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| anyhow!("device identity unavailable"))
++}
++pub(crate) fn public_key(key: &Ed25519KeyPair) -> String {
++    B64.encode(key.public_key().as_ref())
++}
++pub(crate) fn proof(
++    key: &Ed25519KeyPair,
++    from: Uuid,
++    to: Uuid,
++    session: Uuid,
++    channel: DesktopChannel,
++) -> DeviceProof {
++    DeviceProof {
++        channel,
++        signature: B64.encode(key.sign(&binding(from, to, session, &channel)).as_ref()),
++    }
++}
++pub(crate) fn forget(home: &Path, me: Uuid, storage: Storage) -> Result<()> {
++    crate::secret::remove_if_present(&home.join(format!("trust-{me}.json")))?;
++    let marker = home.join(format!("device-{me}.enrolled"));
++    if !marker.try_exists()? {
++        return Ok(());
++    }
++    match storage {
++        Storage::HeadlessFile => crate::secret::remove_if_present(&home.join(account(me))),
++        Storage::Keyring => {
++            directlink_platform::remove_credential(&account(me)).context("remove device identity")
++        }
++    }?;
++    crate::secret::remove_if_present(&marker)
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn only_pinned_device_can_obtain_one_grant_for_one_live_session() -> Result<()> {
++        let dir = tempfile::tempdir()?;
++        let (host, client) = (Uuid::new_v4(), Uuid::new_v4());
++        let mut a = Authority::load(dir.path(), host)?;
++        let channel = DesktopChannel {
++            client: rand::random(),
++            host: rand::random(),
++        };
++        assert!(a.open(channel.host).is_none());
++        a.configure(dir.path(), host, &TrustRequest::SetMode(true))?;
++        let key = Ed25519KeyPair::from_seed_unchecked(&rand::random::<[u8; 32]>()).unwrap();
++        a.configure(
++            dir.path(),
++            host,
++            &TrustRequest::Pin {
++                device: client,
++                public_key: public_key(&key),
++            },
++        )?;
++
++        let bad = Ed25519KeyPair::from_seed_unchecked(&rand::random::<[u8; 32]>()).unwrap();
++        let s = a.open(channel.host).unwrap();
++        assert!(a
++            .issue(host, client, s, &proof(&bad, client, host, s, channel))
++            .is_none());
++        assert!(a
++            .issue(
++                host,
++                client,
++                s,
++                &proof(&key, client, Uuid::new_v4(), s, channel)
++            )
++            .is_none());
++        let p = proof(&key, client, host, s, channel);
++        let t = a.issue(host, client, s, &p).unwrap();
++        assert!(a.issue(host, client, s, &p).is_none());
++        assert!(!a.redeem(Uuid::new_v4(), t, channel));
++        assert!(a.redeem(s, t, channel) && !a.redeem(s, t, channel));
++        let s = a.open(channel.host).unwrap();
++        let t = a
++            .issue(host, client, s, &proof(&key, client, host, s, channel))
++            .unwrap();
++        let other = DesktopChannel {
++            host: rand::random(),
++            ..channel
++        };
++        assert!(!a.redeem(s, t, other));
++        let s = a.open(channel.host).unwrap();
++        assert!(a
++            .issue(host, client, s, &proof(&key, client, host, s, other))
++            .is_none());
++        for action in [TrustRequest::SetMode(false), TrustRequest::Revoke(client)] {
++            a.configure(dir.path(), host, &TrustRequest::SetMode(true))?;
++            let s = a.open(channel.host).unwrap();
++            let t = a
++                .issue(host, client, s, &proof(&key, client, host, s, channel))
++                .unwrap();
++            a.configure(dir.path(), host, &action)?;
++            assert!(!a.redeem(s, t, channel));
++        }
++        let p = Pending {
++            monotonic: Instant::now(),
++            wall: SystemTime::now(),
++            host: channel.host,
++            issued: None,
++        };
++        assert!(!p.alive(p.monotonic, p.wall + Duration::from_secs(30)));
++        assert!(!p.alive(p.monotonic + Duration::from_secs(30), p.wall));
++        Ok(())
++    }
++}
+diff --git a/crates/directlink-core/src/wake.rs b/crates/directlink-core/src/wake.rs
+new file mode 100644
+index 0000000..876a436
+--- /dev/null
++++ b/crates/directlink-core/src/wake.rs
+@@ -0,0 +1,41 @@
++use std::time::{Duration, Instant, SystemTime};
++
++pub struct WakeClock(Instant, SystemTime);
++impl Default for WakeClock {
++    fn default() -> Self {
++        Self(Instant::now(), SystemTime::now())
++    }
++}
++impl WakeClock {
++    pub fn changed(&mut self) -> bool {
++        self.sample(Instant::now(), SystemTime::now())
++    }
++    fn sample(&mut self, now: Instant, wall: SystemTime) -> bool {
++        let monotonic = now.saturating_duration_since(self.0);
++        let elapsed = wall.duration_since(self.1);
++        *self = Self(now, wall);
++        const GAP: Duration = Duration::from_secs(8);
++        // Some OS clocks include suspend, others stop ticking until resume.
++        monotonic >= GAP || elapsed.map_or(true, |s| s.abs_diff(monotonic) >= GAP)
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn detects_suspend_on_both_clock_conventions_and_backwards_steps() {
++        for (real, mono, expected) in [(2, 2, false), (65, 1, true), (65, 65, true), (1, 20, true)]
++        {
++            let mut c = WakeClock::default();
++            assert_eq!(
++                c.sample(
++                    c.0 + Duration::from_secs(mono),
++                    c.1 + Duration::from_secs(real)
++                ),
++                expected
++            );
++        }
++        let mut c = WakeClock::default();
++        assert!(c.sample(c.0, c.1 - Duration::from_secs(30)));
++    }
++}
+diff --git a/crates/directlink-platform/src/lib.rs b/crates/directlink-platform/src/lib.rs
+index 1280f1b..0326dc5 100644
+--- a/crates/directlink-platform/src/lib.rs
++++ b/crates/directlink-platform/src/lib.rs
+@@ -111,10 +111,35 @@ pub fn interface_ipv4s() -> Result<Vec<std::net::Ipv4Addr>> {
+ }
+ 
+ pub fn credential(account: &str) -> Result<keyring::Entry> {
++    #[cfg(target_os = "macos")]
++    if unsafe { libc::geteuid() } == 0 {
++        return keyring::Entry::new_with_target("System", "org.directlink.network", account)
++            .context("cannot open system keychain");
++    }
+     keyring::Entry::new("org.directlink.network", account)
+         .context("cannot open system credential store")
+ }
+ 
++/// Load an enrolled device's signing seed. Only an explicit enrollment creates one.
++pub fn device_seed(
++    account: &str,
++    create: bool,
++    generate: impl FnOnce() -> Vec<u8>,
++) -> Result<zeroize::Zeroizing<Vec<u8>>> {
++    let entry = credential(account)?;
++    match entry.get_secret() {
++        Ok(bytes) => Ok(zeroize::Zeroizing::new(bytes)),
++        Err(keyring::Error::NoEntry) if create => {
++            let bytes = zeroize::Zeroizing::new(generate());
++            entry
++                .set_secret(&bytes)
++                .map_err(|_| anyhow::anyhow!("could not store device identity"))?;
++            Ok(bytes)
++        }
++        Err(_) => bail!("device identity unavailable"),
++    }
++}
++
+ /// Idempotent deletion lets a profile leave transaction resume after a crash.
+ pub fn remove_credential(account: &str) -> Result<()> {
+     match credential(account)?.delete_credential() {
+diff --git a/crates/directlink-platform/src/network.rs b/crates/directlink-platform/src/network.rs
+index d2fea3b..0ff3a9e 100644
+--- a/crates/directlink-platform/src/network.rs
++++ b/crates/directlink-platform/src/network.rs
+@@ -64,13 +64,13 @@ fn gateway() -> String {
+ }
+ pub fn public_v4(ip: Ipv4Addr) -> bool {
+     let [a, b, ..] = ip.octets();
+-    a != 0
+-        && a < 224
+-        && !ip.is_private()
+-        && !ip.is_loopback()
+-        && !ip.is_link_local()
+-        && !(a == 100 && (64..=127).contains(&b))
+-        && !(a == 198 && (18..=19).contains(&b))
++    !(a == 0
++        || a >= 224
++        || ip.is_private()
++        || ip.is_loopback()
++        || ip.is_link_local()
++        || a == 100 && (64..=127).contains(&b)
++        || a == 198 && (18..=19).contains(&b))
+ }
+ /// The resolver has its own deadline so proxy reconciliation can run off the control loop.
+ pub fn resolve(host: &str, port: u16) -> Vec<std::net::IpAddr> {
+diff --git a/crates/directlink-platform/src/pba_tuner.rs b/crates/directlink-platform/src/pba_tuner.rs
+index 0a8ed94..c44f4d9 100644
+--- a/crates/directlink-platform/src/pba_tuner.rs
++++ b/crates/directlink-platform/src/pba_tuner.rs
+@@ -375,7 +375,7 @@ mod tests {
+                     assert_eq!(from, source_addr);
+                     buf[0..4].copy_from_slice(&[1, 1, 0, 12]);
+                     buf[20..28].copy_from_slice(&[0, 32, 0, 8, 0, 1, 0x21, 0x13]);
+-                    buf[28..32].copy_from_slice(&[192 ^ 0x21, 0 ^ 0x12, 2 ^ 0xa4, 11 ^ 0x42]);
++                    buf[28..32].copy_from_slice(&[192 ^ 0x21, 0x12, 2 ^ 0xa4, 11 ^ 0x42]);
+                     assert!(mapped(&buf, &[0; 12]).is_none());
+                     server.send_to(&buf, from).unwrap();
+                 });

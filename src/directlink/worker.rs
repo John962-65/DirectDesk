@@ -9,7 +9,12 @@ use std::{fs::OpenOptions, sync::Mutex, thread};
 
 enum Work {
     Execute(Command, std::sync::mpsc::Sender<ResultType<Value>>),
-    Forward(Uuid, oneshot::Sender<ResultType<SocketAddrV4>>),
+    Native(service::Native, oneshot::Sender<ResultType<Value>>),
+    ServiceRequest(
+        service::Peer,
+        service::Wire,
+        oneshot::Sender<ResultType<Value>>,
+    ),
     Subscribe(StreamSink<String>),
     Exit,
 }
@@ -29,15 +34,60 @@ fn unavailable() -> hbb_common::anyhow::Error {
 }
 
 pub(crate) fn startup() -> ResultType<()> {
+    let (home, bins) = paths()?;
+    // The FFI entry can be called from a Tokio thread. Perform the one-shot probe on its own runtime.
+    let attach = service::installed_owner()
+        || thread::spawn(|| -> ResultType<bool> {
+            Ok(tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(service::present()))
+        })
+        .join()
+        .map_err(|_| unavailable())??;
+    if attach {
+        attached(home)
+    } else {
+        own(&home, bins, false)
+    }
+}
+pub(super) fn paths() -> ResultType<(PathBuf, PathBuf)> {
     let exe = std::env::current_exe()?;
     let bins = exe
         .parent()
         .context("missing application directory")?
         .join("sidecar");
-    launch(&Config::path("DirectDesk"), bins)
+    Ok((Config::path("DirectDesk"), bins))
 }
-
+#[cfg(test)]
 pub(super) fn launch(home: &Path, bins: PathBuf) -> ResultType<()> {
+    own(home, bins, false)
+}
+pub(super) fn own(home: &Path, bins: PathBuf, managed: bool) -> ResultType<()> {
+    spawn_worker(move || {
+        let mut backend = Backend::new(home, bins)?;
+        backend.managed = managed;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(home.join("directdesk.lock"))?;
+        lock.try_lock().context("profile already owned")?;
+        Ok(move |executor: tokio::runtime::Runtime, rx| {
+            let _lease = lock;
+            executor.block_on(run(backend, rx));
+        })
+    })
+}
+pub(super) fn attached(home: PathBuf) -> ResultType<()> {
+    spawn_worker(|| {
+        Ok(move |executor: tokio::runtime::Runtime, rx| executor.block_on(run_attached(home, rx)))
+    })
+}
+fn spawn_worker<F: FnOnce(tokio::runtime::Runtime, mpsc::Receiver<Work>) + Send + 'static>(
+    prepare: impl FnOnce() -> ResultType<F>,
+) -> ResultType<()> {
     let mut owner = OWNER.lock().map_err(|_| unavailable())?;
     if owner.is_some() {
         return Ok(());
@@ -47,25 +97,14 @@ pub(super) fn launch(home: &Path, bins: PathBuf) -> ResultType<()> {
         *HOOK.get_or_init(|| shutdown_hooks::add_shutdown_hook(shutdown)),
         "could not register desktop cleanup"
     );
-    let backend = Backend::new(home, bins)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(home.join("directdesk.lock"))?;
-    lock.try_lock()
-        .context("another DirectDesk window owns this profile")?;
+    let run = prepare()?;
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let (tx, rx) = mpsc::channel(32);
     let join = thread::Builder::new()
         .name("directdesk-network".into())
-        .spawn(move || {
-            let _lease = lock;
-            executor.block_on(run(backend, rx));
-        })?;
+        .spawn(move || run(executor, rx))?;
     *owner = Some(Worker { tx, join });
     Ok(())
 }
@@ -78,13 +117,11 @@ pub extern "C" fn directdesk_shutdown() {
 }
 
 pub(crate) extern "C" fn shutdown() {
-    if let Ok(mut owner) = OWNER.lock() {
-        if let Some(worker) = owner.take() {
-            // Drop the last sender even if the queue is full. The owner drains and stops.
-            let _ = worker.tx.try_send(Work::Exit);
-            drop(worker.tx);
-            let _ = worker.join.join();
-        }
+    let worker = OWNER.lock().ok().and_then(|mut owner| owner.take());
+    if let Some(worker) = worker {
+        let _ = worker.tx.try_send(Work::Exit);
+        drop(worker.tx);
+        let _ = worker.join.join();
     }
 }
 
@@ -127,14 +164,56 @@ pub(super) fn release_session(peer: Uuid) -> ResultType<()> {
         .map_err(|_| unavailable())
 }
 pub(super) async fn forward(peer: Uuid) -> ResultType<SocketAddrV4> {
+    Ok(serde_json::from_value(
+        native(service::Native::Forward {
+            peer,
+            service: SERVICE.into(),
+        })
+        .await?,
+    )?)
+}
+pub(super) async fn native(op: service::Native) -> ResultType<Value> {
     let (tx, rx) = oneshot::channel();
     sender()?
-        .send(Work::Forward(peer, tx))
+        .send(Work::Native(op, tx))
         .await
         .map_err(|_| unavailable())?;
-    rx.await
-        .map_err(|_| unavailable())?
-        .map_err(|_| anyhow!("DirectLink peer unavailable"))
+    rx.await.map_err(|_| unavailable())?
+}
+pub(super) async fn service_request(peer: service::Peer, wire: service::Wire) -> ResultType<Value> {
+    let (tx, rx) = oneshot::channel();
+    sender()?
+        .send(Work::ServiceRequest(peer, wire, tx))
+        .await
+        .map_err(|_| unavailable())?;
+    rx.await.map_err(|_| unavailable())?
+}
+async fn run_attached(home: PathBuf, mut rx: mpsc::Receiver<Work>) {
+    tokio::spawn(super::proxy::watch());
+    let mut ui = attached::Attached::new(home);
+    let mut sink: Option<StreamSink<String>> = None;
+    let mut timer = tokio::time::interval(std::time::Duration::from_secs(2));
+    loop {
+        tokio::select! {
+            _=timer.tick(), if sink.is_some()=> {
+                if let Ok(status)=service::rpc(service::Wire::Command(Command::Status)).await {
+                    if !sink.as_ref().is_some_and(|s|s.add(status.to_string())){sink=None;}
+                }
+            }
+            work=rx.recv()=>match work {
+                Some(Work::Execute(cmd,reply))=>{
+                    let done=matches!(cmd,Command::Shutdown);
+                    let result=ui.execute(cmd).await.map_err(|_|anyhow!("DirectDesk service operation failed"));
+                    let _=reply.send(result);
+                    if done {return}
+                }
+                Some(Work::Native(op,reply))=>{let _=reply.send(service::rpc(service::Wire::Native(op)).await);}
+                Some(Work::Subscribe(next))=>{if let Some(old)=sink.replace(next){old.close();}}
+                Some(Work::ServiceRequest(_,_,reply))=>{let _=reply.send(Err(unavailable()));}
+                Some(Work::Exit)|None=>return,
+            }
+        }
+    }
 }
 
 async fn run(mut backend: Backend, mut rx: mpsc::Receiver<Work>) {
@@ -165,8 +244,9 @@ async fn run(mut backend: Backend, mut rx: mpsc::Receiver<Work>) {
                         return;
                     }
                 }
-                Some(Work::Forward(peer, tx)) => {
-                    let _ = tx.send(backend.net.ensure_forward(peer, SERVICE.into()).await);
+                Some(Work::ServiceRequest(peer,wire,reply)) => { let _=reply.send(backend.execute_service(&peer, wire).await); }
+                Some(Work::Native(op, tx)) => {
+                    let _ = tx.send(backend.native(op).await);
                     continue;
                 }
                 Some(Work::Subscribe(new)) => {
@@ -176,7 +256,7 @@ async fn run(mut backend: Backend, mut rx: mpsc::Receiver<Work>) {
             }
         }
         if let Some(s) = &sink {
-            let snapshot = json!({"runtime": &*watch.borrow_and_update(),
+            let snapshot = json!({"managed":backend.managed,"runtime": &*watch.borrow_and_update(),
                 "controlled": backend.listener.as_ref().is_some_and(listener::Listener::enabled)});
             if !s.add(snapshot.to_string()) {
                 sink = None;
@@ -185,7 +265,7 @@ async fn run(mut backend: Backend, mut rx: mpsc::Receiver<Work>) {
     }
     // A native exit hook may run after VM teardown. Let the sink go out of scope
     // without posting a close message to Dart.
-    if backend.stop().await.is_err() {
+    if backend.owner_exit().await.is_err() {
         log::warn!("DirectLink profile cleanup requires attention");
     }
 }

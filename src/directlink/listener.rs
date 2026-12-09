@@ -82,7 +82,7 @@ fn bind_pair(port: u16) -> std::io::Result<(std::net::TcpListener, UdpSocket)> {
 }
 
 impl Listener {
-    pub(super) async fn bind(port: u16) -> ResultType<Self> {
+    pub(super) async fn bind(port: u16, managed: bool) -> ResultType<Self> {
         ensure!(incoming_allowed(), "RustDesk incoming sessions disabled");
         let (tcp, udp) = bind_pair(port)?;
         tcp.set_nonblocking(true)?;
@@ -97,18 +97,14 @@ impl Listener {
                         let Ok(local) = socket.local_addr() else {
                             continue;
                         };
+                        if managed {
+                            super::service::incoming_socket(socket);
+                            continue;
+                        }
                         let server = server.get_or_insert_with(crate::server::new).clone();
                         tokio::spawn(async move {
                             let _ = socket.set_nodelay(true);
-                            // Same admission, challenge and interactive authorization as native direct IP.
-                            let _ = crate::server::create_tcp_connection(
-                                server,
-                                Stream::from(socket, local),
-                                addr,
-                                false,
-                                Default::default(),
-                            )
-                            .await;
+                            serve(server, Stream::from(socket, local), addr, false).await;
                         });
                     }
                     Ok(_) => {}
@@ -132,6 +128,21 @@ impl Listener {
         self.allow(false);
         self.accept.abort();
         let _ = (&mut self.accept).await;
+    }
+}
+
+pub(super) async fn serve(
+    server: crate::server::ServerPtr,
+    stream: Stream,
+    addr: std::net::SocketAddr,
+    managed: bool,
+) {
+    if incoming_allowed() {
+        let _ = super::channel::scope(
+            managed,
+            crate::server::create_tcp_connection(server, stream, addr, false, Default::default()),
+        )
+        .await;
     }
 }
 

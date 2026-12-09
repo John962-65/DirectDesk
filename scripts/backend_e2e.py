@@ -27,13 +27,22 @@ def wait(label, fn, timeout=45):
 
 
 class Instance:
-    def __init__(self, stack, root, label, binary, bins):
+    def __init__(self, stack, root, label, binary, bins, role="standalone", uid=None):
         self.dir = root / label
         self.dir.mkdir(mode=0o700)
         side = self.dir / "sidecar"
         side.mkdir()
         # Record only the identity of the exact child created by this instance.
-        (side / "easytier-cli").symlink_to(bins / "easytier-cli")
+        cli = side / "easytier-cli"
+        if role == "service":
+            cli.write_text('#!/bin/sh\nset -eu\n'
+                           'if [ -f "$DIRECTDESK_LAB/peer-fault" ]; then\n'
+                           '  for op do\n'
+                           '    if [ "$op" = peer ]; then : > "$DIRECTDESK_LAB/peer-fault-seen"; exit 1; fi\n'
+                           '  done\nfi\nexec "$DIRECTDESK_LAB_BIN/easytier-cli" "$@"\n')
+            cli.chmod(0o700)
+        else:
+            cli.symlink_to(bins / "easytier-cli")
         wrapper = side / "easytier-core"
         wrapper.write_text('#!/bin/sh\nset -eu\numask 077\nprintf "%s %s\\n" "$$" "$4" > "$DIRECTDESK_LAB/node"\nexec "$DIRECTDESK_LAB_BIN/easytier-core" "$@"\n')
         wrapper.chmod(0o700)
@@ -41,15 +50,21 @@ class Instance:
         control.bind(str(self.dir / "control.sock"))
         control.listen()
         control.settimeout(30)
-        env = dict(os.environ, DIRECTDESK_LAB=str(self.dir), DIRECTDESK_LAB_BIN=str(bins),
+        env = dict(os.environ, DIRECTDESK_LAB=str(self.dir), DIRECTDESK_LAB_BIN=str(bins), DIRECTDESK_LAB_ROLE=role,
                    XDG_CONFIG_HOME=str(self.dir / "config"), XDG_DATA_HOME=str(self.dir / "data"),
                    XDG_SESSION_TYPE="x11",
                    TOKIO_WORKER_THREADS="2", RUST_BACKTRACE="1")
+        credentials = {}
+        if uid is not None:
+            os.chown(self.dir, uid, uid)
+            os.chown(self.dir / "control.sock", uid, uid)
+            env["HOME"] = env["XDG_RUNTIME_DIR"] = str(self.dir)
+            credentials = dict(user=uid, group=uid, extra_groups=[])
         self.errors = tempfile.TemporaryFile()
         stack.callback(self.errors.close)
         self.child = subprocess.Popen([binary, "--ignored", "--exact", "directlink::tests::isolated::instance",
                                        "--nocapture"], env=env, cwd=self.dir, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.DEVNULL, stderr=self.errors)
+                                      stdout=subprocess.DEVNULL, stderr=self.errors, **credentials)
         stack.callback(self.clean)
         conn, _ = control.accept()
         stack.enter_context(conn)

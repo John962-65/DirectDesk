@@ -1,10 +1,15 @@
 //! Desktop-only integration with the pinned DirectLink runtime.
+mod attached;
+pub(crate) mod channel;
 mod clipboard;
-mod listener;
+pub(crate) mod listener;
+pub(crate) mod proxy;
+pub(crate) mod service;
 mod worker;
 use directlink_bridge::{
     DirectLinkRuntime, Network, PairingCode, Profile, Report, SignalingMode, Transport,
 };
+use directlink_core::trust::TrustRequest;
 use directlink_core::{
     config::Acceleration,
     daemon::{self, Request},
@@ -14,7 +19,7 @@ use hbb_common::{
     anyhow::{anyhow, bail, ensure, Context},
     tokio, ResultType,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     net::SocketAddrV4,
@@ -26,9 +31,21 @@ pub(crate) use worker::{events, request, startup};
 
 const SERVICE: &str = "rustdesk";
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Command {
+pub(crate) enum Command {
+    TrustStatus,
+    DeviceKey,
+    SetTrustMode {
+        enabled: bool,
+    },
+    TrustDevice {
+        peer: Uuid,
+        public_key: String,
+    },
+    RevokeTrust {
+        peer: Uuid,
+    },
     Start,
     Stop,
     Shutdown,
@@ -83,7 +100,24 @@ enum Command {
     },
 }
 
+impl Command {
+    fn service_safe(&self) -> bool {
+        !matches!(
+            self,
+            Self::Shutdown
+                | Self::ExportDiagnostics { .. }
+                | Self::Ssh { .. }
+                | Self::CopyPairCode
+                | Self::Connect {
+                    in_main_window: false,
+                    ..
+                }
+        )
+    }
+}
+
 struct Backend {
+    managed: bool,
     net: DirectLinkRuntime,
     home: PathBuf,
     listener: Option<listener::Listener>,
@@ -98,6 +132,7 @@ impl Backend {
             "invalid DirectDesk installation"
         );
         Ok(Self {
+            managed: false,
             net: DirectLinkRuntime::new(home, Some(bins))?,
             home: home.to_owned(),
             listener: None,
@@ -109,21 +144,40 @@ impl Backend {
         Ok(self.home.join("config.toml").try_exists()?)
     }
     async fn start(&mut self) -> ResultType<()> {
-        // A previous hard exit can leave the desired ACL on disk while its listener is gone.
-        if self.listener.is_none()
-            && Profile::load(&self.home)?
-                .services
-                .get(SERVICE)
-                .is_some_and(|v| v.enabled)
-        {
+        let desired = Profile::load(&self.home)?
+            .services
+            .get(SERVICE)
+            .is_some_and(|v| v.enabled);
+        if self.managed && desired && self.listener.is_none() {
+            // Reserve both sockets before the sidecar can apply the persisted ACL.
+            match listener::Listener::bind(listener::port(&Profile::load(&self.home)?)?, true).await
+            {
+                Ok(l) => self.listener = Some(l),
+                Err(e) => {
+                    self.net.set_service_exposed(SERVICE.into(), false).await?;
+                    return Err(e);
+                }
+            }
+        } else if desired && self.listener.is_none() {
             self.net.set_service_exposed(SERVICE.into(), false).await?;
         }
-        self.net.start().await
+        self.net.start().await?;
+        if self.managed && desired {
+            if let Some(l) = &self.listener {
+                l.allow(true);
+            }
+        }
+        Ok(())
     }
     async fn controlled(&mut self, enabled: bool) -> ResultType<()> {
         if enabled && self.listener.is_none() {
-            self.listener =
-                Some(listener::Listener::bind(listener::port(&Profile::load(&self.home)?)?).await?);
+            self.listener = Some(
+                listener::Listener::bind(
+                    listener::port(&Profile::load(&self.home)?)?,
+                    self.managed,
+                )
+                .await?,
+            );
         }
         if let Some(listener) = &self.listener {
             listener.allow(false);
@@ -165,8 +219,42 @@ impl Backend {
         self.close_listener().await;
         stopped.and(revoke)
     }
+    async fn owner_exit(&mut self) -> ResultType<()> {
+        if self.managed {
+            if let Some(l) = &self.listener {
+                l.allow(false);
+            }
+            let stopped = self.net.stop().await;
+            self.close_listener().await;
+            stopped
+        } else {
+            self.stop().await
+        }
+    }
+    async fn trust(&self, op: TrustRequest) -> ResultType<Value> {
+        let home = self.home.clone();
+        tokio::task::spawn_blocking(move || {
+            let id = Profile::load(&home)?.node_id;
+            daemon::request_for(&home, Some(id), Request::Trust(op))
+        })
+        .await?
+    }
     async fn execute(&mut self, command: Command) -> ResultType<Value> {
         match command {
+            Command::TrustStatus => return self.trust(TrustRequest::Status).await,
+            Command::DeviceKey => return self.trust(TrustRequest::Identity).await,
+            Command::SetTrustMode { enabled } => {
+                return self.trust(TrustRequest::SetMode(enabled)).await
+            }
+            Command::TrustDevice { peer, public_key } => {
+                return self
+                    .trust(TrustRequest::Pin {
+                        device: peer,
+                        public_key,
+                    })
+                    .await
+            }
+            Command::RevokeTrust { peer } => return self.trust(TrustRequest::Revoke(peer)).await,
             Command::Start => self.start().await?,
             Command::Stop => self.stop().await?,
             Command::Shutdown => {
@@ -174,8 +262,10 @@ impl Backend {
                 self.stop().await?;
             }
             Command::Status => {
-                return Ok(json!({"runtime": &*self.net.subscribe().borrow(),
-                "controlled": self.listener.as_ref().is_some_and(listener::Listener::enabled)}))
+                return Ok(
+                    json!({"managed":self.managed,"runtime": &*self.net.subscribe().borrow(),
+                "controlled": self.listener.as_ref().is_some_and(listener::Listener::enabled)}),
+                )
             }
             Command::PairCreate { network, name } => {
                 let code = self.net.pair_create(network, name, vec![]).await?;

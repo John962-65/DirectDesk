@@ -1,13 +1,22 @@
 [workspace]
 resolver = "2"
-members = ["build/rustdesk", "build/rustdesk/libs/scrap", "build/rustdesk/libs/hbb_common", "build/rustdesk/libs/base", "build/rustdesk/libs/enigo", "build/rustdesk/libs/clipboard", "build/rustdesk/libs/virtual_display", "build/rustdesk/libs/virtual_display/dylib", "build/rustdesk/libs/portable", "build/rustdesk/libs/remote_printer"]
+members = ["build/directlink/crates/directlink-core", "build/directlink/crates/directlink-platform", "build/directlink/crates/directlink-bridge", "build/rustdesk", "build/rustdesk/libs/scrap", "build/rustdesk/libs/hbb_common", "build/rustdesk/libs/base", "build/rustdesk/libs/enigo", "build/rustdesk/libs/clipboard", "build/rustdesk/libs/virtual_display", "build/rustdesk/libs/virtual_display/dylib", "build/rustdesk/libs/portable", "build/rustdesk/libs/remote_printer"]
 default-members = ["build/rustdesk"]
-exclude = ["upstream/rustdesk", "build/rustdesk/vdi/host"]
+exclude = ["upstream/directlink", "upstream/rustdesk", "build/rustdesk/vdi/host"]
+
+[workspace.package]
+edition = "2021"
+publish = false
 
 [workspace.dependencies]
-directlink-bridge = { git = "https://github.com/John962-65/DirectLink", rev = "be56eb8113f421365843c9314fe7324ab55dc128", version = "=0.2.0" }
-directlink-core = { git = "https://github.com/John962-65/DirectLink", rev = "be56eb8113f421365843c9314fe7324ab55dc128", version = "=0.2.0" }
-directlink-platform = { git = "https://github.com/John962-65/DirectLink", rev = "be56eb8113f421365843c9314fe7324ab55dc128", version = "=0.2.0" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+tempfile = "3"
+directlink-bridge = { path = "build/directlink/crates/directlink-bridge", version = "=0.2.0" }
+directlink-core = { path = "build/directlink/crates/directlink-core", version = "=0.2.0" }
+directlink-platform = { path = "build/directlink/crates/directlink-platform", version = "=0.2.0" }
 
 # Workspace-level patches and profiles from RustDesk 1.5.4.
 [patch.crates-io]

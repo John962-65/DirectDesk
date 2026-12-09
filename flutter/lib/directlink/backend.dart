@@ -56,6 +56,15 @@ class DirectLinkBackend {
       await _call('release', {'peer': peerId, 'service': service});
   Future<void> setControlled(bool enabled) async =>
       await _call('set_controlled', {'enabled': enabled});
+  Future<Map<String, dynamic>> trustStatus() async =>
+      await _call('trust_status');
+  Future<String> deviceKey() async => await _call('device_key');
+  Future<void> setTrustMode(bool enabled) async =>
+      await _call('set_trust_mode', {'enabled': enabled});
+  Future<void> trustDevice(String peer, String key) async =>
+      await _call('trust_device', {'peer': peer, 'public_key': key});
+  Future<void> revokeTrust(String peer) async =>
+      await _call('revoke_trust', {'peer': peer});
   Future<void> forceDisconnect() async => await _call('force_disconnect');
 
   Future<void> openSsh(String peerId) async =>

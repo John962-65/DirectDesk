@@ -36,6 +36,8 @@ mod isolated {
         executor: &tokio::runtime::Runtime,
         peer: Uuid,
         password: Option<&str>,
+        mode: &str,
+        held: &mut Option<(hbb_common::Stream, Uuid)>,
     ) -> ResultType<Value> {
         let alias = format!("directlink-{peer}");
         let id = Uuid::new_v4();
@@ -71,9 +73,10 @@ mod isolated {
                     Some(message::Union::Hash(hash))
                         if !hash.salt.is_empty() && !hash.challenge.is_empty() =>
                     {
-                        let Some(password) = password else {
+                        if password.is_none() && mode == "challenge" {
                             return Ok(json!(true));
-                        };
+                        }
+                        let password = password.unwrap_or_default();
                         let mut trust = Default::default();
                         ensure!(
                             session
@@ -81,6 +84,36 @@ mod isolated {
                                 .await,
                             "native login send"
                         );
+                        if mode == "prompt" {
+                            let verify = async {
+                                loop {
+                                    let data =
+                                        stream.next().await.context("closed pending login")??;
+                                    match Message::parse_from_bytes(&data)?.union {
+                                        Some(message::Union::LoginResponse(login)) => match login
+                                            .union
+                                        {
+                                            Some(login_response::Union::PeerInfo(_)) => {
+                                                bail!("unexpected authorization")
+                                            }
+                                            Some(login_response::Union::Error(_)) => return Ok(()),
+                                            _ => {}
+                                        },
+                                        Some(message::Union::VideoFrame(_)) => {
+                                            bail!("frame before authorization")
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            };
+                            if let Ok(res) =
+                                tokio::time::timeout(std::time::Duration::from_secs(2), verify)
+                                    .await
+                            {
+                                res?;
+                            }
+                            return Ok(json!(true));
+                        }
                         let mut authorized = false;
                         loop {
                             let data = stream
@@ -101,6 +134,9 @@ mod isolated {
                                         frame.union
                                     {
                                         if v.frames.iter().any(|packet| !packet.data.is_empty()) {
+                                            if mode == "hold" {
+                                                *held = Some((stream, id));
+                                            }
                                             return Ok(json!(true));
                                         }
                                     }
@@ -114,8 +150,29 @@ mod isolated {
             })
             .await
         });
-        crate::flutter::sessions::remove_session_by_session_id(&id);
+        if held.as_ref().is_none_or(|(_, active)| *active != id) {
+            crate::flutter::sessions::remove_session_by_session_id(&id);
+        }
         result?
+    }
+
+    // A real non-root listener at the expected private lab path must be rejected before any request.
+    #[test]
+    #[ignore = "scripts/service_e2e.py supplies an isolated Unix socket and account"]
+    fn rejects_unprivileged_service() -> ResultType<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        assert_ne!(unsafe { hbb_common::libc::geteuid() }, 0);
+        *hbb_common::config::APP_NAME.write().unwrap() = format!("fixture-{}", Uuid::new_v4());
+        let dir = PathBuf::from(hbb_common::config::Config::ipc_path(crate::POSTFIX_SERVICE));
+        std::fs::create_dir(dir.parent().unwrap())?;
+        let _endpoint = std::os::unix::net::UnixListener::bind(&dir)?;
+        ensure!(
+            !rt.block_on(service::present()),
+            "accepted a non-root service"
+        );
+        Ok(())
     }
 
     #[test]
@@ -123,12 +180,24 @@ mod isolated {
     fn instance() -> ResultType<()> {
         let dir = PathBuf::from(std::env::var_os("DIRECTDESK_LAB").context("missing private lab")?);
         let profile = dir.join("profile");
-        worker::launch(&profile, dir.join("sidecar"))?;
+        let role = std::env::var("DIRECTDESK_LAB_ROLE").unwrap_or_default();
+        match role.as_str() {
+            "service" => {
+                worker::own(&profile, dir.join("sidecar"), true)?;
+                std::thread::spawn(|| {
+                    let _ = crate::ipc::start(crate::POSTFIX_SERVICE);
+                });
+            }
+            "gui" => worker::startup()?,
+            "agent" => service::start_session_agent(),
+            _ => worker::launch(&profile, dir.join("sidecar"))?,
+        }
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let mut stream = UnixStream::connect(dir.join("control.sock"))?;
         let mut lines = BufReader::new(stream.try_clone()?).lines();
+        let mut held = None;
         while let Some(line) = lines.next().transpose()? {
             let q: Value = serde_json::from_str(&line)?;
             let result: ResultType<Value> = (|| match q["op"].as_str() {
@@ -136,7 +205,37 @@ mod isolated {
                     &executor,
                     serde_json::from_value(q["peer"].clone())?,
                     q["password"].as_str(),
+                    q["mode"].as_str().unwrap_or("challenge"),
+                    &mut held,
                 ),
+                Some("fixture_held") => {
+                    let (stream, id) = held.as_mut().context("no established session")?;
+                    let closed = q["closed"].as_bool().unwrap_or(false);
+                    let verified = executor.block_on(async {
+                        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            loop {
+                                match stream.next().await {
+                                    Some(Ok(data)) => {
+                                        if matches!(
+                                            Message::parse_from_bytes(&data)?.union,
+                                            Some(message::Union::VideoFrame(_))
+                                        ) && !closed
+                                        {
+                                            return Ok::<bool, hbb_common::anyhow::Error>(true);
+                                        }
+                                    }
+                                    _ => return Ok(closed),
+                                }
+                            }
+                        })
+                        .await
+                    });
+                    if closed {
+                        crate::flutter::sessions::remove_session_by_session_id(id);
+                        held.take();
+                    }
+                    Ok(json!(verified??))
+                }
                 Some("fixture_port") => Ok(json!(executor
                     .block_on(worker::forward(serde_json::from_value(q["peer"].clone())?))?
                     .port())),

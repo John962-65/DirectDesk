@@ -1,118 +1,3 @@
-diff --git a/flutter/lib/web/bridge.dart b/flutter/lib/web/bridge.dart
-index 02b4b5b..6635b87 100644
---- a/flutter/lib/web/bridge.dart
-+++ b/flutter/lib/web/bridge.dart
-@@ -1658,6 +1658,12 @@ class RustdeskImpl {
-         () => js.context.callMethod('getByName', ['account_auth_result']));
-   }
- 
-+  Future<String> directlinkRequest({required String input, dynamic hint}) =>
-+      Future.error(UnsupportedError('DirectLink requires desktop'));
-+
-+  Stream<String> directlinkEvents({dynamic hint}) =>
-+      Stream.error(UnsupportedError('DirectLink requires desktop'));
-+
-   Future<void> mainOnMainWindowClose({dynamic hint}) {
-     throw UnimplementedError("mainOnMainWindowClose");
-   }
-diff --git a/flutter/windows/runner/main.cpp b/flutter/windows/runner/main.cpp
-index 4ac6b99..ce3d03d 100644
---- a/flutter/windows/runner/main.cpp
-+++ b/flutter/windows/runner/main.cpp
-@@ -191,6 +191,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
-     ::DispatchMessage(&msg);
-   }
- 
-+  if (auto stop = reinterpret_cast<void (*)()>(GetProcAddress(hInstance, "directdesk_shutdown"))) {
-+    stop();
-+  }
-   ::CoUninitialize();
-   return EXIT_SUCCESS;
- }
-diff --git a/src/client.rs b/src/client.rs
-index 1558f4d..6cc66fc 100644
---- a/src/client.rs
-+++ b/src/client.rs
-@@ -437,6 +437,12 @@ impl Client {
-             bail!("Incoming only mode");
-         }
-         // to-do: remember the port for each peer, so that we can retry easier
-+        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-+        let directlink_endpoint = crate::directlink::endpoint(peer).await?;
-+        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-+        let directlink_addr = directlink_endpoint.map(|addr| addr.to_string());
-+        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-+        let peer = directlink_addr.as_deref().unwrap_or(peer);
-         if hbb_common::is_ip_str(peer) {
-             return Ok((
-                 (
-@@ -3792,6 +3798,8 @@ impl LoginConfigHandler {
-         } else {
-             (my_id, self.id.clone())
-         };
-+        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-+        let pure_id = crate::directlink::login_target(pure_id);
-         let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
-         if avatar.is_empty() {
-             avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
-diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
-index dd48213..2074d9f 100644
---- a/src/flutter_ffi.rs
-+++ b/src/flutter_ffi.rs
-@@ -90,6 +90,10 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
- 
- #[inline]
- pub fn start_global_event_stream(s: StreamSink<String>, app_type: String) -> ResultType<()> {
-+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-+    if app_type == flutter::APP_TYPE_MAIN && crate::directlink::startup().is_err() {
-+        log::warn!("DirectLink desktop runtime unavailable");
-+    }
-     super::flutter::start_global_event_stream(s, app_type)
- }
- 
-@@ -314,6 +318,8 @@ pub fn session_close(session_id: SessionID) {
-         crate::keyboard::release_remote_keys("map");
-         session.close_event_stream(session_id);
-         session.close();
-+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-+        crate::directlink::session_closed(&session.lc.read().unwrap().get_id());
-     }
- }
- 
-@@ -1869,6 +1875,20 @@ pub fn main_init(app_dir: String, custom_client_config: String) {
-     crate::keyboard::shortcuts::reload_from_config();
- }
- 
-+pub fn directlink_request(input: String) -> hbb_common::anyhow::Result<String> {
-+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-+    return crate::directlink::request(input);
-+    #[cfg(any(target_os = "android", target_os = "ios"))]
-+    hbb_common::bail!("DirectLink requires desktop")
-+}
-+
-+pub fn directlink_events(s: StreamSink<String>) -> ResultType<()> {
-+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-+    return crate::directlink::events(s);
-+    #[cfg(any(target_os = "android", target_os = "ios"))]
-+    hbb_common::bail!("DirectLink requires desktop")
-+}
-+
- pub fn main_device_id(id: String) {
-     *crate::common::DEVICE_ID.lock().unwrap() = id;
- }
-diff --git a/src/lib.rs b/src/lib.rs
-index f6e48a1..3fc2d4c 100644
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -13,6 +13,8 @@ pub use platform::{
- mod server;
- #[cfg(not(any(target_os = "ios")))]
- pub use self::server::*;
-+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-+mod directlink;
- mod client;
- mod lan;
- #[cfg(not(any(target_os = "ios")))]
 diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
 index 17dc0fc..83c6cc1 100644
 --- a/flutter/lib/common.dart
@@ -153,3 +38,511 @@ index 6440e55..341600f 100644
    }
  
    @override
+diff --git a/flutter/lib/web/bridge.dart b/flutter/lib/web/bridge.dart
+index 02b4b5b..6635b87 100644
+--- a/flutter/lib/web/bridge.dart
++++ b/flutter/lib/web/bridge.dart
+@@ -1658,6 +1658,12 @@ class RustdeskImpl {
+         () => js.context.callMethod('getByName', ['account_auth_result']));
+   }
+ 
++  Future<String> directlinkRequest({required String input, dynamic hint}) =>
++      Future.error(UnsupportedError('DirectLink requires desktop'));
++
++  Stream<String> directlinkEvents({dynamic hint}) =>
++      Stream.error(UnsupportedError('DirectLink requires desktop'));
++
+   Future<void> mainOnMainWindowClose({dynamic hint}) {
+     throw UnimplementedError("mainOnMainWindowClose");
+   }
+diff --git a/flutter/windows/runner/main.cpp b/flutter/windows/runner/main.cpp
+index 4ac6b99..ce3d03d 100644
+--- a/flutter/windows/runner/main.cpp
++++ b/flutter/windows/runner/main.cpp
+@@ -191,6 +191,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+     ::DispatchMessage(&msg);
+   }
+ 
++  if (auto stop = reinterpret_cast<void (*)()>(GetProcAddress(hInstance, "directdesk_shutdown"))) {
++    stop();
++  }
+   ::CoUninitialize();
+   return EXIT_SUCCESS;
+ }
+diff --git a/libs/base/protos/message.proto b/libs/base/protos/message.proto
+index 5f920bc..751254e 100644
+--- a/libs/base/protos/message.proto
++++ b/libs/base/protos/message.proto
+@@ -86,6 +86,7 @@ message LoginRequest {
+   string avatar = 17;
+   bytes trusted_device_v2_token = 18;
+   bool trusted_device_v2_supported = 19;
++  bytes directdesk_session_grant = 20;
+ }
+ 
+ message Terminal {
+@@ -333,6 +334,7 @@ message CursorPosition {
+ message Hash {
+   string salt = 1;
+   string challenge = 2;
++  bytes directdesk_session_challenge = 3;
+ }
+ 
+ enum ClipboardFormat {
+@@ -1003,6 +1005,7 @@ message PortForwardChannel {
+ }
+ 
+ message Message {
++  bytes directdesk_channel_ready = 35;
+   oneof union {
+     SignedId signed_id = 3;
+     PublicKey public_key = 4;
+diff --git a/res/rustdesk.service b/res/rustdesk.service
+index 1b3feb1..ade872e 100644
+--- a/res/rustdesk.service
++++ b/res/rustdesk.service
+@@ -6,13 +6,7 @@ After=systemd-user-sessions.service
+ [Service]
+ Type=simple
+ ExecStart=/usr/bin/rustdesk --service
+-# kill --tray and --server both
+-ExecStop=pkill -f "rustdesk --"
+-# below two lines do not work, have to use above one line
+-#ExecStop=pkill -f "rustdesk --tray"
+-#ExecStop=pkill -f "rustdesk --server"
+-PIDFile=/run/rustdesk.pid
+-KillMode=mixed
++KillMode=control-group
+ TimeoutStopSec=30
+ User=root
+ LimitNOFILE=100000
+diff --git a/src/client.rs b/src/client.rs
+index 1558f4d..c0662e2 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -437,6 +437,12 @@ impl Client {
+             bail!("Incoming only mode");
+         }
+         // to-do: remember the port for each peer, so that we can retry easier
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let directlink_endpoint = crate::directlink::endpoint(peer).await?;
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let directlink_addr = directlink_endpoint.map(|addr| addr.to_string());
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let peer = directlink_addr.as_deref().unwrap_or(peer);
+         if hbb_common::is_ip_str(peer) {
+             return Ok((
+                 (
+@@ -3792,6 +3798,8 @@ impl LoginConfigHandler {
+         } else {
+             (my_id, self.id.clone())
+         };
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let pure_id = crate::directlink::login_target(pure_id);
+         let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
+         if avatar.is_empty() {
+             avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
+@@ -4697,6 +4705,23 @@ pub async fn handle_hash(
+             return false;
+         }
+     }
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    if !hash.directdesk_session_challenge.is_empty() {
++        let target = {
++            let config = lc.read().unwrap();
++            (config.conn_type == ConnType::DEFAULT_CONN && !config.skips_saved_password()).then(|| config.get_id().to_owned())
++        };
++        if let Some(id) = target {
++            if let Some((grant, channel)) = crate::directlink::channel::offer(&id, &hash.directdesk_session_challenge).await {
++                let mut msg = lc.read().unwrap().create_login_msg(String::new(), String::new(), Vec::new());
++                if let Some(message::Union::LoginRequest(ref mut lr)) = msg.union {
++                    lr.directdesk_session_grant = grant.into();
++                    if let Err(err) = channel.send_offer(peer, &msg, &hash.directdesk_session_challenge).await { interface.on_error(&err.to_string()); return false; }
++                    return true;
++                }
++            }
++        }
++    }
+     // last password
+     let mut password = lc.read().unwrap().password.clone();
+     // preset password
+diff --git a/src/core_main.rs b/src/core_main.rs
+index b919b52..90bf8ea 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -378,6 +378,8 @@ pub fn core_main() -> Option<CoreMainAction> {
+             }
+         } else if args[0] == "--tray" {
+             if !crate::check_process("--tray", true) {
++                #[cfg(feature = "flutter")]
++                crate::directlink::proxy::start_tray();
+                 crate::tray::start_tray();
+             }
+             return None;
+@@ -395,9 +397,12 @@ pub fn core_main() -> Option<CoreMainAction> {
+             return None;
+         } else if args[0] == "--server" {
+             log::info!("start --server with user {}", crate::username());
++            #[cfg(feature = "flutter")]
++            crate::directlink::service::start_session_agent();
+             #[cfg(target_os = "linux")]
+             {
+                 hbb_common::allow_err!(crate::platform::check_autostart_config());
++                #[cfg(not(feature = "flutter"))]
+                 std::process::Command::new("pkill")
+                     .arg("-f")
+                     .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+index dd48213..a6f639b 100644
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -90,6 +90,10 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
+ 
+ #[inline]
+ pub fn start_global_event_stream(s: StreamSink<String>, app_type: String) -> ResultType<()> {
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    if app_type == flutter::APP_TYPE_MAIN && crate::directlink::startup().is_err() {
++        log::warn!("DirectLink desktop runtime unavailable");
++    }
+     super::flutter::start_global_event_stream(s, app_type)
+ }
+ 
+@@ -314,6 +318,8 @@ pub fn session_close(session_id: SessionID) {
+         crate::keyboard::release_remote_keys("map");
+         session.close_event_stream(session_id);
+         session.close();
++        #[cfg(not(any(target_os = "android", target_os = "ios")))]
++        crate::directlink::session_closed(session.lc.read().unwrap().get_id());
+     }
+ }
+ 
+@@ -1869,6 +1875,20 @@ pub fn main_init(app_dir: String, custom_client_config: String) {
+     crate::keyboard::shortcuts::reload_from_config();
+ }
+ 
++pub fn directlink_request(input: String) -> hbb_common::anyhow::Result<String> {
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    return crate::directlink::request(input);
++    #[cfg(any(target_os = "android", target_os = "ios"))]
++    hbb_common::bail!("DirectLink requires desktop")
++}
++
++pub fn directlink_events(s: StreamSink<String>) -> ResultType<()> {
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    return crate::directlink::events(s);
++    #[cfg(any(target_os = "android", target_os = "ios"))]
++    hbb_common::bail!("DirectLink requires desktop")
++}
++
+ pub fn main_device_id(id: String) {
+     *crate::common::DEVICE_ID.lock().unwrap() = id;
+ }
+diff --git a/src/ipc.rs b/src/ipc.rs
+index aa19574..9d1b267 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -345,7 +345,10 @@ pub enum SwitchSidesUuidAction {
+ 
+ #[derive(Debug, Serialize, Deserialize, Clone)]
+ #[serde(tag = "t", content = "c")]
++#[allow(private_interfaces)]
+ pub enum Data {
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    DirectDesk(crate::directlink::service::Wire),
+     Login {
+         id: i32,
+         is_file_transfer: bool,
+@@ -679,6 +682,16 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
+                                     // uinput IPC paths while still minimizing exposed message surface here.
+                                     #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                     if postfix == crate::POSTFIX_SERVICE {
++                                        #[cfg(feature = "flutter")]
++                                        if let Data::DirectDesk(wire) = data {
++                                            use crate::directlink::service::{self, Peer};
++                                            if let Some(uid) = stream.peer_uid() {
++                                                let display = wire.display_operation()
++                                                    && unix_credentials::verify_sync_client(&stream).await.is_ok();
++                                                service::handle(wire, stream, Peer::unix(uid, display)).await;
++                                            }
++                                            return;
++                                        }
+                                         if matches!(&data, Data::SyncConfig(_)) {
+                                             if let Err(err) = unix_credentials::verify_sync_client(&stream).await {
+                                                 ipc_auth::log_rejected_sync_client(err);
+@@ -1727,6 +1740,14 @@ where
+         }
+     }
+ 
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    pub(crate) fn into_directdesk_transport(self) -> impl AsyncRead + AsyncWrite + Unpin {
++        use hbb_common::tokio::io::{self, AsyncReadExt};
++        let parts = self.inner.into_parts();
++        let (reader, writer) = io::split(parts.io);
++        io::join(std::io::Cursor::new(parts.read_buf).chain(reader), writer)
++    }
++
+     pub async fn send(&mut self, data: &Data) -> ResultType<()> {
+         let v = serde_json::to_vec(data)?;
+         self.inner.send(bytes::Bytes::from(v)).await?;
+diff --git a/src/ipc/windows.rs b/src/ipc/windows.rs
+index b98729c..5ec747a 100644
+--- a/src/ipc/windows.rs
++++ b/src/ipc/windows.rs
+@@ -196,6 +196,32 @@ fn sid_string(sid: PSID) -> ResultType<String> {
+     Ok(unsafe { string.to_string() }?)
+ }
+ 
++#[cfg(feature = "flutter")]
++impl super::Connection {
++    // Called synchronously immediately after reading the authenticated pipe message.
++    pub(crate) fn directdesk_client_sid(&self) -> ResultType<String> {
++        use std::os::windows::io::{FromRawHandle, OwnedHandle};
++        use windows::Win32::{
++            Security::{RevertToSelf, TOKEN_QUERY, TOKEN_USER},
++            System::{Pipes::ImpersonateNamedPipeClient, Threading::{GetCurrentThread, OpenThreadToken}},
++        };
++        unsafe {
++            ImpersonateNamedPipeClient(HANDLE(self.inner.get_ref().as_raw_handle()))?;
++            let mut token = HANDLE::default();
++            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
++            // Never continue work on a service thread with a client's token.
++            if RevertToSelf().is_err() {
++                std::process::abort();
++            }
++            opened?;
++            let _token = OwnedHandle::from_raw_handle(token.0);
++            let bytes = platform::read_token_user_buffer(token, "pipe client")?;
++            let user = std::ptr::read_unaligned(bytes.as_ptr().cast::<TOKEN_USER>());
++            sid_string(user.User.Sid)
++        }
++    }
++}
++
+ #[cfg(test)]
+ #[path = "windows_tests.rs"]
+ mod tests;
+diff --git a/src/lib.rs b/src/lib.rs
+index f6e48a1..3fc2d4c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,6 +13,8 @@ pub use platform::{
+ mod server;
+ #[cfg(not(any(target_os = "ios")))]
+ pub use self::server::*;
++#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++mod directlink;
+ mod client;
+ mod lan;
+ #[cfg(not(any(target_os = "ios")))]
+diff --git a/src/platform/linux.rs b/src/platform/linux.rs
+index 0ac43fd..16ce6d2 100644
+--- a/src/platform/linux.rs
++++ b/src/platform/linux.rs
+@@ -1224,6 +1224,7 @@ fn set_x11_env(desktop: &Desktop) {
+ }
+ 
+ #[inline]
++#[cfg(not(feature = "flutter"))]
+ fn stop_rustdesk_servers() {
+     let _ = run_cmds(&format!(
+         r##"ps -ef | grep -E '{} +--server' | awk '{{print $2}}' | xargs -r kill -9"##,
+@@ -1333,12 +1334,16 @@ fn is_system_preparing_for_sleep() -> bool {
+ // to-do: stop_server(&mut user_server); may not stop child correctly
+ // stop_rustdesk_servers() is just a temp solution here.
+ fn force_stop_server() {
++    #[cfg(not(feature = "flutter"))]
+     stop_rustdesk_servers();
+     sleep_millis(super::SERVICE_INTERVAL);
+ }
+ 
+ pub fn start_os_service() {
+     check_if_stop_service();
++    #[cfg(feature = "flutter")]
++    let _directdesk_owner = crate::directlink::service::Owner::start();
++    #[cfg(not(feature = "flutter"))]
+     stop_rustdesk_servers();
+     start_uinput_service();
+ 
+diff --git a/src/platform/macos.rs b/src/platform/macos.rs
+index 3b553be..196736c 100644
+--- a/src/platform/macos.rs
++++ b/src/platform/macos.rs
+@@ -882,6 +882,16 @@ pub fn lock_screen() {
+ /// Starts the macOS system service IPC listener and the background
+ /// silent auto-update thread.
+ pub fn start_os_service() {
++    #[cfg(feature = "flutter")]
++    let _directdesk_owner = crate::directlink::service::Owner::start();
++    #[cfg(feature = "flutter")]
++    if _directdesk_owner.is_some() && ctrlc::set_handler(|| {
++        crate::directlink::service::stop();
++        std::process::exit(0);
++    }).is_err() {
++        log::error!("Could not register DirectDesk service termination");
++        return;
++    }
+     log::info!("Username: {}", crate::username());
+     // Silent auto-update — runs as root via LaunchDaemon, no osascript dialog needed
+     crate::updater::start_auto_update_macos();
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index ade1629..960c3f1 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -699,6 +699,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
+     log::info!("session id {}", session_id);
+     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
++    #[cfg(feature = "flutter")]
++    let directdesk_owner = crate::directlink::service::Owner::start();
+     let mut stored_usid = None;
+     loop {
+         let sids: Vec<_> = get_available_sessions(false)
+@@ -736,6 +738,13 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
+                                 log::info!("close received");
+                                 break;
+                             }
++                            #[cfg(feature = "flutter")]
++                            ipc::Data::DirectDesk(wire) => {
++                                if let Ok(sid) = stream.directdesk_client_sid() {
++                                    let peer = crate::directlink::service::Peer::windows(sid);
++                                    hbb_common::tokio::spawn(crate::directlink::service::handle(wire, stream, peer));
++                                }
++                            }
+                             ipc::Data::SAS => {
+                                 send_sas();
+                             }
+@@ -802,6 +811,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
+         unsafe { CloseHandle(h_process) };
+     }
+ 
++    #[cfg(feature = "flutter")]
++    drop(directdesk_owner);
+     status_handle.set_service_status(ServiceStatus {
+         service_type: SERVICE_TYPE,
+         current_state: ServiceState::Stopped,
+@@ -2633,7 +2644,7 @@ pub fn is_elevated(process_id: Option<DWORD>) -> ResultType<bool> {
+ }
+ 
+ #[inline]
+-unsafe fn read_token_user_buffer(token: WinHANDLE, subject: &str) -> ResultType<Vec<u8>> {
++pub(crate) unsafe fn read_token_user_buffer(token: WinHANDLE, subject: &str) -> ResultType<Vec<u8>> {
+     let mut token_user_size = 0u32;
+     let get_info_result = WinGetTokenInformation(token, TokenUser, None, 0, &mut token_user_size);
+     match get_info_result {
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index f830852..a671cea 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -587,6 +587,8 @@ impl Connection<'_> {
+         let hash = Hash {
+             salt,
+             challenge: Config::get_auto_password(6),
++            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++            directdesk_session_challenge: crate::directlink::channel::challenge().await.into(),
+             ..Default::default()
+         };
+         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
+@@ -716,34 +718,7 @@ impl Connection<'_> {
+         }
+         #[cfg(target_os = "android")]
+         start_channel(rx_to_cm, tx_from_cm);
+-        #[cfg(target_os = "android")]
+-        conn.send_permission(Permission::Keyboard, conn.keyboard)
+-            .await;
+-        #[cfg(not(target_os = "android"))]
+-        if !conn.keyboard {
+-            conn.send_permission(Permission::Keyboard, false).await;
+-        }
+-        if !conn.clipboard {
+-            conn.send_permission(Permission::Clipboard, false).await;
+-        }
+-        if !conn.audio {
+-            conn.send_permission(Permission::Audio, false).await;
+-        }
+-        if !conn.file {
+-            conn.send_permission(Permission::File, false).await;
+-        }
+-        if !conn.restart {
+-            conn.send_permission(Permission::Restart, false).await;
+-        }
+-        if !conn.recording {
+-            conn.send_permission(Permission::Recording, false).await;
+-        }
+-        if !conn.block_input {
+-            conn.send_permission(Permission::BlockInput, false).await;
+-        }
+-        if !conn.privacy_mode {
+-            conn.send_permission(Permission::PrivacyMode, false).await;
+-        }
++        conn.send_initial_permissions().await;
+         let mut test_delay_timer =
+             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
+         let mut last_recv_time = Instant::now();
+@@ -1476,6 +1451,37 @@ impl Connection<'_> {
+         Ok(())
+     }
+ 
++    async fn send_initial_permissions(&mut self) {
++        #[cfg(target_os = "android")]
++        self.send_permission(Permission::Keyboard, self.keyboard)
++            .await;
++        #[cfg(not(target_os = "android"))]
++        if !self.keyboard {
++            self.send_permission(Permission::Keyboard, false).await;
++        }
++        if !self.clipboard {
++            self.send_permission(Permission::Clipboard, false).await;
++        }
++        if !self.audio {
++            self.send_permission(Permission::Audio, false).await;
++        }
++        if !self.file {
++            self.send_permission(Permission::File, false).await;
++        }
++        if !self.restart {
++            self.send_permission(Permission::Restart, false).await;
++        }
++        if !self.recording {
++            self.send_permission(Permission::Recording, false).await;
++        }
++        if !self.block_input {
++            self.send_permission(Permission::BlockInput, false).await;
++        }
++        if !self.privacy_mode {
++            self.send_permission(Permission::PrivacyMode, false).await;
++        }
++    }
++
+     async fn send_permission(&mut self, permission: Permission, enabled: bool) {
+         let mut misc = Misc::new();
+         misc.set_permission_info(PermissionInfo {
+@@ -3034,7 +3040,9 @@ impl Connection<'_> {
+             }
+         }
+         // After handling CloseReason messages, proceed to process other message types
+-        if let Some(message::Union::LoginRequest(lr)) = msg.union {
++        if let Some(message::Union::LoginRequest(mut lr)) = msg.union {
++            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++            let desktop_grant = std::mem::take(&mut lr.directdesk_session_grant);
+             if !self.check_login_scope(&lr).await {
+                 return false;
+             }
+@@ -3170,6 +3178,18 @@ impl Connection<'_> {
+                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
+                     && is_logon();
+ 
++            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++            if self.lr.union.is_none() && lr.password.is_empty() && !desktop_grant.is_empty() {
++                let Ok(accepted) = crate::directlink::channel::redeem(&self.hash.directdesk_session_challenge, &desktop_grant, self.stream).await else { return false };
++                self.send_initial_permissions().await;
++                if accepted {
++                    if !self.send_logon_response_and_keep_alive().await { return false; }
++                    self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
++                    return true;
++                }
++                self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG).await;
++                return true;
++            }
+             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
+             {

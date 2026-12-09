@@ -23,12 +23,14 @@ class DirectLinkDevice {
 
 class DirectLinkStatus {
   final String phase;
-  final bool controlled;
+  final bool controlled, managed;
   bool get paired => phase != 'unpaired' && phase != 'loading';
   bool get online => phase == 'online';
-  const DirectLinkStatus(this.phase, this.controlled);
+  const DirectLinkStatus(this.phase, this.controlled, [this.managed = false]);
   factory DirectLinkStatus.fromJson(Json json) => DirectLinkStatus(
-      json['runtime']['phase'] as String, json['controlled'] == true);
+      json['runtime']['phase'] as String,
+      json['controlled'] == true,
+      json['managed'] == true);
 
   String get label =>
       const {

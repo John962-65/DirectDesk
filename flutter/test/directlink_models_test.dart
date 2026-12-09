@@ -8,6 +8,26 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 class FakeBackend extends DirectLinkBackend {
   bool paired = false, controlled = false;
+  bool trust = false;
+  final pins = <String>{};
+  @override
+  Future<Json> trustStatus() async =>
+      {'enabled': trust, 'devices': pins.toList()};
+  @override
+  Future<void> setTrustMode(bool enabled) async {
+    trust = enabled;
+  }
+
+  @override
+  Future<void> trustDevice(String peer, String key) async {
+    pins.add(peer);
+  }
+
+  @override
+  Future<void> revokeTrust(String peer) async {
+    pins.remove(peer);
+  }
+
   final usernames = <String, String?>{};
   final calls = <String>[];
   Json options = {
@@ -229,6 +249,47 @@ void main() {
     await tester.tap(find.byTooltip('打开 SSH'));
     await tester.pumpAndSettle();
     expect(api.calls, contains('ssh-device'));
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
+  testWidgets(
+      'passwordless access requires explicit consent and revokes offline pins',
+      (tester) async {
+    final api = FakeBackend()..paired = true;
+    final c = DirectLinkController(api: api);
+    await tester.pumpWidget(MaterialApp(
+        home: DirectLinkPage(
+            controller: c, openSession: (_, __) {}, onLeave: () {})));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('同网设备信任'));
+    await tester.tap(find.text('同网设备信任'));
+    await tester.pumpAndSettle();
+    final toggle = find.text('允许已信任设备免密控制');
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('包括锁屏时'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(api.trust, false);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开启免密'));
+    await tester.pumpAndSettle();
+    expect(api.trust, true);
+    api.pins.add('offline-fixture');
+    await c.refresh();
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('撤销信任'));
+    await tester.tap(find.text('撤销信任'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('撤销信任').last);
+    await tester.pumpAndSettle();
+    expect(api.pins, isEmpty);
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(api.trust, false);
     await tester.pumpWidget(const SizedBox());
     c.dispose();
   });

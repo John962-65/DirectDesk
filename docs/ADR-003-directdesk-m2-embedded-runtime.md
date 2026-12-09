@@ -65,3 +65,37 @@ The Windows and macOS jobs build the native application and exercise the
 embedded backend tests. The encoded video frame test uses two Linux processes
 and an Xvfb display. The Windows and macOS capture and consent paths still
 need an interactive session on those platforms.
+
+## M4 service profiles and desktop authorization
+
+The installed RustDesk service owns the DirectLink runtime and Sidecar. The
+interactive window attaches through RustDesk's protected local IPC. Closing
+the window releases its attachment. The native display process can accept
+desktop streams while the window is closed. The machine profile is bound to
+the local account that creates or joins its network, using the Unix peer UID
+or the Windows pipe client's token SID. Leaving that network releases the
+binding after profile cleanup. To move a network from an M3 user profile,
+obtain its pairing code before installation and join it from the service GUI.
+The service receives its own device identity.
+
+Native RustDesk confirmation or password verification is the default. For
+passwordless desktop sessions, enable local control and device trust on the
+host, then enroll each peer by checking its public key on that device. The
+peer signs a challenge bound to both devices and the native session's
+ephemeral keys. The host makes a single-use grant valid for up to 30 seconds.
+Disabling trust or revoking a peer invalidates pending grants. Force disconnect
+also closes current tunnel sessions. OS login and native two-factor checks
+continue to apply.
+
+Interface, default-route and wake notifications refresh discovery and proxy
+exclusions. A campus probe failure leaves healthy sessions running. After 12
+seconds of consecutive local RPC failures, the supervisor replaces its own
+Sidecar and reapplies the stored ACL and internal forwarding anchor.
+
+The Linux regression test is `scripts/service_e2e.py <test-binary> <sidecar-dir> --accounts`.
+It uses a private PID and network namespace, a simulated seat, two ordinary
+local account identities, Xvfb and a mock Mihomo controller. The test checks
+an established stream after GUI exit, denied cross-account operations,
+native desktop frames under both authentication modes, and short and
+sustained RPC outages. Interactive login screens, Windows UAC, macOS capture
+permissions and physical suspend require native hardware acceptance.

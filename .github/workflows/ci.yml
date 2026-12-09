@@ -165,7 +165,9 @@ jobs:
           cargo test --locked --release --lib --features flutter --no-run --message-format=json > "$RUNNER_TEMP/directdesk-artifacts.jsonl"
           binary=$(jq -rs '[.[] | select(.reason=="compiler-artifact" and .target.name=="librustdesk" and .profile.test and .executable!=null) | .executable] | if length==1 then .[0] else error("ambiguous test binary") end' "$RUNNER_TEMP/directdesk-artifacts.jsonl")
           python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar
+          python3 ../../scripts/service_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --accounts
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle
+          python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service
   gitleaks:
     runs-on: ubuntu-22.04
     timeout-minutes: 10

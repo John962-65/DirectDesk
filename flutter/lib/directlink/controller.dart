@@ -16,7 +16,8 @@ class DirectLinkController extends ChangeNotifier {
   DirectLinkAcceleration? acceleration;
   Json? diagnostics;
   String? pairingCode, error;
-  bool busy = false;
+  bool busy = false, trustEnabled = false, trustLoaded = false;
+  List<String> trustedDevices = [];
   bool _loading = false, _disposed = false;
   int _revision = 0;
   Timer? _poll, _hide;
@@ -33,8 +34,9 @@ class DirectLinkController extends ChangeNotifier {
   void _snapshot(Json value) {
     if (_disposed) return;
     final next = DirectLinkStatus.fromJson(value);
-    final changed =
-        status.phase != next.phase || status.controlled != next.controlled;
+    final changed = status.phase != next.phase ||
+        status.controlled != next.controlled ||
+        status.managed != next.managed;
     status = next;
     if (!next.online) devices = [];
     if (next.phase == 'unpaired' && changed) _clearNetwork();
@@ -46,6 +48,9 @@ class DirectLinkController extends ChangeNotifier {
     pairingCode = null;
     acceleration = null;
     diagnostics = null;
+    trustEnabled = false;
+    trustLoaded = false;
+    trustedDevices = [];
     devices = [];
   }
 
@@ -62,6 +67,12 @@ class DirectLinkController extends ChangeNotifier {
         final list = await api.listPeers();
         if (current() && status.online) {
           devices = list.map(DirectLinkDevice.fromJson).toList();
+          final policy = await api.trustStatus();
+          if (current() && status.online) {
+            trustEnabled = policy['enabled'] == true;
+            trustedDevices = (policy['devices'] as List).cast<String>();
+            trustLoaded = true;
+          }
         }
       } else if (status.online && section == DirectLinkSection.acceleration) {
         final result = await api.acceleration();
@@ -73,6 +84,7 @@ class DirectLinkController extends ChangeNotifier {
       if (current()) {
         devices = [];
         acceleration = null;
+        trustLoaded = false;
         error = '暂时无法读取本地网络状态，可以刷新重试。';
       }
     } finally {
