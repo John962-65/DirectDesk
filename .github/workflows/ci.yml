@@ -1,9 +1,10 @@
 name: DirectDesk backend
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*', 'core-v*']
 concurrency:
   group: backend-${{ github.ref }}
   cancel-in-progress: true
@@ -11,6 +12,7 @@ permissions:
   contents: read
 jobs:
   bridge:
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-22.04
     timeout-minutes: 70
     steps:
@@ -46,6 +48,7 @@ jobs:
             build/rustdesk/flutter/macos/Runner/bridge_generated.h
   desktop:
     needs: bridge
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     strategy:
       fail-fast: false
       matrix:
@@ -77,7 +80,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get -qq update
-          sudo apt-get install -yqq clang cmake ninja-build nasm bubblewrap xvfb xauth gnome-keyring dbus-x11 libclang-dev libgtk-3-dev libasound2-dev libpulse-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xtest0-dev libxdo-dev libxfixes-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev libva-dev libvdpau-dev libwayland-dev wayland-protocols
+          sudo apt-get install -yqq clang cmake ninja-build nasm bubblewrap xvfb xauth gnome-keyring dbus-x11 openbox xdotool xclip x11-xserver-utils at-spi2-core python3-pyatspi python3-pil libgl1-mesa-dri fonts-noto-cjk libclang-dev libgtk-3-dev libasound2-dev libpulse-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xtest0-dev libxdo-dev libxfixes-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev libva-dev libvdpau-dev libwayland-dev wayland-protocols
       - name: macOS NASM 2.16.03
         if: runner.os == 'macOS'
         run: |
@@ -130,6 +133,9 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: 'false'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
         run: python scripts/build_backend.py
+      - name: Flutter desktop interaction tests
+        working-directory: build/rustdesk/flutter
+        run: flutter test --no-pub
       - name: Embedded backend unit tests
         working-directory: build/rustdesk
         env:
@@ -159,3 +165,17 @@ jobs:
           cargo test --locked --release --lib --features flutter --no-run --message-format=json > "$RUNNER_TEMP/directdesk-artifacts.jsonl"
           binary=$(jq -rs '[.[] | select(.reason=="compiler-artifact" and .target.name=="librustdesk" and .profile.test and .executable!=null) | .executable] | if length==1 then .[0] else error("ambiguous test binary") end' "$RUNNER_TEMP/directdesk-artifacts.jsonl")
           python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar
+          python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle
+  gitleaks:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Scan all fetched refs with Gitleaks 8.24.3
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz
+          echo '9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c  gitleaks.tar.gz' | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git --log-opts=--all --redact --no-banner "$GITHUB_WORKSPACE"

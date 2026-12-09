@@ -1,4 +1,5 @@
 //! Desktop-only integration with the pinned DirectLink runtime.
+mod clipboard;
 mod listener;
 mod worker;
 use directlink_bridge::{
@@ -30,8 +31,10 @@ const SERVICE: &str = "rustdesk";
 enum Command {
     Start,
     Stop,
+    Shutdown,
     Status,
     PairCode,
+    CopyPairCode,
     LeaveNetwork,
     PairCreate {
         network: Network,
@@ -49,6 +52,8 @@ enum Command {
     ListPeers,
     Connect {
         peer: Uuid,
+        #[serde(default)]
+        in_main_window: bool,
     },
     Release {
         peer: Uuid,
@@ -83,6 +88,7 @@ struct Backend {
     home: PathBuf,
     listener: Option<listener::Listener>,
     report: Option<Arc<Report>>,
+    clipboard: Option<clipboard::Lease>,
 }
 
 impl Backend {
@@ -96,6 +102,7 @@ impl Backend {
             home: home.to_owned(),
             listener: None,
             report: None,
+            clipboard: None,
         })
     }
     fn paired(&self) -> ResultType<bool> {
@@ -162,6 +169,10 @@ impl Backend {
         match command {
             Command::Start => self.start().await?,
             Command::Stop => self.stop().await?,
+            Command::Shutdown => {
+                self.clipboard.take();
+                self.stop().await?;
+            }
             Command::Status => {
                 return Ok(json!({"runtime": &*self.net.subscribe().borrow(),
                 "controlled": self.listener.as_ref().is_some_and(listener::Listener::enabled)}))
@@ -178,7 +189,13 @@ impl Backend {
                 self.start().await?;
             }
             Command::PairCode => return Ok(json!(self.net.pair_code().await?.expose())),
+            Command::CopyPairCode => {
+                let invite = self.net.pair_code().await?;
+                self.clipboard.take();
+                self.clipboard = Some(clipboard::Lease::copy(invite)?);
+            }
             Command::LeaveNetwork => {
+                self.clipboard.take();
                 if let Some(listener) = &self.listener {
                     listener.allow(false);
                 }
@@ -192,14 +209,21 @@ impl Backend {
                 transport,
             } => self.net.set_signaling(mode, relays, transport).await?,
             Command::ListPeers => return Ok(serde_json::to_value(self.net.list_peers().await?)?),
-            Command::Connect { peer } => {
-                // The native client acquires its lease when the new window starts the session.
+            Command::Connect {
+                peer,
+                in_main_window,
+            } => {
+                // The native client acquires its lease when the native page starts the session.
                 ensure!(
                     self.net.list_peers().await?.iter().any(|p| p.id == peer),
                     "peer offline"
                 );
+                let alias = format!("directlink-{peer}");
+                if in_main_window {
+                    return Ok(json!(alias));
+                }
                 let event = json!({"name":"on_url_scheme_received", "url":
-                    format!("{}connect/directlink-{peer}", crate::get_uri_prefix())});
+                    format!("{}connect/{alias}", crate::get_uri_prefix())});
                 if crate::flutter::push_global_event(
                     crate::flutter::APP_TYPE_MAIN,
                     event.to_string(),
@@ -232,7 +256,7 @@ impl Backend {
                 let p = Profile::load(&self.home)?;
                 return Ok(
                     json!({"options":p.acceleration, "status":self.net.acceleration_status().await?,
-                    "mode":p.network.signaling, "relays":p.network.relay_urls, "transport":p.transport}),
+                    "mode":p.network.mode(), "relays":p.network.relay_urls, "transport":p.transport}),
                 );
             }
             Command::SetAcceleration { options } => {

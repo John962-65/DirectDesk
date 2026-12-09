@@ -1,0 +1,166 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import 'backend.dart';
+import 'models.dart';
+
+class DirectLinkController extends ChangeNotifier {
+  final DirectLinkBackend api;
+  DirectLinkController({DirectLinkBackend? api})
+      : api = api ?? DirectLinkBackend();
+
+  DirectLinkSection section = DirectLinkSection.devices;
+  List<DirectLinkDevice> devices = [];
+  DirectLinkStatus status = const DirectLinkStatus('loading', false);
+  DirectLinkAcceleration? acceleration;
+  Json? diagnostics;
+  String? pairingCode, error;
+  bool busy = false;
+  bool _loading = false, _disposed = false;
+  int _revision = 0;
+  Timer? _poll, _hide;
+  StreamSubscription<Json>? _events;
+
+  void initialize() {
+    if (_poll != null) return;
+    _events = api.events.listen(_snapshot,
+        onError: (_) {/* Polling also reads status. */});
+    _poll = Timer.periodic(const Duration(seconds: 4), (_) => refresh());
+    unawaited(refresh());
+  }
+
+  void _snapshot(Json value) {
+    if (_disposed) return;
+    final next = DirectLinkStatus.fromJson(value);
+    final changed =
+        status.phase != next.phase || status.controlled != next.controlled;
+    status = next;
+    if (!next.online) devices = [];
+    if (next.phase == 'unpaired' && changed) _clearNetwork();
+    if (changed) notifyListeners();
+  }
+
+  void _clearNetwork() {
+    _hide?.cancel();
+    pairingCode = null;
+    acceleration = null;
+    diagnostics = null;
+    devices = [];
+  }
+
+  Future<void> refresh() async {
+    if (_loading || busy || _disposed) return;
+    _loading = true;
+    final revision = _revision;
+    bool current() => !_disposed && revision == _revision;
+    try {
+      final snapshot = await api.status();
+      if (!current()) return;
+      _snapshot(snapshot);
+      if (status.online && section == DirectLinkSection.devices) {
+        final list = await api.listPeers();
+        if (current() && status.online) {
+          devices = list.map(DirectLinkDevice.fromJson).toList();
+        }
+      } else if (status.online && section == DirectLinkSection.acceleration) {
+        final result = await api.acceleration();
+        if (current() && status.online) {
+          acceleration = DirectLinkAcceleration.fromJson(result);
+        }
+      }
+    } catch (_) {
+      if (current()) {
+        devices = [];
+        acceleration = null;
+        error = '暂时无法读取本地网络状态，可以刷新重试。';
+      }
+    } finally {
+      _loading = false;
+      if (current()) notifyListeners();
+    }
+  }
+
+  Future<bool> run(Future<void> Function() action, {String? failure}) async {
+    if (busy || _disposed) return false;
+    busy = true;
+    _revision++;
+    error = null;
+    notifyListeners();
+    try {
+      await action();
+      return true;
+    } catch (_) {
+      error = failure ?? '操作未完成，请检查隧道状态后重试。';
+      return false;
+    } finally {
+      busy = false;
+      if (!_disposed) {
+        notifyListeners();
+        unawaited(refresh());
+      }
+    }
+  }
+
+  void _reveal(String code) {
+    if (_disposed || section != DirectLinkSection.pairing) return;
+    _hide?.cancel();
+    pairingCode = code;
+    _hide = Timer(const Duration(seconds: 60), hideInvite);
+  }
+
+  void hideInvite() {
+    _hide?.cancel();
+    if (pairingCode == null || _disposed) return;
+    pairingCode = null;
+    notifyListeners();
+  }
+
+  Future<bool> createNetwork(String name, String mode, List<String> seeds) =>
+      run(() async => _reveal(await api.pairCreate(name, mode, seeds: seeds)),
+          failure: '创建失败，请检查网络名、信令地址及系统凭据库。');
+  Future<bool> loadPairingCode() =>
+      run(() async => _reveal(await api.pairCode()));
+  Future<bool> joinNetwork(String code) =>
+      run(() => api.pairJoin(code), failure: '加入失败，请检查配对码及系统凭据库。');
+  Future<bool> leaveNetwork() => run(() async {
+        await api.leaveNetwork();
+        _clearNetwork();
+        status = const DirectLinkStatus('unpaired', false);
+      });
+
+  Future<bool> setControlled(bool enabled) =>
+      run(() => api.setControlled(enabled));
+  Future<bool> forceDisconnect() => run(api.forceDisconnect);
+  Future<bool> setOption(String key, Object value) => run(() async {
+        final current = await api.acceleration();
+        await api.setAcceleration({...current['options'] as Json, key: value});
+        acceleration =
+            DirectLinkAcceleration.fromJson(await api.acceleration());
+      }, failure: '加速设置未应用，请检查输入及隧道状态。');
+
+  Future<bool> diagnose() => run(() async {
+        diagnostics = await api.diagnose();
+      });
+  void clearError() {
+    error = null;
+    notifyListeners();
+  }
+
+  void select(DirectLinkSection value) {
+    if (section == value) return;
+    section = value;
+    hideInvite();
+    notifyListeners();
+    unawaited(refresh());
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _events?.cancel();
+    _poll?.cancel();
+    _clearNetwork();
+    super.dispose();
+  }
+}

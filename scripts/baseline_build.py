@@ -21,7 +21,7 @@ def main(src=None, stage=None):
         raise RuntimeError("Flutter 3.24.5 must be on PATH")
     run(flutter, "pub", "get", "--enforce-lockfile", cwd=ui)
     if stage:
-        run(flutter, "analyze", "--no-pub", "lib/directlink/backend.dart", cwd=ui)
+        run(flutter, "analyze", "--no-pub", "lib/directlink", "test/directlink_models_test.dart", cwd=ui)
     cargo_env = os.environ.copy()
     cargo_env["CARGO_TARGET_DIR"] = str(src / "target")
     if target == "macos":

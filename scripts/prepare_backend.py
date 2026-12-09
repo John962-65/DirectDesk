@@ -47,7 +47,13 @@ def main():
     manifest = manifest.replace('winapi = { version = "0.3", features = [\n', 'winapi = { version = "0.3", features = [\n    "winsock2",\n', 1)
     (DESKTOP / "Cargo.toml").write_text(manifest + "\n", encoding="utf-8")
     for layer in ("src/directlink", "flutter/lib/directlink"):
-        shutil.copytree(ROOT / layer, DESKTOP / layer, dirs_exist_ok=True)
+        # These two directories are wholly owned by the overlay.
+        if (DESKTOP / layer).exists():
+            shutil.rmtree(DESKTOP / layer)
+        shutil.copytree(ROOT / layer, DESKTOP / layer)
+    overlay_tests = ROOT / "flutter/test"
+    if overlay_tests.exists():
+        shutil.copytree(overlay_tests, DESKTOP / "flutter/test", dirs_exist_ok=True)
 
 
 if __name__ == "__main__":

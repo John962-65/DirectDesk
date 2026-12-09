@@ -10,6 +10,14 @@ class DirectLinkBackend {
     return jsonDecode(response);
   }
 
+  static Future<void> shutdown() async {
+    try {
+      await DirectLinkBackend()._call('shutdown');
+    } catch (_) {
+      // Startup failures and repeated close notifications also reach this hook.
+    }
+  }
+
   Future<void> start() async => await _call('start');
   Future<void> stop() async => await _call('stop');
   Future<Map<String, dynamic>> status() async => await _call('status');
@@ -28,6 +36,7 @@ class DirectLinkBackend {
         'name': name,
       });
 
+  Future<void> copyPairCode() async => await _call('copy_pair_code');
   Future<String> pairCode() async => await _call('pair_code');
   Future<void> pairJoin(String code, {String? name}) async =>
       await _call('pair_join', {'code': code, 'name': name});
@@ -41,6 +50,8 @@ class DirectLinkBackend {
       (await _call('list_peers') as List).cast<Map<String, dynamic>>();
   Future<void> connectDirectlinkPeer(String peerId) async =>
       await _call('connect', {'peer': peerId});
+  Future<String> sessionAlias(String peerId) async =>
+      await _call('connect', {'peer': peerId, 'in_main_window': true});
   Future<void> releaseForward(String peerId, String service) async =>
       await _call('release', {'peer': peerId, 'service': service});
   Future<void> setControlled(bool enabled) async =>

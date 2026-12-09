@@ -150,6 +150,7 @@ async fn run(mut backend: Backend, mut rx: mpsc::Receiver<Work>) {
             }
             work = rx.recv() => match work {
                 Some(Work::Execute(command, reply)) => {
+                    let shutdown = matches!(command, Command::Shutdown);
                     let label = match &command {
                         Command::SetControlled { enabled:true } => "could not enable control; check RustDesk policy and loopback port availability",
                         Command::Ssh { .. } => "SSH client or peer unavailable",
@@ -159,6 +160,10 @@ async fn run(mut backend: Backend, mut rx: mpsc::Receiver<Work>) {
                         _ => "DirectLink operation failed",
                     };
                     let _ = reply.send(backend.execute(command).await.map_err(|_| anyhow!(label)));
+                    if shutdown {
+                        // The main window awaits this reply before destroying its Flutter engine.
+                        return;
+                    }
                 }
                 Some(Work::Forward(peer, tx)) => {
                     let _ = tx.send(backend.net.ensure_forward(peer, SERVICE.into()).await);
@@ -178,9 +183,8 @@ async fn run(mut backend: Backend, mut rx: mpsc::Receiver<Work>) {
             }
         }
     }
-    if let Some(s) = sink {
-        s.close();
-    }
+    // A native exit hook may run after VM teardown. Let the sink go out of scope
+    // without posting a close message to Dart.
     if backend.stop().await.is_err() {
         log::warn!("DirectLink profile cleanup requires attention");
     }

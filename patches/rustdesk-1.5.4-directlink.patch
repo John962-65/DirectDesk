@@ -113,3 +113,43 @@ index f6e48a1..3fc2d4c 100644
  mod client;
  mod lan;
  #[cfg(not(any(target_os = "ios")))]
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 17dc0fc..83c6cc1 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
+ import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+ import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
+ import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
++import 'package:flutter_hbb/directlink/backend.dart';
+ import 'package:flutter_hbb/main.dart';
+ import 'package:flutter_hbb/models/peer_model.dart';
+ import 'package:flutter_hbb/models/peer_tab_model.dart';
+@@ -2883,6 +2884,7 @@ Future<void> onActiveWindowChanged() async {
+     } catch (err) {
+       debugPrintStack(label: "$err");
+     } finally {
++      await DirectLinkBackend.shutdown();
+       debugPrint("Start closing RustDesk...");
+       await windowManager.setPreventClose(false);
+       await windowManager.close();
+diff --git a/flutter/lib/desktop/pages/desktop_tab_page.dart b/flutter/lib/desktop/pages/desktop_tab_page.dart
+index 6440e55..341600f 100644
+--- a/flutter/lib/desktop/pages/desktop_tab_page.dart
++++ b/flutter/lib/desktop/pages/desktop_tab_page.dart
+@@ -11,6 +11,7 @@ import 'package:window_manager/window_manager.dart';
+ // import 'package:flutter/services.dart';
+ 
+ import '../../common/shared_state.dart';
++import '../../directlink/tabs.dart';
+ 
+ class DesktopTabPage extends StatefulWidget {
+   const DesktopTabPage({Key? key}) : super(key: key);
+@@ -63,6 +64,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
+         }
+       };
+     }
++    installDirectLinkTab(tabController);
+   }
+ 
+   @override
