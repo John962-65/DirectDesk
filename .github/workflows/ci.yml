@@ -137,7 +137,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/build/rustdesk/target
           CARGO_PROFILE_RELEASE_LTO: 'false'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-        run: cargo test --locked --release --lib --features flutter directlink::
+        run: "cargo test --locked --release --lib --features flutter directlink::"
       - name: Check installed Windows sidecars and PE imports
         if: runner.os == 'Windows'
         shell: pwsh
