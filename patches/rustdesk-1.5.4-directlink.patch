@@ -15,6 +15,20 @@ index 02b4b5b..6635b87 100644
    Future<void> mainOnMainWindowClose({dynamic hint}) {
      throw UnimplementedError("mainOnMainWindowClose");
    }
+diff --git a/flutter/windows/runner/main.cpp b/flutter/windows/runner/main.cpp
+index 4ac6b99..ce3d03d 100644
+--- a/flutter/windows/runner/main.cpp
++++ b/flutter/windows/runner/main.cpp
+@@ -191,6 +191,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+     ::DispatchMessage(&msg);
+   }
+
++  if (auto stop = reinterpret_cast<void (*)()>(GetProcAddress(hInstance, "directdesk_shutdown"))) {
++    stop();
++  }
+   ::CoUninitialize();
+   return EXIT_SUCCESS;
+ }
 diff --git a/src/client.rs b/src/client.rs
 index 1558f4d..6cc66fc 100644
 --- a/src/client.rs
@@ -42,7 +56,7 @@ index 1558f4d..6cc66fc 100644
          if avatar.is_empty() {
              avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
 diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
-index dd48213..b6ce1b1 100644
+index dd48213..2899384 100644
 --- a/src/flutter_ffi.rs
 +++ b/src/flutter_ffi.rs
 @@ -90,6 +90,10 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
@@ -60,7 +74,7 @@ index dd48213..b6ce1b1 100644
      crate::keyboard::shortcuts::reload_from_config();
  }
 
-+pub fn directlink_request(input: String) -> ResultType<String> {
++pub fn directlink_request(input: String) -> hbb_common::anyhow::Result<String> {
 +    #[cfg(not(any(target_os = "android", target_os = "ios")))]
 +    return crate::directlink::request(input);
 +    #[cfg(any(target_os = "android", target_os = "ios"))]

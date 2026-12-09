@@ -34,6 +34,8 @@ jobs:
           git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
           (cd flutter && flutter pub get --enforce-lockfile)
           flutter_rust_bridge_codegen --rust-input src/flutter_ffi.rs --dart-output flutter/lib/generated_bridge.dart --c-output flutter/macos/Runner/bridge_generated.h
+          grep -q 'directlinkRequest(' flutter/lib/generated_bridge.dart
+          grep -q 'directlinkEvents(' flutter/lib/generated_bridge.dart
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: directdesk-bridge
@@ -147,4 +149,13 @@ jobs:
           python scripts/pe_imports.py "$dir/sidecar/easytier-core.exe" "$dir/sidecar/easytier-cli.exe" "$dir/librustdesk.dll" "$dir/rustdesk.exe"
       - name: Isolated two-instance RustDesk session
         if: runner.os == 'Linux'
-        run: python3 scripts/backend_e2e.py build/rustdesk/target/release/deps build/rustdesk/flutter/build/linux/x64/release/bundle/sidecar
+        working-directory: build/rustdesk
+        env:
+          VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/rustdesk/target
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+        run: |
+          cargo test --locked --release --lib --features flutter --no-run --message-format=json > "$RUNNER_TEMP/directdesk-artifacts.jsonl"
+          binary=$(jq -rs '[.[] | select(.reason=="compiler-artifact" and .target.name=="librustdesk" and .profile.test and .executable!=null) | .executable] | if length==1 then .[0] else error("ambiguous test binary") end' "$RUNNER_TEMP/directdesk-artifacts.jsonl")
+          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar

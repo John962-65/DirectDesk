@@ -5,11 +5,7 @@ use hbb_common::{
     log,
     tokio::sync::{mpsc, oneshot},
 };
-use std::{
-    fs::OpenOptions,
-    sync::{Mutex, OnceLock},
-    thread,
-};
+use std::{fs::OpenOptions, sync::Mutex, thread};
 
 enum Work {
     Execute(Command, std::sync::mpsc::Sender<ResultType<Value>>),
@@ -21,7 +17,11 @@ struct Worker {
     tx: mpsc::Sender<Work>,
     join: thread::JoinHandle<()>,
 }
+#[cfg(not(windows))]
+use std::sync::OnceLock;
+
 static OWNER: Mutex<Option<Worker>> = Mutex::new(None);
+#[cfg(not(windows))]
 static HOOK: OnceLock<bool> = OnceLock::new();
 
 fn unavailable() -> hbb_common::anyhow::Error {
@@ -42,6 +42,7 @@ pub(super) fn launch(home: &Path, bins: PathBuf) -> ResultType<()> {
     if owner.is_some() {
         return Ok(());
     }
+    #[cfg(not(windows))]
     ensure!(
         *HOOK.get_or_init(|| shutdown_hooks::add_shutdown_hook(shutdown)),
         "could not register desktop cleanup"
@@ -67,6 +68,13 @@ pub(super) fn launch(home: &Path, bins: PathBuf) -> ResultType<()> {
         })?;
     *owner = Some(Worker { tx, join });
     Ok(())
+}
+
+// Joining here during Windows DLL_PROCESS_DETACH can deadlock under the loader lock.
+#[cfg(windows)]
+#[no_mangle]
+pub extern "C" fn directdesk_shutdown() {
+    shutdown();
 }
 
 pub(crate) extern "C" fn shutdown() {

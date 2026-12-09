@@ -24,14 +24,19 @@ fn bridge_rejects_unknown_operations_and_untyped_forward_targets() {
 #[cfg(target_os = "linux")]
 mod isolated {
     use super::*;
-    use base::message_proto::{message, Message};
+    use crate::client::Interface;
+    use base::message_proto::{login_response, message, video_frame, Message};
     use hbb_common::{protobuf::Message as _, rendezvous_proto::ConnType};
     use std::{
         io::{BufRead, BufReader, Write},
         os::unix::net::UnixStream,
     };
 
-    fn challenge(executor: &tokio::runtime::Runtime, peer: Uuid) -> ResultType<Value> {
+    fn challenge(
+        executor: &tokio::runtime::Runtime,
+        peer: Uuid,
+        password: Option<&str>,
+    ) -> ResultType<Value> {
         let alias = format!("directlink-{peer}");
         let id = Uuid::new_v4();
         let session = crate::flutter::session_add(
@@ -50,7 +55,7 @@ mod isolated {
             "",
         )?;
         let result = executor.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::time::timeout(std::time::Duration::from_secs(18), async {
                 let ((mut stream, direct, _, _, _), _) = crate::client::Client::start(
                     &alias,
                     "",
@@ -66,7 +71,43 @@ mod isolated {
                     Some(message::Union::Hash(hash))
                         if !hash.salt.is_empty() && !hash.challenge.is_empty() =>
                     {
-                        Ok(json!(true))
+                        let Some(password) = password else {
+                            return Ok(json!(true));
+                        };
+                        let mut trust = Default::default();
+                        ensure!(
+                            session
+                                .handle_hash(password, hash, &mut trust, &mut stream)
+                                .await,
+                            "native login send"
+                        );
+                        let mut authorized = false;
+                        loop {
+                            let data = stream
+                                .next()
+                                .await
+                                .context("closed before captured frame")??;
+                            match Message::parse_from_bytes(&data)?.union {
+                                Some(message::Union::LoginResponse(login)) => match login.union {
+                                    Some(login_response::Union::PeerInfo(_)) => authorized = true,
+                                    Some(login_response::Union::Error(_)) => {
+                                        bail!("native login rejected")
+                                    }
+                                    _ => {}
+                                },
+                                Some(message::Union::VideoFrame(frame)) if authorized => {
+                                    use video_frame::Union::*;
+                                    if let Some(Vp8s(v) | Vp9s(v) | Av1s(v) | H264s(v) | H265s(v)) =
+                                        frame.union
+                                    {
+                                        if v.frames.iter().any(|packet| !packet.data.is_empty()) {
+                                            return Ok(json!(true));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     _ => bail!("no native RustDesk login challenge"),
                 }
@@ -91,12 +132,17 @@ mod isolated {
         while let Some(line) = lines.next().transpose()? {
             let q: Value = serde_json::from_str(&line)?;
             let result: ResultType<Value> = (|| match q["op"].as_str() {
-                Some("fixture_handshake") => {
-                    challenge(&executor, serde_json::from_value(q["peer"].clone())?)
-                }
+                Some("fixture_handshake") => challenge(
+                    &executor,
+                    serde_json::from_value(q["peer"].clone())?,
+                    q["password"].as_str(),
+                ),
                 Some("fixture_port") => Ok(json!(executor
                     .block_on(worker::forward(serde_json::from_value(q["peer"].clone())?))?
                     .port())),
+                Some("fixture_password") => {
+                    Ok(json!(hbb_common::password_security::temporary_password()))
+                }
                 Some("fixture_exit") => Ok(Value::Null),
                 _ => Ok(serde_json::from_str(&request(q.to_string())?)?),
             })();

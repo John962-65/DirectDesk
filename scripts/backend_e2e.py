@@ -43,6 +43,7 @@ class Instance:
         control.settimeout(30)
         env = dict(os.environ, DIRECTDESK_LAB=str(self.dir), DIRECTDESK_LAB_BIN=str(bins),
                    XDG_CONFIG_HOME=str(self.dir / "config"), XDG_DATA_HOME=str(self.dir / "data"),
+                   XDG_SESSION_TYPE="x11",
                    TOKIO_WORKER_THREADS="2", RUST_BACKTRACE="1")
         self.errors = tempfile.TemporaryFile()
         stack.callback(self.errors.close)
@@ -157,6 +158,8 @@ def private_test(binary, bins):
             assert client.call("fixture_handshake", peer=host.uuid)
         handshake()
         print("PASS native FlutterSession -> Client::start -> RustDesk authentication challenge", flush=True)
+        assert client.call("fixture_handshake", peer=host.uuid, password=host.call("fixture_password"))
+        print("PASS native password login, PeerInfo and encoded Xvfb desktop frame", flush=True)
         host.call("set_controlled", enabled=False)
         acl(["0"], ["0"])
         denied(port)
@@ -192,17 +195,16 @@ def private_test(binary, bins):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("deps", type=Path)
+    parser.add_argument("test_binary", type=Path)
     parser.add_argument("bins", type=Path)
     parser.add_argument("--isolated", action="store_true")
     args = parser.parse_args()
     if args.isolated:
-        private_test(args.deps, args.bins)
+        private_test(args.test_binary, args.bins)
         return
-    binaries = [p for p in args.deps.resolve().glob("librustdesk-*") if p.is_file() and os.access(p, os.X_OK)
-                and not p.suffix]
-    if len(binaries) != 1:
-        raise RuntimeError("expected exactly one librustdesk test executable")
+    binary = args.test_binary.resolve(strict=True)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise RuntimeError("provide the librustdesk test executable from this build")
     # Fresh user, PID, network, device and mount namespaces. No host D-Bus, GUI, /run or NIC.
     cmd = ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/",
            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/tmp",
@@ -211,7 +213,7 @@ def main():
            "--setenv", "HOME", "/tmp/session"]
     if os.environ.get("LD_LIBRARY_PATH"):
         cmd.extend(["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]])
-    subprocess.run(cmd + ["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp", "python3", str(HERE), str(binaries[0]), str(args.bins.resolve()), "--isolated"], check=True)
+    subprocess.run(cmd + ["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp", "python3", str(HERE), str(binary), str(args.bins.resolve()), "--isolated"], check=True)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ forward allocated by DirectLink, and its login identity is sent as a loopback
 address so the existing direct-IP admission path remains in charge. No codec,
 capture, transport encryption, or renderer implementation is replaced.
 
-The backend owns one worker thread and one Tokio runtime. A shutdown hook sends a
+The backend owns one worker thread and one Tokio runtime. The Windows runner stops the worker before DLL teardown. Unix uses an exit hook. Shutdown sends a
 private exit message, waits for that worker, and lets DirectLink reap the
 Sidecar it started. The profile lock prevents a second embedded owner from
 sharing the same network profile.
@@ -34,7 +34,7 @@ network namespace. It completed the following sequence with RustDesk's native
 
 1. Pairing and authenticated peer discovery with TCP and UDP ACL sentinels set
    to `0`.
-2. Enabling the controlled service and receiving the RustDesk hash challenge.
+2. Enabling the controlled service, answering the native password challenge, receiving authenticated PeerInfo and a nonempty encoded Xvfb desktop frame.
 3. Revoking exposure and rejecting a new connection.
 4. Releasing the forward to the internal `127.0.0.1:0` anchor, reacquiring the
    same stable port, and receiving a second challenge.
