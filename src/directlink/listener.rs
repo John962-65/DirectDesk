@@ -40,11 +40,53 @@ fn incoming_allowed() -> bool {
         && !config::option2bool("stop-service", &Config::get_option("stop-service"))
 }
 
+#[cfg(windows)]
+fn bind_pair(port: u16) -> std::io::Result<(std::net::TcpListener, UdpSocket)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::{io, net::SocketAddrV4, os::windows::io::AsRawSocket};
+    use winapi::um::winsock2::{
+        setsockopt, WSAGetLastError, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+    };
+    let bind = |ty, proto, port| -> io::Result<Socket> {
+        let socket = Socket::new(Domain::IPV4, ty, Some(proto))?;
+        let enabled = 1i32;
+        // Winsock permits a subsequent SO_REUSEADDR binder unless the first owner requests exclusivity.
+        // SAFETY: the socket is live and Winsock reads one initialized DWORD before returning.
+        unsafe {
+            if setsockopt(
+                socket.as_raw_socket() as _,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&enabled as *const i32).cast(),
+                std::mem::size_of_val(&enabled) as _,
+            ) == SOCKET_ERROR
+            {
+                return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+            }
+        }
+        socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into())?;
+        Ok(socket)
+    };
+    let tcp = bind(Type::STREAM, Protocol::TCP, port)?;
+    tcp.listen(128)?;
+    let tcp = std::net::TcpListener::from(tcp);
+    let udp = bind(Type::DGRAM, Protocol::UDP, tcp.local_addr()?.port())?;
+    Ok((tcp, udp.into()))
+}
+
+#[cfg(not(windows))]
+fn bind_pair(port: u16) -> std::io::Result<(std::net::TcpListener, UdpSocket)> {
+    let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let udp = UdpSocket::bind(tcp.local_addr()?)?;
+    Ok((tcp, udp))
+}
+
 impl Listener {
     pub(super) async fn bind(port: u16) -> ResultType<Self> {
         ensure!(incoming_allowed(), "RustDesk incoming sessions disabled");
-        let tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-        let udp = UdpSocket::bind(tcp.local_addr()?)?;
+        let (tcp, udp) = bind_pair(port)?;
+        tcp.set_nonblocking(true)?;
+        let tcp = tokio::net::TcpListener::from_std(tcp)?;
         let allowed = Arc::new(AtomicBool::new(false));
         let gate = allowed.clone();
         let accept = tokio::spawn(async move {
@@ -97,5 +139,26 @@ impl Drop for Listener {
     fn drop(&mut self) {
         self.allow(false);
         self.accept.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owns_both_loopback_protocols_before_exposure() -> std::io::Result<()> {
+        let (tcp, udp) = bind_pair(0)?;
+        let addr = tcp.local_addr()?;
+        assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+        assert_eq!(addr, udp.local_addr()?);
+        assert!(std::net::TcpListener::bind(addr).is_err());
+        assert!(UdpSocket::bind(addr).is_err());
+        drop((tcp, udp));
+        let busy = UdpSocket::bind(addr)?;
+        assert!(bind_pair(addr.port()).is_err());
+        assert!(std::net::TcpListener::bind(addr).is_ok());
+        drop(busy);
+        Ok(())
     }
 }

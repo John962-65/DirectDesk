@@ -193,7 +193,11 @@ impl Backend {
             } => self.net.set_signaling(mode, relays, transport).await?,
             Command::ListPeers => return Ok(serde_json::to_value(self.net.list_peers().await?)?),
             Command::Connect { peer } => {
-                self.net.ensure_forward(peer, SERVICE.into()).await?;
+                // The native client acquires its lease when the new window starts the session.
+                ensure!(
+                    self.net.list_peers().await?.iter().any(|p| p.id == peer),
+                    "peer offline"
+                );
                 let event = json!({"name":"on_url_scheme_received", "url":
                     format!("{}connect/directlink-{peer}", crate::get_uri_prefix())});
                 if crate::flutter::push_global_event(
@@ -265,6 +269,14 @@ pub(crate) async fn endpoint(id: &str) -> ResultType<Option<SocketAddrV4>> {
             worker::forward(peer_alias(id).context("invalid DirectLink device")?).await?,
         )),
         None => Ok(None),
+    }
+}
+
+pub(crate) fn session_closed(id: &str) {
+    if let Some(peer) = peer_alias(id) {
+        if worker::release_session(peer).is_err() {
+            hbb_common::log::warn!("DirectLink forward release deferred to runtime cleanup");
+        }
     }
 }
 

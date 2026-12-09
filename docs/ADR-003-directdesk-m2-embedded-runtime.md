@@ -26,6 +26,12 @@ Windows packages stage the M0 Zero-TUN EasyTier pair and verify both executable
 digests before installation. The PE import audit remains a release check, so the
 bundle does not require Packet.dll, wpcap.dll, or Npcap.
 
+## Flutter and build entry points
+
+Run `git submodule update --init --recursive` and `python3 scripts/prepare_backend.py` to create the build tree. The native matrix generates the FRB bindings in that tree, then runs `python scripts/build_backend.py` with the pinned vcpkg libraries. M0 can still build the clean submodule independently.
+
+Flutter calls `DirectLinkBackend` in `flutter/lib/directlink/backend.dart`. Its request and event methods use the generated native bridge. Device arguments use the persistent UUID. The returned snapshot includes session phase and controlled state. The `acceleration` operation returns the current settings, signaling mode, seed addresses, transport and live measurement status. Modify the returned options and pass the complete object to `setAcceleration`. The diagnostics export consumes the last successful report and accepts a new JSON or Markdown path. `leaveNetwork` completes credential deletion before the next join.
+
 ## Evidence
 
 The isolated Linux two-instance test runs in a fresh user, mount, PID, and
@@ -35,7 +41,7 @@ network namespace. It completed the following sequence with RustDesk's native
 1. Pairing and authenticated peer discovery with TCP and UDP ACL sentinels set
    to `0`.
 2. Enabling the controlled service, answering the native password challenge, receiving authenticated PeerInfo and a nonempty encoded Xvfb desktop frame.
-3. Revoking exposure and rejecting a new connection.
+3. Refusing to expose a port already occupied on UDP, revoking admission while an existing TCP stream stays open, and forcibly disconnecting that stream on request.
 4. Releasing the forward to the internal `127.0.0.1:0` anchor, reacquiring the
    same stable port, and receiving a second challenge.
 5. Killing only the test instance's Sidecar PID, observing supervisor recovery,

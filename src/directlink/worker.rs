@@ -114,6 +114,18 @@ pub(crate) fn events(s: StreamSink<String>) -> ResultType<()> {
         .try_send(Work::Subscribe(s))
         .map_err(|_| unavailable())
 }
+pub(super) fn release_session(peer: Uuid) -> ResultType<()> {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    sender()?
+        .try_send(Work::Execute(
+            Command::Release {
+                peer,
+                service: SERVICE.into(),
+            },
+            tx,
+        ))
+        .map_err(|_| unavailable())
+}
 pub(super) async fn forward(peer: Uuid) -> ResultType<SocketAddrV4> {
     let (tx, rx) = oneshot::channel();
     sender()?

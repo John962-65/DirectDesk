@@ -10,7 +10,7 @@ REV = "244a2dc3e66453747902824b618f5a73dfd17d80"
 
 
 def git(cwd, *args):
-    return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+    return subprocess.check_output(["git", *args], cwd=cwd, encoding="utf-8").strip()
 
 
 def checkout(source, destination, rev):
@@ -19,6 +19,7 @@ def checkout(source, destination, rev):
     if not (destination / ".git").exists():
         destination.parent.mkdir(parents=True, exist_ok=True)
         git(ROOT, "clone", "--quiet", "--local", "--no-checkout", str(source), str(destination))
+        git(destination, "config", "core.autocrlf", "false")
         git(destination, "checkout", "--quiet", "--detach", rev)
     if git(destination, "rev-parse", "HEAD") != rev:
         raise RuntimeError("Unexpected revision in generated build tree")
@@ -30,7 +31,7 @@ def main():
     checkout(UPSTREAM / common, DESKTOP / common, git(UPSTREAM, "rev-parse", f"HEAD:{common}"))
     # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
     patch = ROOT / "patches/rustdesk-1.5.4-directlink.patch"
-    paths = [line.split(" b/", 1)[1] for line in patch.read_text().splitlines()
+    paths = [line.split(" b/", 1)[1] for line in patch.read_text(encoding="utf-8").splitlines()
              if line.startswith("diff --git ")]
     git(DESKTOP, "restore", "--source=HEAD", "--", *paths)
     git(DESKTOP, "apply", "--whitespace=nowarn", str(patch))
@@ -41,8 +42,12 @@ def main():
     desktop_deps = '[target.\'cfg(not(any(target_os = "android", target_os = "ios")))\'.dependencies]'
     manifest = manifest.replace(desktop_deps, desktop_deps + '\ndirectlink-bridge.workspace = true\ndirectlink-core.workspace = true\ndirectlink-platform.workspace = true')
     manifest = manifest.replace('uuid = { version = "1.3"', 'uuid = { version = "=1.29.3"')
+    windows = '[target.\'cfg(target_os = "windows")\'.dependencies]'
+    manifest = manifest.replace(windows, windows + '\nsocket2 = "0.6"')
+    manifest = manifest.replace('winapi = { version = "0.3", features = [\n', 'winapi = { version = "0.3", features = [\n    "winsock2",\n', 1)
     (DESKTOP / "Cargo.toml").write_text(manifest + "\n", encoding="utf-8")
-    shutil.copytree(ROOT / "src/directlink", DESKTOP / "src/directlink", dirs_exist_ok=True)
+    for layer in ("src/directlink", "flutter/lib/directlink"):
+        shutil.copytree(ROOT / layer, DESKTOP / layer, dirs_exist_ok=True)
 
 
 if __name__ == "__main__":

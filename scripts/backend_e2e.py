@@ -152,6 +152,16 @@ def private_test(binary, bins):
         denied(port)
         print("PASS pair, authenticated route and default zero ACL", flush=True)
 
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
+            busy.bind(("127.0.0.1", 21118))
+            try:
+                host.call("set_controlled", enabled=True)
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError("busy UDP port opened the ACL")
+            acl(["0"], ["0"])
+
         def handshake():
             host.call("set_controlled", enabled=True)
             acl(["21118"], ["21118"])
@@ -160,8 +170,23 @@ def private_test(binary, bins):
         print("PASS native FlutterSession -> Client::start -> RustDesk authentication challenge", flush=True)
         assert client.call("fixture_handshake", peer=host.uuid, password=host.call("fixture_password"))
         print("PASS native password login, PeerInfo and encoded Xvfb desktop frame", flush=True)
-        host.call("set_controlled", enabled=False)
-        acl(["0"], ["0"])
+        with socket.create_connection(("127.0.0.1", port), timeout=8) as established:
+            assert established.recv(4096), "expected RustDesk challenge"
+            host.call("set_controlled", enabled=False)
+            acl(["0"], ["0"])
+            until = time.monotonic() + 0.3
+            while time.monotonic() < until and select.select([established], [], [], 0.15)[0]:
+                assert established.recv(65536), "revoke cut an established session"
+            host.call("force_disconnect")
+            established.settimeout(8)
+            try:
+                while established.recv(65536):
+                    pass
+            except ConnectionResetError:
+                pass
+        wait("restarted tunnel online", lambda: host.call("status")["runtime"]["phase"] == "online")
+        peers()
+        assert client.call("fixture_port", peer=host.uuid) == port
         denied(port)
         client.call("release", peer=host.uuid, service="rustdesk")
         rules = json.loads(client.cli(bins, "port-forward", "list"))["cfgs"]
