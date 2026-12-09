@@ -10,8 +10,8 @@ def run(*args, cwd=None, env=None):
     subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
-def main():
-    src = Path(__file__).resolve().parents[1] / "upstream/rustdesk"
+def main(src=None, stage=None):
+    src = src or Path(__file__).resolve().parents[1] / "upstream/rustdesk"
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=src, text=True).strip() != "244a2dc3e66453747902824b618f5a73dfd17d80":
         raise RuntimeError("RustDesk source differs from M0 release")
     target = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}[platform.system()]
@@ -51,6 +51,11 @@ def main():
         outputs = [bundle / "MacOS/RustDesk", *bundle.rglob("liblibrustdesk.dylib")]
         if len(outputs) < 2:
             raise RuntimeError("missing embedded RustDesk library")
+    if stage:
+        stage((bundle / "MacOS" if target == "macos" else bundle) / "sidecar")
+        if target == "macos":
+            run("codesign", "--force", "--deep", "--sign", "-", str(bundle.parent))
+            run("codesign", "--verify", "--deep", "--strict", str(bundle.parent))
     for output in outputs:
         if not output.is_file() or not output.stat().st_size:
             raise RuntimeError(f"missing output {output.name}")

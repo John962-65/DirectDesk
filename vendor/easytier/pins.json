@@ -1,0 +1,42 @@
+{
+  "darwin-arm64": {
+    "directory": "easytier-macos-aarch64",
+    "sha256": "4be1882d1aa36d31c1d6ba0596f2cf8a097e371f8da124212324b2e0f8df7e4b",
+    "files": {
+      "easytier-core": "6478a522b8637e2bd2ad3adad66ed04a71b35f832bd9889bffaf1863262f6ddf",
+      "easytier-cli": "c700c4fee1a7f35fcc1a048520d40cea477b6cf7bf6d75f423fe1642c1ebc75d"
+    }
+  },
+  "darwin-x64": {
+    "directory": "easytier-macos-x86_64",
+    "sha256": "89fc28a6e6995259d76ce3f11775220e8a21c760e94df91a6a9db30a69b6982e",
+    "files": {
+      "easytier-core": "ddf95a012599e424a632105fc3dc87d15c0a2daaf30a20b71aa95c8f896f9a2f",
+      "easytier-cli": "1e3353fab30614bfb0277b05c8ff5f478394448e678e5a868ac09af3ef9ccf8b"
+    }
+  },
+  "linux-arm64": {
+    "directory": "easytier-linux-aarch64",
+    "sha256": "f533ec25a7ea714e09f645615012200278058525795cc3bb690ff011aec1a70f",
+    "files": {
+      "easytier-core": "7bd504e87cad52edacb9ea84ece7397d0afb911101de623a3dfc4a4dbd9e6bb6",
+      "easytier-cli": "11cd0c957e41057a49e2580ce6490d7bef8bde0a04602e5bd80a4b17cb30b984"
+    }
+  },
+  "linux-x64": {
+    "directory": "easytier-linux-x86_64",
+    "sha256": "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6",
+    "files": {
+      "easytier-core": "35b854e0c5853c02733870488c977200f6aa06d09c08d5dc7f9f9e150e7be8d5",
+      "easytier-cli": "8da66644ec50dcf618fccf76780991f52dfbe2939797abc0efe0ef4d4c4d3383"
+    }
+  },
+  "win32-x64": {
+    "archive": "windows-x64-zero-npcap.zip",
+    "files": {
+      "easytier-core.exe": "56e3f5137011d0947c4ec6ecbe76663d5e2e652e00b3485d85987fcde2cf6f70",
+      "easytier-cli.exe": "9a6a665623c2d6265db73a3784e15c048c0f0afa1982681c2c07a7e22cc8ab2a"
+    },
+    "sha256": "db262689a27641eacd4f2d74dcf33f1cc1f8fccd068e861eaea7427035a09671"
+  }
+}

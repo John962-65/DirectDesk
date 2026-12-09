@@ -1,0 +1,49 @@
+"""Materialize the locked RustDesk sources in build/ without editing the upstream submodule."""
+from pathlib import Path
+import shutil
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+UPSTREAM = ROOT / "upstream/rustdesk"
+DESKTOP = ROOT / "build/rustdesk"
+REV = "244a2dc3e66453747902824b618f5a73dfd17d80"
+
+
+def git(cwd, *args):
+    return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+
+def checkout(source, destination, rev):
+    if git(source, "rev-parse", "HEAD") != rev:
+        raise RuntimeError("Run git submodule update --init --recursive")
+    if not (destination / ".git").exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        git(ROOT, "clone", "--quiet", "--local", "--no-checkout", str(source), str(destination))
+        git(destination, "checkout", "--quiet", "--detach", rev)
+    if git(destination, "rev-parse", "HEAD") != rev:
+        raise RuntimeError("Unexpected revision in generated build tree")
+
+
+def main():
+    checkout(UPSTREAM, DESKTOP, REV)
+    common = "libs/hbb_common"
+    checkout(UPSTREAM / common, DESKTOP / common, git(UPSTREAM, "rev-parse", f"HEAD:{common}"))
+    # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
+    patch = ROOT / "patches/rustdesk-1.5.4-directlink.patch"
+    paths = [line.split(" b/", 1)[1] for line in patch.read_text().splitlines()
+             if line.startswith("diff --git ")]
+    git(DESKTOP, "restore", "--source=HEAD", "--", *paths)
+    git(DESKTOP, "apply", "--whitespace=nowarn", str(patch))
+    manifest = git(UPSTREAM, "show", "HEAD:Cargo.toml")
+    manifest = (manifest[:manifest.index("[workspace]")] +
+                manifest[manifest.index("[package.metadata.winres]"):manifest.index("[profile.release]")])
+    manifest = manifest.replace('rust-version = "1.75"', 'rust-version = "1.89"')
+    desktop_deps = '[target.\'cfg(not(any(target_os = "android", target_os = "ios")))\'.dependencies]'
+    manifest = manifest.replace(desktop_deps, desktop_deps + '\ndirectlink-bridge.workspace = true\ndirectlink-core.workspace = true\ndirectlink-platform.workspace = true')
+    manifest = manifest.replace('uuid = { version = "1.3"', 'uuid = { version = "=1.29.3"')
+    (DESKTOP / "Cargo.toml").write_text(manifest + "\n", encoding="utf-8")
+    shutil.copytree(ROOT / "src/directlink", DESKTOP / "src/directlink", dirs_exist_ok=True)
+
+
+if __name__ == "__main__":
+    main()

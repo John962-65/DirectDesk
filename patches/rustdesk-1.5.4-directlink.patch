@@ -1,0 +1,92 @@
+diff --git a/flutter/lib/web/bridge.dart b/flutter/lib/web/bridge.dart
+index 02b4b5b..6635b87 100644
+--- a/flutter/lib/web/bridge.dart
++++ b/flutter/lib/web/bridge.dart
+@@ -1658,6 +1658,12 @@ class RustdeskImpl {
+         () => js.context.callMethod('getByName', ['account_auth_result']));
+   }
+
++  Future<String> directlinkRequest({required String input, dynamic hint}) =>
++      Future.error(UnsupportedError('DirectLink requires desktop'));
++
++  Stream<String> directlinkEvents({dynamic hint}) =>
++      Stream.error(UnsupportedError('DirectLink requires desktop'));
++
+   Future<void> mainOnMainWindowClose({dynamic hint}) {
+     throw UnimplementedError("mainOnMainWindowClose");
+   }
+diff --git a/src/client.rs b/src/client.rs
+index 1558f4d..6cc66fc 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -437,6 +437,12 @@ impl Client {
+             bail!("Incoming only mode");
+         }
+         // to-do: remember the port for each peer, so that we can retry easier
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let directlink_endpoint = crate::directlink::endpoint(peer).await?;
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let directlink_addr = directlink_endpoint.map(|addr| addr.to_string());
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let peer = directlink_addr.as_deref().unwrap_or(peer);
+         if hbb_common::is_ip_str(peer) {
+             return Ok((
+                 (
+@@ -3792,6 +3798,8 @@ impl LoginConfigHandler {
+         } else {
+             (my_id, self.id.clone())
+         };
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let pure_id = crate::directlink::login_target(pure_id);
+         let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
+         if avatar.is_empty() {
+             avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+index dd48213..b6ce1b1 100644
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -90,6 +90,10 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
+
+ #[inline]
+ pub fn start_global_event_stream(s: StreamSink<String>, app_type: String) -> ResultType<()> {
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    if app_type == flutter::APP_TYPE_MAIN && crate::directlink::startup().is_err() {
++        log::warn!("DirectLink desktop runtime unavailable");
++    }
+     super::flutter::start_global_event_stream(s, app_type)
+ }
+
+@@ -1869,6 +1873,20 @@ pub fn main_init(app_dir: String, custom_client_config: String) {
+     crate::keyboard::shortcuts::reload_from_config();
+ }
+
++pub fn directlink_request(input: String) -> ResultType<String> {
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    return crate::directlink::request(input);
++    #[cfg(any(target_os = "android", target_os = "ios"))]
++    hbb_common::bail!("DirectLink requires desktop")
++}
++
++pub fn directlink_events(s: StreamSink<String>) -> ResultType<()> {
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    return crate::directlink::events(s);
++    #[cfg(any(target_os = "android", target_os = "ios"))]
++    hbb_common::bail!("DirectLink requires desktop")
++}
++
+ pub fn main_device_id(id: String) {
+     *crate::common::DEVICE_ID.lock().unwrap() = id;
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index f6e48a1..3fc2d4c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,6 +13,8 @@ pub use platform::{
+ mod server;
+ #[cfg(not(any(target_os = "ios")))]
+ pub use self::server::*;
++#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++mod directlink;
+ mod client;
+ mod lan;
+ #[cfg(not(any(target_os = "ios")))]

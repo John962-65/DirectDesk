@@ -1,0 +1,218 @@
+"""Two librustdesk processes in a disposable Linux namespace. Only loopback is available."""
+import argparse
+import contextlib
+import json
+import os
+import re
+from pathlib import Path
+import secrets
+import select
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).resolve()
+
+
+def wait(label, fn, timeout=45):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        result = fn()
+        if result:
+            return result
+        time.sleep(0.2)
+    raise RuntimeError(label)
+
+
+class Instance:
+    def __init__(self, stack, root, label, binary, bins):
+        self.dir = root / label
+        self.dir.mkdir(mode=0o700)
+        side = self.dir / "sidecar"
+        side.mkdir()
+        # Record only the identity of the exact child created by this instance.
+        (side / "easytier-cli").symlink_to(bins / "easytier-cli")
+        wrapper = side / "easytier-core"
+        wrapper.write_text('#!/bin/sh\nset -eu\numask 077\nprintf "%s %s\\n" "$$" "$4" > "$DIRECTDESK_LAB/node"\nexec "$DIRECTDESK_LAB_BIN/easytier-core" "$@"\n')
+        wrapper.chmod(0o700)
+        control = stack.enter_context(socket.socket(socket.AF_UNIX))
+        control.bind(str(self.dir / "control.sock"))
+        control.listen()
+        control.settimeout(30)
+        env = dict(os.environ, DIRECTDESK_LAB=str(self.dir), DIRECTDESK_LAB_BIN=str(bins),
+                   XDG_CONFIG_HOME=str(self.dir / "config"), XDG_DATA_HOME=str(self.dir / "data"),
+                   TOKIO_WORKER_THREADS="2", RUST_BACKTRACE="1")
+        self.errors = tempfile.TemporaryFile()
+        stack.callback(self.errors.close)
+        self.child = subprocess.Popen([binary, "--ignored", "--exact", "directlink::tests::isolated::instance",
+                                       "--nocapture"], env=env, cwd=self.dir, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=self.errors)
+        stack.callback(self.clean)
+        conn, _ = control.accept()
+        stack.enter_context(conn)
+        conn.settimeout(55)
+        self.wire = stack.enter_context(conn.makefile("rwb", buffering=0))
+
+    def clean(self):
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.wait()
+
+    def call(self, op, **fields):
+        self.wire.write(json.dumps(dict(op=op, **fields)).encode() + b"\n")
+        packet = self.wire.readline(1048576)
+        if not packet:
+            self.errors.seek(0)
+            diagnostics = self.errors.read().decode(errors="replace")
+            # Only print stack symbols, never native diagnostic text or argument values.
+            frames = re.findall(r"^\s*\d+: ([a-zA-Z_][a-zA-Z0-9_:<>.]*)", diagnostics, flags=re.M)
+            sites = re.findall(r"panicked at ([a-zA-Z_][a-zA-Z0-9_./-]*:\d+:\d+)", diagnostics)
+            raise RuntimeError(f"fixture exited {self.child.poll()} during {op}, stack {frames[:18]}, source {sites[:2]}")
+        response = json.loads(packet)
+        if not response["ok"]:
+            raise ValueError(op)
+        return response["value"]
+
+    def peers(self):
+        try:
+            return self.call("list_peers")
+        except ValueError:
+            return []
+
+    def node(self):
+        pid, rpc = (self.dir / "node").read_text().split()
+        assert rpc.startswith("127.0.0.1:")
+        return int(pid), rpc
+
+    def cli(self, bins, *args):
+        _, rpc = self.node()
+        # Each rpc endpoint and UUID belongs to this fixture.
+        result = subprocess.run([bins / "easytier-cli", "-p", rpc, "-i", self.uuid, "-o", "json", *args],
+                                capture_output=True, timeout=8)
+        if result.returncode:
+            raise RuntimeError("fixture CLI failed")
+        return result.stdout
+
+    def exit(self):
+        self.call("fixture_exit")
+        if self.child.wait(timeout=20):
+            raise RuntimeError("test instance did not exit cleanly")
+
+
+def release_check(fd, timeout=10):
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    if not poll.poll(timeout * 1000):
+        raise RuntimeError("owned sidecar survived cleanup")
+
+
+def private_test(binary, bins):
+    assert [name for _, name in socket.if_nameindex()] == ["lo"], "network namespace required"
+    subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"], input=secrets.token_hex(32).encode(),
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
+        root = Path(tmp)
+        host = Instance(stack, root, "host", binary, bins)
+        client = Instance(stack, root, "client", binary, bins)
+        # Explicit LAN mode suppresses STUN; seed the two loopback-only instances below.
+        code = host.call("pair_create", network={"network_name":"private-lab","signaling":"lan","relay_urls":[]}, name="receiver")
+        client.call("pair_join", code=code, name="controller")
+        del code
+        for node in (host, client):
+            wait("runtime online", lambda: node.call("status")["runtime"]["phase"] == "online")
+            # Read only nonsecret fields of this fixture's own profile. Core secrets live separately.
+            config = (node.dir / "profile/config.toml").read_text()
+            node.uuid = re.search(r'^node_id = "([a-f0-9-]+)"', config, re.M)[1]
+            node.listen = int(re.search(r'"tcp://0\.0\.0\.0:(\d+)"', config)[1])
+
+        def peers():
+            client.cli(bins, "connector", "add", f"tcp://127.0.0.1:{host.listen}")
+            wait("authenticated peer", lambda: any(p["id"] == host.uuid for p in client.peers()))
+
+        def acl(tcp, udp):
+            raw = json.loads(host.cli(bins, "whitelist", "show"))
+            assert raw["tcp_ports"] == tcp and raw["udp_ports"] == udp, "unexpected EasyTier ACL"
+
+        def denied(port):
+            # A reachable canary stands on the actual destination. No bytes may reach it.
+            with socket.socket() as canary:
+                canary.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                canary.bind(("127.0.0.1", 21118))
+                canary.listen()
+                with socket.create_connection(("127.0.0.1", port), timeout=4) as test:
+                    test.sendall(b"acl")
+                    assert not select.select([canary], [], [], 1.5)[0], "closed ACL reached canary"
+
+        peers()
+        acl(["0"], ["0"])
+        port = client.call("fixture_port", peer=host.uuid)
+        denied(port)
+        print("PASS pair, authenticated route and default zero ACL", flush=True)
+
+        def handshake():
+            host.call("set_controlled", enabled=True)
+            acl(["21118"], ["21118"])
+            assert client.call("fixture_handshake", peer=host.uuid)
+        handshake()
+        print("PASS native FlutterSession -> Client::start -> RustDesk authentication challenge", flush=True)
+        host.call("set_controlled", enabled=False)
+        acl(["0"], ["0"])
+        denied(port)
+        client.call("release", peer=host.uuid, service="rustdesk")
+        rules = json.loads(client.cli(bins, "port-forward", "list"))["cfgs"]
+        anchor = {"ip": {"Ipv4": {"addr": 0x7f000001}}, "port": 0}
+        assert len(rules) == 1 and rules[0]["bind_addr"] == rules[0]["dst_addr"] == anchor
+        assert client.call("fixture_port", peer=host.uuid) == port
+        handshake()
+        print("PASS revoke, release-to-zero and stable native session reconnect", flush=True)
+        old, _ = host.node()
+        fd = os.pidfd_open(old)
+        stack.callback(os.close, fd)
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        release_check(fd)
+        wait("owned sidecar replacement", lambda: host.node()[0] != old)
+        wait("recovered runtime", lambda: host.call("status")["runtime"]["phase"] == "online")
+        peers()
+        assert client.call("fixture_handshake", peer=host.uuid)
+        print("PASS owned sidecar crash recovery and protocol reconnect", flush=True)
+        for node in (client, host):
+            child = os.pidfd_open(node.node()[0])
+            stack.callback(os.close, child)
+            if node is client:
+                node.call("leave_network")
+                assert not (node.dir / "profile/config.toml").exists()
+            node.exit()
+            release_check(child)
+            assert not (node.dir / "profile/control.json").exists()
+            assert not (node.dir / "profile/easytier.toml").exists()
+        print("PASS profile leave, runtime exit and owned child reaping", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("deps", type=Path)
+    parser.add_argument("bins", type=Path)
+    parser.add_argument("--isolated", action="store_true")
+    args = parser.parse_args()
+    if args.isolated:
+        private_test(args.deps, args.bins)
+        return
+    binaries = [p for p in args.deps.resolve().glob("librustdesk-*") if p.is_file() and os.access(p, os.X_OK)
+                and not p.suffix]
+    if len(binaries) != 1:
+        raise RuntimeError("expected exactly one librustdesk test executable")
+    # Fresh user, PID, network, device and mount namespaces. No host D-Bus, GUI, /run or NIC.
+    cmd = ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/",
+           "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/tmp",
+           "--dir", "/tmp/session", "--chdir", "/tmp/session", "--clearenv",
+           "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "XDG_RUNTIME_DIR", "/tmp/session",
+           "--setenv", "HOME", "/tmp/session"]
+    if os.environ.get("LD_LIBRARY_PATH"):
+        cmd.extend(["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]])
+    subprocess.run(cmd + ["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp", "python3", str(HERE), str(binaries[0]), str(args.bins.resolve()), "--isolated"], check=True)
+
+
+if __name__ == "__main__":
+    main()
