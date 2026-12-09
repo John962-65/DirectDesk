@@ -54,8 +54,14 @@ profiles, private credentials, and PID handles created by the fixture.
 
 ## Known limits
 
-The additional unfiltered upstream workspace run stopped in `hbb_common`. The
-NAT64 test expected the external DNS lookup to fail. The WebSocket test expected
-a loopback URI with port 21118 and received 21117. Both assertions originate in
-the pinned submodule. Formatting the entire upstream workspace also reports
-pre-existing formatting differences and an unavailable generated Sciter module.
+The unmodified upstream tests need controlled DNS responses for NAT64, a
+non-loopback interface for WebRTC, and an unprivileged identity for Unix IPC.
+A local rerun supplied these in a private network namespace with synthetic
+addresses and a fresh profile per test binary. All 141 `hbb_common` tests and
+all 269 regular Flutter-enabled `librustdesk` tests passed. The separate
+two-instance fixture exercised the one ignored integration entry point.
+
+The Windows and macOS jobs build the native application and exercise the
+embedded backend tests. The encoded video frame test uses two Linux processes
+and an Xvfb display. The Windows and macOS capture and consent paths still
+need an interactive session on those platforms.

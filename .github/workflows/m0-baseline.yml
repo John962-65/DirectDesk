@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with: {submodules: recursive, persist-credentials: false}
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
-        with: {toolchain: '1.75.0', components: rustfmt}
+        with: {toolchain: '1.89.0', components: rustfmt}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with: {workspaces: upstream/rustdesk, shared-key: frb-1.80.1}
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
@@ -40,9 +40,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: windows-2022, triplet: x64-windows-static, rust: '1.75.0'}
-          - {os: ubuntu-22.04, triplet: x64-linux, rust: '1.75.0'}
-          - {os: macos-26-intel, triplet: x64-osx, rust: '1.81.0'}
+          - {os: windows-2022, triplet: x64-windows-static, rust: '1.89.0'}
+          - {os: ubuntu-22.04, triplet: x64-linux, rust: '1.89.0'}
+          - {os: macos-26-intel, triplet: x64-osx, rust: '1.89.0'}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 110
     steps:
