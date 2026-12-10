@@ -9,12 +9,16 @@ def inspect(path, positive):
     with pefile.PE(str(path)) as pe:
         if pe.FILE_HEADER.Machine != 0x8664:
             raise ValueError("expected an x64 PE")
-        directories = (("normal", "DIRECTORY_ENTRY_IMPORT"), ("delay", "DIRECTORY_ENTRY_DELAY_IMPORT"))
+        directories = (("normal", "DIRECTORY_ENTRY_IMPORT", "IMAGE_DIRECTORY_ENTRY_IMPORT"),
+                       ("delay", "DIRECTORY_ENTRY_DELAY_IMPORT", "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"))
         seen = set()
-        for label, attr in directories:
+        for label, attr, index in directories:
             libs = {d.dll.decode("ascii").lower() for d in getattr(pe, attr, [])}
-            if label == "normal" and not libs:
-                raise ValueError("missing normal import table")
+            directory = pe.OPTIONAL_HEADER.DATA_DIRECTORY[pefile.DIRECTORY_ENTRY[index]]
+            if (directory.VirtualAddress or directory.Size) and not libs:
+                raise ValueError(f"unreadable {label} import table")
+            if label == "normal" and not libs and (path.suffix.lower() == ".exe" or pe.OPTIONAL_HEADER.AddressOfEntryPoint):
+                raise ValueError("missing imports in an executable image")
             hits = libs.intersection({"packet.dll", "wpcap.dll"})
             print(path.name, label, "capture imports", sorted(hits))
             seen |= hits

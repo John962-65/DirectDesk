@@ -1,0 +1,79 @@
+name: DirectDesk release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Package version for a build-only rehearsal
+        type: string
+        default: v0.1.0-rc.1
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with: {persist-credentials: false}
+      - id: version
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          python3 scripts/release_files.py check-tag "$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+  native:
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_tag: ${{ needs.prepare.outputs.tag }}
+  collect:
+    needs: [native, prepare]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with: {submodules: recursive, persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {pattern: 'installers-*', path: build/dist, merge-multiple: true}
+      - name: Require every architecture, license archive and digest
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 scripts/release_files.py summarize "$TAG"
+          (cd build/dist && sha256sum --strict -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: {name: release-assets, path: build/dist/*, if-no-files-found: error, compression-level: 0}
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [collect, prepare]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: release-assets, path: assets}
+      - name: Verify uploaded draft assets before publication
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          (cd assets && sha256sum --strict -c SHA256SUMS.txt)
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            test "$draft" = true || { echo 'This tag already has a published release'; exit 1; }
+          else
+            gh release create "$TAG" --verify-tag --draft --title "DirectDesk $TAG" --generate-notes --prerelease="$PRE"
+          fi
+          gh release upload "$TAG" assets/* --clobber
+          gh release download "$TAG" --dir downloaded
+          diff -qr assets downloaded
+          (cd downloaded && sha256sum --strict -c SHA256SUMS.txt)
+          gh release edit "$TAG" --draft=false --prerelease="$PRE" --latest="$([[ "$PRE" == true ]] && echo false || echo true)"

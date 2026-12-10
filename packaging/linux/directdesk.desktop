@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DirectDesk
+Comment=Connect to a paired private-network desktop
+Exec=directdesk
+Icon=directdesk
+Terminal=false
+Categories=Network;RemoteAccess;

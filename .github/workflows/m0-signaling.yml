@@ -24,7 +24,8 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/et.zip" https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-x86_64-v2.6.4.zip
           echo "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6  $RUNNER_TEMP/et.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/et.zip" -d "$RUNNER_TEMP"
-          export M0_PRIVATE_DIR="$(mktemp -d /dev/shm/m0.XXXXXXXX)"
+          M0_PRIVATE_DIR=$(mktemp -d /dev/shm/m0.XXXXXXXX)
+          export M0_PRIVATE_DIR
           echo "M0_PRIVATE_DIR=$M0_PRIVATE_DIR" >> "$GITHUB_ENV"
           python -m pip -q install cryptography==44.0.0
           python scripts/signaling_probe.py keys --role "$ROLE"

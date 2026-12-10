@@ -1,0 +1,53 @@
+# DirectDesk
+
+DirectDesk 将 RustDesk 的原生远程桌面和 DirectLink 私有网络放在同一个窗口。两台设备完成配对后，点击设备即可发起远控，也可以单独使用 SSH。桌面安装包已包含 EasyTier 2.6.4 和 RustDesk 1.5.4。项目以 AGPL-3.0 发布。[下载](https://github.com/John962-65/DirectDesk/releases) · [安全模型](SECURITY.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+
+## 中文
+
+### 安装
+
+从同一个 Release 下载适合本机的一个安装包和 `SHA256SUMS.txt`。可用 `sha256sum <文件>`、macOS 的 `shasum -a 256 <文件>` 或 PowerShell 的 `Get-FileHash <文件> -Algorithm SHA256` 核对清单中的对应行。
+
+| 平台 | 安装方法 |
+| --- | --- |
+| Windows 10/11 x64 | 运行 `windows-x64.exe` 或 `windows-x64.msi`，二选一。EXE 内含完整 MSI。两个安装包均内置远控客户端以及裁剪的 Zero-TUN Sidecar，免装 RustDesk、Npcap 或 WinPcap。 |
+| macOS | Apple 芯片选 `macos-arm64.dmg`，Intel 选 `macos-x64.dmg`。打开 DMG，将 DirectDesk 拖入「应用程序」。当前构建使用本地 ad-hoc 签名，尚无 Developer ID 签名和公证。若首次打开被隔离属性阻止，先核对摘要，再运行 `xattr -cr /Applications/DirectDesk.app`，仅对这份应用操作。按系统提示授予屏幕录制及辅助功能权限。 |
+| Linux x64 | Debian/Ubuntu 用 `sudo apt install ./DirectDesk-<版本>-linux-x64.deb`。该包提供 DirectDesk 菜单入口和 `directdesk.service`。在有 GTK 3、X11、PulseAudio 和 GStreamer 的 x64 桌面上，可给 `.AppImage` 加执行权限后直接运行。AppImage 使用宿主桌面库，构建基线为 Ubuntu 22.04。 |
+| 无图形界面的 Linux x64 | 解压 `linux-x64-headless.tar.gz`，进入 `directdesk-headless/`。该包提供隧道服务端、锁定的 Sidecar 和 systemd 安装脚本。先运行下面的预览命令。 |
+
+```sh
+./install-linux.sh --dry-run --bin-dir ./bin --sidecar-dir ./sidecar
+sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /path/to/private-invite
+```
+
+邀请文件须由其所有者保存在私有目录中，权限为 `0600`。省略 `--invite-file` 会创建独立网络。无头包使用专用 `directlink` 账户和 `directlink.service`，可用 `sudo ./install-linux.sh --uninstall` 移除它管理的服务和配置。需要捕获真实桌面时，请安装桌面包并配置可用的图形会话。
+
+### 第一次连接
+
+1. 打开「DirectLink → 配对与网络」，在第一台设备创建网络。仅局域网模式使用本地发现。社区模式填写运营者开放的共享种子。自建模式填写自己管理的同网中继。
+2. 将配对码私下传给第二台设备，在同一页面粘贴加入。二维码会在 60 秒后隐藏，剪贴板仍为原配对码时会在约 30 秒后清除。
+3. 在被控设备上打开「允许被 DirectLink 同网控制」，在主控端点击在线设备卡片。首次连接使用原生 RustDesk 密码或本机确认。关闭受控开关会拒绝新连接，「强制断开」可终止已有会话。
+4. 在「网络诊断」查看网关、Wi-Fi、代理、中继与隧道状态并导出脱敏报告。「退出并切换网络」会删除当前 DirectLink 配置和对应凭据。
+
+| 连接模式 | 信令与数据路径 |
+| --- | --- |
+| 仅局域网 | 无需服务器或种子。两端需要可直接互访的网络。 |
+| 社区公共打洞 | 客户端保留 `private_mode=true` 和 `p2p_only=true`。公共种子帮助发现与打洞，业务流量端到端加密并仅走直连。无法打洞时连接可能失败。 |
+| 自建/自营中继 | 客户端与中继使用同一私网身份，`private_mode=true`、`p2p_only=false`。能直连时走 P2P，直连受阻时可经自营中继。 |
+
+## English
+
+DirectDesk combines the native RustDesk desktop session with a paired DirectLink private network. Select an online device to open a session in the same window. Each desktop installer contains the application and both EasyTier processes. [Releases](https://github.com/John962-65/DirectDesk/releases)
+
+**Install.** Compare the downloaded file's SHA-256 with its entry in the same release's `SHA256SUMS.txt`.
+
+- **Windows x64** — choose the MSI or its offline EXE installer. The bundled Windows Sidecar uses Zero-TUN. RustDesk, Npcap and WinPcap require no separate installation.
+- **macOS** — choose the Apple Silicon or Intel DMG and drag DirectDesk into Applications. These builds are ad-hoc signed and have no Developer ID notarization. If quarantine blocks the verified app, run `xattr -cr /Applications/DirectDesk.app`. Grant Screen Recording and Accessibility access when prompted.
+- **Linux x64** — install the DEB with `sudo apt install ./DirectDesk-<version>-linux-x64.deb`, or mark the AppImage executable and launch it on a compatible GTK 3 desktop. The AppImage uses the host's desktop libraries, including X11, PulseAudio and GStreamer. The build baseline is Ubuntu 22.04.
+- **Headless Linux** — extract the headless archive and run the two commands above from its top-level directory. The dry run previews its dedicated systemd tunnel unit. Joining takes an owner-only invite file. Omitting the invite creates a private network. The bundled `bin/directlinkd --help` lists CLI operations. Use the desktop package for graphical sessions.
+
+**Pair and connect.** On the first device, open the DirectLink pairing page and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control on the destination, then select its card on the controller. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
+
+## Source and releases
+
+The source button in the DirectLink sidebar opens the release build's Git revision. Clone that revision recursively to obtain the RustDesk and DirectLink sources and apply the checked-in overlays. Rust 1.89.0 and the Cargo lockfile are shared across the desktop targets. The native jobs generate FRB with Flutter 3.22.3 and build the desktop bundle with Flutter 3.24.5. [Build and release steps](docs/releasing.md) · [Integration decisions](docs/ADR-003-directdesk-m2-embedded-runtime.md) · [Project plan](docs/directdesk_route1_plan.md) · [AGPL-3.0](LICENSE)

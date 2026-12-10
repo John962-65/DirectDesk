@@ -23,6 +23,8 @@ def main(src=None, stage=None):
     if stage:
         run(flutter, "analyze", "--no-pub", "lib/directlink", "test/directlink_models_test.dart", cwd=ui)
     cargo_env = os.environ.copy()
+    if not cargo_env.get("DIRECTDESK_RELEASE_TAG"):
+        cargo_env.pop("DIRECTDESK_RELEASE_TAG", None)
     cargo_env["CARGO_TARGET_DIR"] = str(src / "target")
     if target == "macos":
         cargo_env["MACOSX_DEPLOYMENT_TARGET"] = "10.14"
@@ -39,7 +41,15 @@ def main(src=None, stage=None):
         gen = ui / "lib/generated_bridge.dart"
         gen.write_text(gen.read_text().replace("ffi.NativeFunction<ffi.Bool Function(DartPort",
                                                "ffi.NativeFunction<ffi.Uint8 Function(DartPort"))
-    run(flutter, "build", target, "--release", "--no-pub", cwd=ui, env=cargo_env)
+    flags = []
+    if stage:
+        root = Path(__file__).resolve().parents[1]
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        flags.append(f"--dart-define=DIRECTDESK_REVISION={revision}")
+        if tag := os.environ.get("DIRECTDESK_RELEASE_TAG"):
+            from release_files import version
+            flags.append("--build-name=" + ".".join(version(tag).groups()[:3]))
+    run(flutter, "build", target, "--release", "--no-pub", *flags, cwd=ui, env=cargo_env)
     if target == "windows":
         bundle = ui / "build/windows/x64/runner/Release"
         shutil.copy2(src / "target/release/dylib_virtual_display.dll", bundle)
@@ -54,9 +64,10 @@ def main(src=None, stage=None):
         if len(outputs) < 2:
             raise RuntimeError("missing embedded RustDesk library")
     if stage:
-        stage((bundle / "MacOS" if target == "macos" else bundle) / "sidecar")
+        stage((bundle / "Resources" if target == "macos" else bundle) / "sidecar")
         if target == "macos":
-            run("codesign", "--force", "--deep", "--sign", "-", str(bundle.parent))
+            run("codesign", "--force", "--sign", "-", str(bundle / "MacOS/service"))
+            run("codesign", "--force", "--preserve-metadata=entitlements", "--sign", "-", str(bundle.parent))
             run("codesign", "--verify", "--deep", "--strict", str(bundle.parent))
     for output in outputs:
         if not output.is_file() or not output.stat().st_size:

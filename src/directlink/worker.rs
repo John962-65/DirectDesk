@@ -53,10 +53,13 @@ pub(crate) fn startup() -> ResultType<()> {
 }
 pub(super) fn paths() -> ResultType<(PathBuf, PathBuf)> {
     let exe = std::env::current_exe()?;
-    let bins = exe
+    let dir = exe.parent().context("missing application directory")?;
+    #[cfg(target_os = "macos")]
+    let dir = dir
         .parent()
-        .context("missing application directory")?
-        .join("sidecar");
+        .context("missing app bundle")?
+        .join("Resources");
+    let bins = dir.join("sidecar");
     Ok((Config::path("DirectDesk"), bins))
 }
 #[cfg(test)]

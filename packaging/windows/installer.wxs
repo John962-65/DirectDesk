@@ -1,0 +1,16 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="DirectDesk" Manufacturer="DirectDesk contributors" Version="$(var.Version)"
+           UpgradeCode="94935425-A175-4FE9-896A-EBB252FEC97A" Scope="perMachine" Language="1033">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of DirectDesk is installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLDIR" Name="DirectDesk" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Icon Id="DirectDeskIcon" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="DirectDeskIcon" />
+    <Feature Id="Desktop" Title="DirectDesk" Level="1">
+      <ComponentGroupRef Id="Payload" />
+    </Feature>
+  </Package>
+</Wix>

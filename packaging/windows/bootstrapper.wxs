@@ -1,0 +1,13 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+  <Bundle Name="DirectDesk" Manufacturer="DirectDesk contributors" Version="$(var.Version)"
+          UpgradeCode="B07BA24C-78F0-4597-817D-881E59E74A56" IconSourceFile="$(var.Icon)">
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
+          LicenseUrl="https://github.com/John962-65/DirectDesk/blob/main/LICENSE" />
+    </BootstrapperApplication>
+    <Chain>
+      <MsiPackage SourceFile="$(var.Msi)" Compressed="yes" />
+    </Chain>
+  </Bundle>
+</Wix>

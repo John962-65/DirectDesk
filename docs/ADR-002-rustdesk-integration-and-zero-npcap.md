@@ -90,7 +90,7 @@ cargo build --release --locked -p easytier --no-default-features \
 | `scripts/spike_node.py`、`scripts/transport_probe.py`、`scripts/pe_imports.py`、`scripts/clean_windows.ps1` | 隔离实例、回显和哨兵拒绝、PE 导入及干净 Windows 环境检查 |
 | `scripts/signaling_probe.py`、`scripts/baseline_build.py` | 公共与私有信令对照、上游 Flutter 桌面构建 |
 | `.github/workflows/m0-{transport,signaling,baseline}.yml` | 三个独立、手动运行的验证入口 |
-| `directdesk_route1_plan.md`、本 ADR | 用户原始任务书、决策与复现实验 |
+| `docs/directdesk_route1_plan.md`、本 ADR | 用户原始任务书、决策与复现实验 |
 
 ## 验收记录
 

@@ -30,7 +30,7 @@ def main():
     core = ROOT / "build/directlink"
     checkout(ROOT / "upstream/directlink", core, "be56eb8113f421365843c9314fe7324ab55dc128")
     core_patch = ROOT / "patches/directlink-core-v0.2.0-m4.patch"
-    paths = [line.split(" b/", 1)[1] for line in core_patch.read_text().splitlines() if line.startswith("diff --git ")]
+    paths = [line.split(" b/", 1)[1] for line in core_patch.read_text(encoding="utf-8").splitlines() if line.startswith("diff --git ")]
     tracked = git(core, "ls-files", "--", *paths).splitlines()
     git(core, "restore", "--source=HEAD", "--", *tracked)
     for name in set(paths) - set(tracked):
@@ -41,6 +41,13 @@ def main():
     checkout(UPSTREAM, DESKTOP, REV)
     common = "libs/hbb_common"
     checkout(UPSTREAM / common, DESKTOP / common, git(UPSTREAM, "rev-parse", f"HEAD:{common}"))
+    # The upstream application name also names the service, IPC endpoint and profile.
+    name_file = Path("src/config.rs")
+    config = (UPSTREAM / common / name_file).read_bytes()
+    old = b'RwLock::new("RustDesk".to_owned())'
+    if config.count(old) != 1:
+        raise RuntimeError("Unexpected upstream application name")
+    (DESKTOP / common / name_file).write_bytes(config.replace(old, b'RwLock::new("DirectDesk".to_owned())'))
     # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
     patch = ROOT / "patches/rustdesk-1.5.4-directlink.patch"
     paths = [line.split(" b/", 1)[1] for line in patch.read_text(encoding="utf-8").splitlines()

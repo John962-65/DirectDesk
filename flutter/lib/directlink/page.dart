@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'acceleration_page.dart';
 import 'controller.dart';
@@ -155,6 +156,11 @@ class _Navigation extends StatelessWidget {
                 ),
               ],
             ),
+          ),
+          TextButton(
+            onPressed: () => launchUrl(Uri.https('github.com',
+                '/John962-65/DirectDesk/tree/${const String.fromEnvironment('DIRECTDESK_REVISION', defaultValue: 'main')}')),
+            child: const Text('项目源码'),
           ),
           Padding(
             padding: const EdgeInsets.all(12),

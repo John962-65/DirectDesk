@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    if deb-systemd-helper debian-installed directdesk.service; then
+        deb-systemd-helper unmask directdesk.service
+        if deb-systemd-helper --quiet was-enabled directdesk.service; then
+            deb-systemd-helper enable directdesk.service >/dev/null
+        fi
+    else
+        deb-systemd-helper enable directdesk.service >/dev/null
+    fi
+    deb-systemd-helper update-state directdesk.service
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        if [ -n "${2:-}" ]; then
+            deb-systemd-invoke try-restart directdesk.service
+        else
+            deb-systemd-invoke start directdesk.service
+        fi
+    fi
+fi

@@ -1,0 +1,16 @@
+[Unit]
+Description=DirectDesk remote desktop service
+After=systemd-user-sessions.service network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/directdesk/directdesk --service
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0077
+LimitNOFILE=100000
+
+[Install]
+WantedBy=multi-user.target
