@@ -40,6 +40,21 @@ def harvest(payload, path):
     ET.ElementTree(source).write(path, encoding="utf-8", xml_declaration=True)
 
 
+def verified_embedded_msi(exe, msi):
+    # WiX restores payload names from the BA manifest and puts chain packages under -o.
+    payloads = exe.parent / "burn-packages"
+    subprocess.run(["wix", "burn", "extract", exe, "-o", payloads, "-oba", exe.parent / "burn-ba"],
+                   check=True, timeout=180)
+    matches = [file for file in payloads.rglob("*.msi") if file.is_file()]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one embedded MSI in the Burn chain, found {len(matches)}")
+    checksum = digest(matches[0])
+    if checksum != digest(msi):
+        raise ValueError("Offline EXE payload is not the verified MSI")
+    print("Embedded MSI matches standalone MSI, SHA-256", checksum, flush=True)
+    return matches[0]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("tag")
@@ -71,14 +86,9 @@ def main():
                         work / "files.wxs", "-o", msi], cwd=work, check=True)
         subprocess.run(["wix", "build", *defs, "-pdbtype", "none", "-ext", "WixToolset.Bal.wixext",
                         "-d", f"Msi={msi}", PACKAGING / "windows/bootstrapper.wxs", "-o", exe], cwd=work, check=True)
-        # Layout only extracts the embedded package. An administrative MSI image installs no service.
-        layout = work / "layout"
-        subprocess.run([exe, "/quiet", "/layout", layout], check=True, timeout=180)
-        matches = list(layout.rglob("*.msi"))
-        if len(matches) != 1 or digest(matches[0]) != digest(msi):
-            raise ValueError("Offline EXE payload is not the verified MSI")
+        embedded_msi = verified_embedded_msi(exe, msi)
         admin = work / "admin"
-        subprocess.run(["msiexec", "/a", msi, "/qn", f"TARGETDIR={admin}"], check=True, timeout=180)
+        subprocess.run(["msiexec", "/a", embedded_msi, "/qn", f"TARGETDIR={admin}"], check=True, timeout=180)
         runner, = admin.rglob("DirectDesk.exe")
         restored = runner.parent
         check_payload(restored, "win32-x64")

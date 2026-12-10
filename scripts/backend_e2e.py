@@ -16,13 +16,23 @@ import time
 HERE = Path(__file__).resolve()
 
 
-def wait(label, fn, timeout=45):
+def wait(label, fn, timeout=45, on_timeout=None):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         result = fn()
         if result:
             return result
         time.sleep(0.2)
+    if on_timeout is not None:
+        try:
+            details = on_timeout()
+            if details:
+                print(f"TIMEOUT {label}: {details}", flush=True)
+        except Exception as error:
+            print(
+                f"TIMEOUT {label}: diagnostics unavailable ({type(error).__name__})",
+                flush=True,
+            )
     raise RuntimeError(label)
 
 

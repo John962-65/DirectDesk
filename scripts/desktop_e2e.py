@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import http.server
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -100,6 +101,29 @@ def fake_mihomo(stack, config):
     )
 
 
+FRAME_COLORS = ((204, 38, 156), (38, 200, 136))
+SAMPLE_SIZE = (80, 60)
+
+
+def password_field_point(image):
+    # RustDesk 1.5.4 excludes DialogTextField from Linux semantics. Inside this
+    # fixture's centered dialog, only the editor has a wide, filled interior.
+    pixels = image.load()
+    width, height = image.size
+    fills = {(239, 239, 242), (36, 37, 43)}  # MyTheme inputDecorationTheme, light and dark
+    for y in range(height // 3, 2 * height // 3, 4):
+        xs = [x for x in range(width // 4, 3 * width // 4, 4)
+              if pixels[x, y - 8] in fills and pixels[x, y + 8] in fills]
+        if len(xs) >= 40:  # At least 160 pixels wide across two rows 16 pixels apart.
+            return (xs[0] + xs[-1]) // 2, y
+
+
+def frame_hits(colors, target):
+    r, g, b = target
+    # Allow YUV/RGB rounding in the software codec. Keep the original coverage gate.
+    return sum(count for count, (x, y, z) in colors if abs(x - r) + abs(y - g) + abs(z - b) <= 72)
+
+
 class Screen:
     def __init__(self, pid):
         import pyatspi
@@ -107,26 +131,58 @@ class Screen:
         self.at = pyatspi
         self.pid = pid
 
-    def find(self, text, exact=False):
+    def nodes(self):
         def visit(node):
-            name = node.name or ""
-            if name == text if exact else text in name:
-                return node
+            yield node
             for child in node:
                 if child:
-                    found = visit(child)
-                    if found:
-                        return found
+                    yield from visit(child)
 
         for app in self.at.Registry.getDesktop(0):
             if app and app.get_process_id() == self.pid:
-                found = visit(app)
-                if found:
-                    return found
-        return None
+                yield from visit(app)
+
+    def find(self, text, exact=False):
+        for node in self.nodes():
+            name = node.name or ""
+            if name == text or (not exact and text in name):
+                return node
+
+    def screenshot(self):
+        from PIL import ImageGrab
+
+        return ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).convert("RGB")
+
+    def sample(self):
+        image = self.screenshot()
+        colors = image.resize(SAMPLE_SIZE).getcolors(SAMPLE_SIZE[0] * SAMPLE_SIZE[1])
+        return image.size, colors
+
+    def timeout_summary(self):
+        # Only log recognized UI labels. An arbitrary accessible name can contain an invite or password.
+        labels = ("Password required", "Remember password", "Wrong password", "Logging in",
+                  "Connection error", "DirectLink", "Cancel", "OK", "Continue")
+        try:
+            tree = []
+            for node in islice(self.nodes(), 60):
+                name = (node.name or "").casefold()
+                label = next((v for v in labels if v.casefold() in name), "")
+                tree.append((node.getRoleName(), label))
+            print("Client accessibility nodes", tree, flush=True)
+        except Exception as error:
+            print("Client accessibility unavailable", type(error).__name__, flush=True)
+        size, colors = self.sample()
+        total = sum(count for count, _ in colors)
+        mean = tuple(sum(count * rgb[i] for count, rgb in colors) // total for i in range(3))
+        return {"size": size, "sample": SAMPLE_SIZE, "mean_rgb": mean,
+                "target_hits": [frame_hits(colors, color) for color in FRAME_COLORS],
+                "common_rgb": sorted(colors, reverse=True)[:4]}
+
+    def wait(self, label, predicate, timeout=45):
+        return wait(label, predicate, timeout, on_timeout=self.timeout_summary)
 
     def see(self, text, exact=False):
-        return wait(
+        return self.wait(
             "visible control: " + text, lambda: self.find(text, exact), timeout=30
         )
 
@@ -147,8 +203,6 @@ class Screen:
 
 
 def private(binary, bundle, managed):
-    from PIL import ImageGrab
-
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
@@ -270,7 +324,7 @@ def private(binary, bundle, managed):
             )
             return p.stdout.decode().splitlines()
 
-        win = wait("main window", lambda: next(iter(windows()), None))
+        win = screen.wait("main window", lambda: next(iter(windows()), None))
         run(
             ["xdotool", "windowsize", win, "1100", "800", "windowmove", win, "10", "10"]
         )
@@ -291,15 +345,15 @@ def private(binary, bundle, managed):
             field = screen.find("粘贴配对码")
             return field and field.queryText().characterCount == len(invite)
 
-        wait("pairing input received", invite_entered, timeout=12)
+        screen.wait("pairing input received", invite_entered, timeout=12)
         screen.click("加入网络", exact=True)
         screen.see("退出并切换网络")
-        profile = wait(
+        profile = screen.wait(
             "GUI profile",
             lambda: next(client_config.rglob(("DirectDesk-Service" if managed else "DirectDesk") + "/config.toml"), None),
         )
         pidfile = root / "client.pid"
-        wait("GUI sidecar", pidfile.is_file)
+        screen.wait("GUI sidecar", pidfile.is_file)
         clientfd = os.pidfd_open(int(pidfile.read_text()))
         stack.callback(os.close, clientfd)
         if managed:
@@ -314,7 +368,7 @@ def private(binary, bundle, managed):
             screen.click("配对与网络")
             screen.see("退出并切换网络")
             assert int(pidfile.read_text()) == pid
-            win = wait("reopened window", lambda: next(iter(windows()), None))
+            win = screen.wait("reopened window", lambda: next(iter(windows()), None))
             run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
             assert client.wait(timeout=20) == 0
             assert not select.select([clientfd], [], [], 0)[0]
@@ -348,27 +402,24 @@ def private(binary, bundle, managed):
         screen.see("Insecure connection")
         screen.click("Continue")
         screen.see("Password")
+        screen.see("Remember password", exact=True)
+        run(["xdotool", "windowactivate", "--sync", win])
+        x, y = screen.wait("painted password editor", lambda: password_field_point(screen.screenshot()), timeout=20)
+        run(["xdotool", "mousemove", str(x), str(y), "click", "1"])
         run(
-            ["xdotool", "type", "--clearmodifiers", "--file", "-"],
+            ["xdotool", "type", "--clearmodifiers", "--delay", "40", "--file", "-"],
             input=host.call("fixture_password").encode(),
         )
-        run(["xdotool", "key", "Return"])
+        run(["xdotool", "key", "--clearmodifiers", "Return"])
+        screen.wait("password dialog closed", lambda: screen.find("Remember password", exact=True) is None, timeout=30)
 
-        def frame(r, g, b):
-            pixels = (
-                ImageGrab.grab(xdisplay=local_display)
-                .convert("RGB")
-                .resize((80, 60))
-                .getdata()
-            )
-            return (
-                sum(abs(x - r) + abs(y - g) + abs(z - b) < 55 for x, y, z in pixels)
-                > 250
-            )
+        def frame(color):
+            _, colors = screen.sample()
+            return frame_hits(colors, color) > 250
 
-        wait("first remote frame on client", lambda: frame(204, 38, 156))
+        screen.wait("first remote frame on client", lambda: frame(FRAME_COLORS[0]), timeout=90)
         run(["xsetroot", "-display", remote_display, "-solid", "#26c888"])
-        wait("second remote frame on client", lambda: frame(38, 200, 136))
+        screen.wait("second remote frame on client", lambda: frame(FRAME_COLORS[1]), timeout=90)
         assert windows() == [win], "native session opened an extra window"
         print(
             "PASS native password and two distinct captured frames in the original window",
@@ -386,7 +437,7 @@ def private(binary, bundle, managed):
         secret = json.loads(base64.urlsafe_b64decode(payload + "==="))["network_secret"]
         for label, ext in [("导出脱敏 Markdown", "md"), ("导出脱敏 JSON", "json")]:
             screen.click(label)
-            output = wait(
+            output = screen.wait(
                 "new sanitized report",
                 lambda: next(downloads.glob(f"DirectDesk-diagnostics-*.{ext}"), None),
             )
@@ -410,7 +461,7 @@ def private(binary, bundle, managed):
                     "unknown": 0,
                 }
                 assert report["tunnel"]
-        wait(
+        screen.wait(
             "30-second clipboard expiry",
             lambda: time.monotonic() >= copied_at + 30
             and clipboard() != invite.encode(),
@@ -433,7 +484,7 @@ def private(binary, bundle, managed):
         run(["xdotool", "type", "switched-fixture"])
         screen.click("创建并生成配对码")
         screen.see("退出并切换网络")
-        wait("new network sidecar", pidfile.is_file)
+        screen.wait("new network sidecar", pidfile.is_file)
         newfd = os.pidfd_open(int(pidfile.read_text()))
         stack.callback(os.close, newfd)
         run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])

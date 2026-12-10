@@ -83,7 +83,8 @@ jobs:
           - {os: macos-26-intel, triplet: x64-osx, rust: '1.89.0'}
           - {os: macos-15, triplet: arm64-osx, rust: '1.89.0'}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 110
+    # The Intel macOS runner needs longer for a cold release build and Rust test link.
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 210 || 110 }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with: {submodules: recursive, persist-credentials: false}
