@@ -11,6 +11,13 @@ class DirectLinkDevice {
         name = device['name'] as String,
         os = device['os'] as String? ?? '未知系统',
         path = DirectLinkPath.fromJson(device);
+
+  DirectLinkDevice.withPath(DirectLinkDevice device, this.path)
+      : id = device.id,
+        name = device.name,
+        os = device.os;
+
+  String get alias => 'directlink-$id';
 }
 
 class DirectLinkPath {
@@ -31,6 +38,17 @@ class DirectLinkPath {
             data['latency_ms'] ??
             data['latency']),
         loss = metric(data['loss_percent'] ?? data['loss']);
+
+  @override
+  bool operator ==(Object other) =>
+      other is DirectLinkPath &&
+      link == other.link &&
+      carrier == other.carrier &&
+      latency == other.latency &&
+      loss == other.loss;
+
+  @override
+  int get hashCode => Object.hash(link, carrier, latency, loss);
 
   bool get direct => link == 'lan' || link == 'p2p';
   bool get usable => direct || link == 'relay';

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/directlink/backend.dart';
 import 'package:flutter_hbb/directlink/controller.dart';
@@ -155,7 +157,108 @@ class FakeBackend extends DirectLinkBackend {
       };
 }
 
+class EventBackend extends FakeBackend {
+  final stream = StreamController<Json>.broadcast(sync: true);
+  int reads = 0;
+  Completer<List<Json>>? deferred;
+
+  @override
+  Stream<Json> get events => stream.stream;
+
+  @override
+  Future<List<Json>> listPeers() {
+    reads++;
+    return deferred?.future ?? super.listPeers();
+  }
+
+  Future<void> send(String? next) async {
+    if (next != null) link = next;
+    peers = [
+      if (next != null)
+        {
+          'device': 'device',
+          'link': next,
+          'carrier': 'udp',
+          'latency_ms': 17.5,
+        }
+    ];
+    stream.add(await status());
+  }
+}
+
 void main() {
+  testWidgets(
+      'one native event updates cards, SSH and session metrics without reloading names',
+      (tester) async {
+    final api = EventBackend()..paired = true;
+    await api.send('pending');
+    final controller = DirectLinkController(api: api);
+    addTearDown(api.stream.close);
+    await tester.pumpWidget(MaterialApp(
+        home: DirectLinkPage(
+            controller: controller, openSession: (_, __) {}, onLeave: () {})));
+    await tester.pumpAndSettle();
+    IconButton ssh() => tester
+        .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.terminal));
+    expect(ssh().onPressed, isNull);
+    expect(api.reads, 1);
+    var updates = 0;
+    controller.sessionPeers.addListener(() => updates++);
+    await api.send('p2p');
+    await tester.pump();
+    expect(find.text('P2P 直连 · UDP'), findsOneWidget);
+    expect(find.textContaining('17.5 ms'), findsOneWidget);
+    expect(ssh().onPressed, isNotNull);
+    await api.send('p2p');
+    await tester.pump(const Duration(seconds: 4));
+    expect(updates, 1);
+    await api.send('pending');
+    await tester.pump();
+    expect(ssh().onPressed, isNull);
+    expect(controller.sessionPeers.value['directlink-device']!.usable, isFalse);
+    await api.send(null);
+    await tester.pumpAndSettle();
+    expect(find.text('Fixture peer'), findsNothing);
+    expect(controller.sessionPeers.value, isEmpty);
+    expect(api.reads, 1);
+    await api.send('p2p');
+    await tester.pumpAndSettle();
+    expect(find.text('Fixture peer'), findsOneWidget);
+    expect(api.reads, 2);
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets(
+      'a late device response cannot restore a revoked route or a departed peer',
+      (tester) async {
+    final api = EventBackend()..paired = true;
+    final controller = DirectLinkController(api: api);
+    addTearDown(api.stream.close);
+    await api.send('p2p');
+    controller.initialize();
+    await tester.pump();
+    expect(controller.devices.single.path.usable, isTrue);
+    for (final next in ['pending', null]) {
+      final reply = Completer<List<Json>>();
+      api.deferred = reply;
+      final pending = controller.refresh();
+      await tester.pump();
+      await api.send(next);
+      reply.complete([
+        {'id': 'device', 'name': 'Fixture peer', 'os': 'Linux', 'link': 'p2p'}
+      ]);
+      await pending;
+      if (next == null) {
+        expect(controller.devices, isEmpty);
+      } else {
+        expect(controller.devices.single.path.link, 'pending');
+      }
+    }
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
   testWidgets('monitor tracks the selected tunnel peer and clears stale stats',
       (tester) async {
     final api = FakeBackend()..paired = true;

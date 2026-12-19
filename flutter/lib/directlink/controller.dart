@@ -13,26 +13,50 @@ class DirectLinkController extends ChangeNotifier {
   DirectLinkSection section = DirectLinkSection.devices;
   List<DirectLinkDevice> devices = [];
   // The quality monitor shares the main window's single native event stream.
-  final _sessionPeers = ValueNotifier<Map<String, Json>>(const {});
-  ValueListenable<Map<String, Json>> get sessionPeers => _sessionPeers;
+  final _sessionPeers = ValueNotifier<Map<String, DirectLinkPath>>(const {});
+  ValueListenable<Map<String, DirectLinkPath>> get sessionPeers =>
+      _sessionPeers;
   DirectLinkStatus status = const DirectLinkStatus('loading', false);
   DirectLinkAcceleration? acceleration;
   Json? diagnostics;
   String? pairingCode, error;
   bool busy = false, trustEnabled = false, trustLoaded = false;
   List<String> trustedDevices = [];
-  bool _loading = false, _disposed = false;
-  int _revision = 0;
+  bool _loading = false, _disposed = false, _refreshPending = false;
+  int _revision = 0, _eventCount = 0;
+  static const _statusError = '暂时无法读取本地网络状态，可以刷新重试。';
   Timer? _poll, _hide;
   StreamSubscription<Json>? _events;
 
   void initialize() {
     if (_poll != null) return;
-    _events = api.events.listen(_snapshot,
-        onError: (_) {/* Polling also reads status. */});
-    _poll = Timer.periodic(const Duration(seconds: 4), (_) => refresh());
+    _events = api.events.listen((value) {
+      _eventCount++;
+      final previous = _sessionPeers.value;
+      _snapshot(value);
+      if (!identical(previous, _sessionPeers.value) &&
+          section == DirectLinkSection.devices &&
+          _needDetails &&
+          !_loading) {
+        unawaited(refresh());
+      }
+    }, onError: (_) {/* Polling also reads status. */});
+    // Names and OS are private metadata omitted from the status stream.
+    // Re-read them on arrival, explicit refresh and occasionally for renames.
+    _poll = Timer.periodic(const Duration(seconds: 4),
+        (timer) => refresh(readNames: timer.tick % 8 == 0));
     unawaited(refresh());
   }
+
+  bool get _needDetails =>
+      _sessionPeers.value.length != devices.length ||
+      devices.any((device) => !_sessionPeers.value.containsKey(device.alias));
+
+  List<DirectLinkDevice> _liveDevices(Iterable<DirectLinkDevice> list) => [
+        for (final device in list)
+          if (_sessionPeers.value[device.alias] case final path?)
+            DirectLinkDevice.withPath(device, path),
+      ];
 
   void _snapshot(Json value) {
     if (_disposed) return;
@@ -42,15 +66,25 @@ class DirectLinkController extends ChangeNotifier {
         status.managed != next.managed;
     status = next;
     final peers = value['runtime']['peers'] as List?;
-    _sessionPeers.value = next.online && peers != null
-        ? {
-            for (final peer in peers.whereType<Json>())
-              'directlink-${peer['device']}': peer,
-          }
-        : const {};
-    if (!next.online) devices = [];
-    if (next.phase == 'unpaired' && changed) _clearNetwork();
-    if (changed) notifyListeners();
+    final paths = <String, DirectLinkPath>{
+      if (next.online && peers != null)
+        for (final peer in peers.whereType<Json>())
+          'directlink-${peer['device']}': DirectLinkPath.fromJson(peer),
+    };
+    final pathsChanged = !mapEquals(_sessionPeers.value, paths);
+    if (pathsChanged) {
+      _sessionPeers.value = paths;
+      devices = _liveDevices(devices);
+    }
+    if (!next.online) {
+      devices = [];
+    }
+    if (next.phase == 'unpaired' && changed) {
+      _clearNetwork();
+    }
+    if (changed || pathsChanged && section == DirectLinkSection.devices) {
+      notifyListeners();
+    }
   }
 
   void _clearNetwork() {
@@ -65,25 +99,36 @@ class DirectLinkController extends ChangeNotifier {
     devices = [];
   }
 
-  Future<void> refresh() async {
-    if (_loading || busy || _disposed) return;
+  Future<void> refresh({bool readNames = true}) async {
+    if (busy || _disposed) return;
+    if (_loading) {
+      if (readNames) _refreshPending = true;
+      return;
+    }
     _loading = true;
     final revision = _revision;
     bool current() => !_disposed && revision == _revision;
     try {
+      final events = _eventCount;
       final snapshot = await api.status();
       if (!current()) return;
-      _snapshot(snapshot);
+      if (_eventCount == events) _snapshot(snapshot);
       if (status.online && section == DirectLinkSection.devices) {
-        final list = await api.listPeers();
+        if (readNames || _needDetails || snapshot['runtime']['peers'] == null) {
+          final paths = _sessionPeers.value;
+          final list = (await api.listPeers()).map(DirectLinkDevice.fromJson);
+          if (!current() || !status.online) return;
+          // A delayed response must not resurrect a departed device or an
+          // obsolete P2P path after a newer native event revoked it.
+          devices = identical(paths, _sessionPeers.value)
+              ? list.toList()
+              : _liveDevices(list);
+        }
+        final policy = await api.trustStatus();
         if (current() && status.online) {
-          devices = list.map(DirectLinkDevice.fromJson).toList();
-          final policy = await api.trustStatus();
-          if (current() && status.online) {
-            trustEnabled = policy['enabled'] == true;
-            trustedDevices = (policy['devices'] as List).cast<String>();
-            trustLoaded = true;
-          }
+          trustEnabled = policy['enabled'] == true;
+          trustedDevices = (policy['devices'] as List).cast<String>();
+          trustLoaded = true;
         }
       } else if (status.online && section == DirectLinkSection.acceleration) {
         final result = await api.acceleration();
@@ -91,17 +136,22 @@ class DirectLinkController extends ChangeNotifier {
           acceleration = DirectLinkAcceleration.fromJson(result);
         }
       }
+      if (current() && error == _statusError) error = null;
     } catch (_) {
       if (current()) {
         _sessionPeers.value = const {};
         devices = [];
         acceleration = null;
         trustLoaded = false;
-        error = '暂时无法读取本地网络状态，可以刷新重试。';
+        error = _statusError;
       }
     } finally {
       _loading = false;
       if (current()) notifyListeners();
+      if (_refreshPending) {
+        _refreshPending = false;
+        unawaited(refresh());
+      }
     }
   }
 

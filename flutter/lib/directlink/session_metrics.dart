@@ -16,12 +16,11 @@ class SessionMetrics extends StatelessWidget {
   Widget build(BuildContext context) {
     final controller = context.read<DirectLinkController?>();
     if (controller == null) return const SizedBox.shrink();
-    return ValueListenableBuilder<Map<String, Json>>(
+    return ValueListenableBuilder<Map<String, DirectLinkPath>>(
       valueListenable: controller.sessionPeers,
       builder: (context, peers, _) {
-        final peer = peers[alias];
-        if (peer == null) return row('DirectLink', '链路未知');
-        final path = DirectLinkPath.fromJson(peer);
+        final path = peers[alias];
+        if (path == null) return row('DirectLink', '链路未知');
         return Column(mainAxisSize: MainAxisSize.min, children: [
           row('DirectLink', path.label),
           row(path.link == 'relay' ? '路由估算' : '隧道延迟', path.latencyText),
