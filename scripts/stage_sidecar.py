@@ -36,8 +36,38 @@ def installed(destination, files):
                for name, digest in files.items())
 
 
-def stage(destination, key=None, *, work_dir=None):
-    pins = json.loads((VENDOR / "pins.json").read_text())[key or target()]
+def write_verified(file, data, digest):
+    verify(data, digest)
+    file.write_bytes(data)
+    file.chmod(0o755)
+
+
+def extract(ready, pins):
+    if "archive" in pins:
+        archive = VENDOR / pins["archive"]
+        prefix = ""
+    else:
+        directory = pins["directory"]
+        prefix = directory + "/"
+        archive = ready.parent / "release.zip"
+        subprocess.run(["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
+                        "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+                        "--connect-timeout", "15", "--max-time", "120", "--retry-max-time", "180",
+                        "-o", str(archive),
+                        f"https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/{directory}-v2.6.4.zip"], check=True)
+    verify(archive.read_bytes(), pins["sha256"])
+    with zipfile.ZipFile(archive) as z:
+        for name, digest in pins["files"].items():
+            try:
+                data = z.read(prefix + name)
+            except KeyError as error:
+                raise ValueError(f"EasyTier archive is missing {name}") from error
+            write_verified(ready / name, data, digest)
+
+
+def stage(destination, key=None, *, work_dir=None, cache_dir=None):
+    key = key or target()
+    pins = json.loads((VENDOR / "pins.json").read_text())[key]
     files = pins["files"]
     destination.parent.mkdir(parents=True, exist_ok=True)
     if installed(destination, files):
@@ -48,27 +78,16 @@ def stage(destination, key=None, *, work_dir=None):
         tmp = Path(scratch)
         ready = tmp / "verified"
         ready.mkdir()
-        if "archive" in pins:
-            archive = VENDOR / pins["archive"]
-            prefix = ""
+        ready.chmod(0o755)
+        if cache_dir is None:
+            extract(ready, pins)
         else:
-            directory = pins["directory"]
-            prefix = directory + "/"
-            archive = tmp / "release.zip"
-            subprocess.run(["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
-                            "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "-o", str(archive),
-                            f"https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/{directory}-v2.6.4.zip"], check=True)
-        verify(archive.read_bytes(), pins["sha256"])
-        with zipfile.ZipFile(archive) as z:
+            # Flutter deletes its previous bundle during build. Verify the persistent
+            # pair first and recheck the copied bytes before installing them.
+            cached = cache_dir / key
+            stage(cached, key)
             for name, digest in files.items():
-                try:
-                    data = z.read(prefix + name)
-                except KeyError as error:
-                    raise ValueError(f"EasyTier archive is missing {name}") from error
-                verify(data, digest)
-                file = ready / name
-                file.write_bytes(data)
-                file.chmod(0o755)
+                write_verified(ready / name, (cached / name).read_bytes(), digest)
 
         previous = tmp / "previous"
         try:

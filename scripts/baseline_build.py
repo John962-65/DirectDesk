@@ -66,7 +66,7 @@ def main(src=None, stage=None, features="flutter"):
     if stage:
         resources = bundle / "Resources" if target == "macos" else bundle
         work_dir = bundle.parent.parent if target == "macos" else bundle.parent
-        stage(resources / "sidecar", work_dir=work_dir)
+        stage(resources / "sidecar", work_dir=work_dir, cache_dir=root / "build/sidecar-cache")
         if target == "macos":
             run("codesign", "--force", "--sign", "-", str(bundle / "MacOS/service"))
             run("codesign", "--force", "--preserve-metadata=entitlements", "--sign", "-", str(bundle.parent))

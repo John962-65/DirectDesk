@@ -70,6 +70,50 @@ class StageSidecarTests(unittest.TestCase):
             curl.assert_called_once()
         self.assert_installed(self.files)
 
+    def test_rebuilding_an_empty_bundle_verifies_cache_before_reuse(self):
+        self.make_archive()
+        cache = self.root / "cache"
+        with patch("stage_sidecar.extract", wraps=stage_sidecar.extract) as extract:
+            for _ in range(2):
+                shutil.rmtree(self.bundle)
+                stage_sidecar.stage(self.destination, "test", work_dir=self.root, cache_dir=cache)
+            extract.assert_called_once()
+            (cache / "test/easytier-core").write_bytes(b"damaged")
+            shutil.rmtree(self.bundle)
+            stage_sidecar.stage(self.destination, "test", work_dir=self.root, cache_dir=cache)
+            self.assertEqual(extract.call_count, 2)
+        shutil.rmtree(cache)
+        self.assert_installed(self.files)
+
+    def test_cached_bytes_are_checked_again_before_publication(self):
+        self.make_archive()
+        cache = self.root / "cache"
+        stage_sidecar.stage(cache / "test", "test")
+        original = stage_sidecar.installed
+
+        def change_after_check(directory, files):
+            valid = original(directory, files)
+            if directory == cache / "test":
+                (directory / "easytier-cli").write_bytes(b"changed")
+            return valid
+
+        with patch("stage_sidecar.installed", side_effect=change_after_check):
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                stage_sidecar.stage(self.destination, "test", cache_dir=cache)
+        shutil.rmtree(cache)
+        self.assert_installed(self.old)
+
+    @unittest.skipIf(os.name == "nt", "POSIX install modes")
+    def test_install_modes_do_not_depend_on_the_build_umask(self):
+        self.make_archive()
+        original_mask = os.umask(0o077)
+        try:
+            stage_sidecar.stage(self.destination, "test", cache_dir=self.root / "cache")
+        finally:
+            os.umask(original_mask)
+        for path in [self.destination, *self.destination.iterdir()]:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+
     def test_bad_second_digest_keeps_previous_pair(self):
         self.pins["files"]["easytier-cli"] = "0" * 64
         self.make_archive()
