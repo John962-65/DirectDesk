@@ -1,4 +1,4 @@
-"""Isolated librustdesk processes in a disposable Linux namespace with only loopback."""
+"""Real librustdesk sessions in disposable offline Linux network namespaces."""
 import argparse
 import contextlib
 from collections import deque
@@ -41,7 +41,8 @@ def wait(label, fn, timeout=45, on_timeout=None):
 
 
 class Instance:
-    def __init__(self, stack, root, label, binary, bins, role="standalone", uid=None, *, manual_routes=False):
+    def __init__(self, stack, root, label, binary, bins, role="standalone", uid=None, *, manual_routes=False, nat=False):
+        self.prefix = ["ip", "netns", "exec", label] if nat else []
         self.dir = root / label
         self.dir.mkdir(mode=0o700)
         side = self.dir / "sidecar"
@@ -60,6 +61,9 @@ class Instance:
         wrapper = side / "easytier-core"
         # In the relay fixture, hold off automatic direct links until we explicitly add UDP.
         manual = 'sed -i -e \'s/^need_p2p = true$/need_p2p = false/\' -e \'/^\\[flags\\]$/a disable_p2p = true\' "$2"\n' if manual_routes else ""
+        if nat:
+            # Only redirect the external STUN servers. Neither endpoint knows its peer address.
+            manual = 'sed -i \'1i stun_servers = ["192.0.2.1:3478", "192.0.2.2:3478"]\\nstun_servers_v6 = []\' "$2"\n'
         wrapper.write_text('#!/bin/sh\nset -eu\numask 077\n'
                            'printf "%s %s\\n" "$$" "$4" > "$DIRECTDESK_LAB/node"\n'
                            + manual + 'exec "$DIRECTDESK_LAB_BIN/easytier-core" "$@"\n')
@@ -80,7 +84,7 @@ class Instance:
             credentials = dict(user=uid, group=uid, extra_groups=[])
         self.errors = tempfile.TemporaryFile()
         stack.callback(self.errors.close)
-        self.child = subprocess.Popen([binary, "--ignored", "--exact", "directlink::tests::isolated::instance",
+        self.child = subprocess.Popen([*self.prefix, binary, "--ignored", "--exact", "directlink::tests::isolated::instance",
                                        "--nocapture"], env=env, cwd=self.dir, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.DEVNULL, stderr=self.errors, **credentials)
         stack.callback(self.clean)
@@ -123,7 +127,7 @@ class Instance:
     def cli(self, bins, *args):
         _, rpc = self.node()
         # Each rpc endpoint and UUID belongs to this fixture.
-        result = subprocess.run([bins / "easytier-cli", "-p", rpc, "-i", self.uuid, "-o", "json", *args],
+        result = subprocess.run([*self.prefix, bins / "easytier-cli", "-p", rpc, "-i", self.uuid, "-o", "json", *args],
                                 capture_output=True, timeout=8)
         if result.returncode:
             raise RuntimeError("fixture CLI failed")
@@ -251,31 +255,41 @@ def path_changes(host, client, relay, bins):
 
     # The isolated namespace only has loopback, so the direct hop is on-link.
     with udp_link(wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))) as endpoint:
+        started = time.monotonic()
         client.cli(bins, "connector", "add", endpoint)
         expect_route("lan", "udp")
         assert client.call("fixture_port", peer=host.uuid) == port
         assert fresh_frame("UDP P2P upgrade")["rtt_ms"] >= 30, "probe skipped the delayed path"
+        upgraded_ms = round((time.monotonic() - started) * 1000)
         client.cli(bins, "connector", "remove", endpoint)
+        started = time.monotonic()
     expect_route("relay")
     assert client.call("fixture_port", peer=host.uuid) == port
     fresh_frame("relay fallback")
+    fallback_ms = round((time.monotonic() - started) * 1000)
+    print(f"PASS both path snapshots and fresh frame: upgrade={upgraded_ms} ms, fallback={fallback_ms} ms", flush=True)
     host.call("force_disconnect")
     assert client.call("fixture_held", closed=True)
 
 
-def private_test(binary, bins, udp=False, routes=False):
+def private_test(binary, bins, udp=False, routes=False, nat=False):
     assert [name for _, name in socket.if_nameindex()] == ["lo"], "network namespace required"
-    subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"], input=secrets.token_hex(32).encode(),
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
-        host = Instance(stack, root, "host", binary, bins, manual_routes=routes)
-        client = Instance(stack, root, "client", binary, bins, manual_routes=routes)
+        if nat:
+            import nat_lab
+            seed = nat_lab.setup(stack, bins)
+        subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"], input=secrets.token_hex(32).encode(),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        host = Instance(stack, root, "host", binary, bins, manual_routes=routes, nat=nat)
+        client = Instance(stack, root, "client", binary, bins, manual_routes=routes, nat=nat)
         nodes = [host, client]
         if routes:
             nodes.append(Instance(stack, root, "relay", binary, bins, manual_routes=True))
-        # Explicit LAN mode suppresses STUN; seed the two loopback-only instances below.
-        code = host.call("pair_create", network={"network_name":"private-lab","signaling":"lan","relay_urls":[]}, name="receiver")
+        network = {"network_name": "private-lab", "signaling": "lan", "relay_urls": []}
+        if nat:
+            network.update(signaling="community", relay_urls=[f"tcp://{nat_lab.WAN}:11010"])
+        code = host.call("pair_create", network=network, name="receiver")
         for node in nodes[1:]:
             node.call("pair_join", code=code, name=node.dir.name)
         del code
@@ -286,7 +300,9 @@ def private_test(binary, bins, udp=False, routes=False):
             node.uuid = re.search(r'^node_id = "([a-f0-9-]+)"', config, re.M)[1]
             node.listen = int(re.search(r'"tcp://0\.0\.0\.0:(\d+)"', config)[1])
 
-        if routes:
+        if nat:
+            nat_lab.verify(host, client, seed, bins, wait)
+        elif routes:
             path_changes(host, client, nodes[2], bins)
         else:
             direct_session(host, client, stack, bins, udp)
@@ -430,35 +446,45 @@ def main():
     parser.add_argument("test_binary", type=Path)
     parser.add_argument("bins", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--nat", action="store_true", help="require automatic hole punching between two NATs")
     mode.add_argument("--routes", action="store_true", help="exercise P2P-only, self-hosted relay and UDP upgrade")
     mode.add_argument("--udp", action="store_true", help="require UDP P2P before and after a desktop frame")
     parser.add_argument("--nvidia", action="store_true", help="allow NVIDIA devices in the lab and require H.264/H.265")
     parser.add_argument("--isolated", action="store_true")
     args = parser.parse_args()
     if args.isolated:
-        private_test(args.test_binary, args.bins, args.udp, args.routes)
+        private_test(args.test_binary, args.bins, args.udp, args.routes, args.nat)
         return
     binary = args.test_binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise RuntimeError("provide the librustdesk test executable from this build")
-    # Fresh user, PID, network, device and mount namespaces. No host D-Bus, GUI, /run or NIC.
+    # Fresh user, PID, network, device and mount namespaces with private D-Bus and X11.
     # Local SDKs may provide Xvfb outside the host system PATH.
     xvfb = shutil.which("xvfb-run")
     if not xvfb:
         raise RuntimeError("xvfb-run is required for the isolated desktop")
-    lab_path = os.pathsep.join(["/usr/bin", "/bin", str(Path(xvfb).resolve().parent)])
+    lab_path = os.pathsep.join(["/usr/sbin", "/usr/bin", "/bin", str(Path(xvfb).resolve().parent)])
     cmd = ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/",
            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/tmp",
            "--dir", "/tmp/session", "--chdir", "/tmp/session", "--clearenv",
            "--setenv", "PATH", lab_path, "--setenv", "XDG_RUNTIME_DIR", "/tmp/session",
            "--setenv", "HOME", "/tmp/session"]
+    if args.nat:
+        # User-namespace capabilities only. The parent network is inaccessible.
+        cmd.extend(["--unshare-user", "--uid", "0", "--gid", "0",
+                    "--cap-add", "CAP_NET_ADMIN", "--cap-add", "CAP_SYS_ADMIN",
+                    "--setenv", "DIRECTDESK_LAB_PARENT_NET", str(os.stat("/proc/self/ns/net").st_ino)])
     if args.nvidia:
         enable_nvidia(cmd)
     if os.environ.get("LD_LIBRARY_PATH"):
         cmd.extend(["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]])
-    cmd.extend(["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp",
+    if not args.nat:
+        cmd.extend(["dbus-run-session", "--"])
+    cmd.extend(["xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp",
                 "python3", str(HERE), str(binary), str(args.bins.resolve()), "--isolated"])
-    if args.routes:
+    if args.nat:
+        cmd.append("--nat")
+    elif args.routes:
         cmd.append("--routes")
     elif args.udp:
         cmd.append("--udp")

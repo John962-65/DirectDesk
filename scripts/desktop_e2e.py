@@ -125,11 +125,11 @@ def frame_hits(colors, target):
 
 
 class Screen:
-    def __init__(self, pid):
+    def __init__(self, client):
         import pyatspi
 
         self.at = pyatspi
-        self.pid = pid
+        self.client = client
 
     def nodes(self):
         def visit(node):
@@ -139,7 +139,7 @@ class Screen:
                     yield from visit(child)
 
         for app in self.at.Registry.getDesktop(0):
-            if app and app.get_process_id() == self.pid:
+            if app and app.get_process_id() == self.client.pid:
                 yield from visit(app)
 
     def find(self, text, exact=False):
@@ -186,7 +186,13 @@ class Screen:
                 "common_rgb": sorted(colors, reverse=True)[:4]}
 
     def wait(self, label, predicate, timeout=45):
-        return wait(label, predicate, timeout, on_timeout=self.timeout_summary)
+        def check():
+            code = self.client.poll()
+            if code is not None:
+                raise RuntimeError(f"release runner exited with status {code} while waiting for {label}")
+            return predicate()
+
+        return wait(label, check, timeout, on_timeout=self.timeout_summary)
 
     def see(self, text, exact=False):
         return self.wait(
@@ -319,7 +325,7 @@ def private(binary, bundle, managed):
             service = background(stack, [app / "rustdesk", "--service"], env)
             wait("protected service listener", lambda: any(Path("/tmp").glob("*-service/ipc_service")))
         client = background(stack, [app / "rustdesk"], env)
-        screen = Screen(client.pid)
+        screen = Screen(client)
 
         def windows():
             p = subprocess.run(
@@ -375,7 +381,7 @@ def private(binary, bundle, managed):
             assert service.poll() is None and not select.select([clientfd], [], [], 0)[0]
             # Reopening the real Flutter runner must attach to the same profile and child.
             client = background(stack, [app / "rustdesk"], env)
-            screen = Screen(client.pid)
+            screen = Screen(client)
             screen.see("后台服务托管")
             screen.click("配对与网络")
             screen.see("退出并切换网络")
@@ -478,7 +484,7 @@ def private(binary, bundle, managed):
         for label, ext in [("导出脱敏 Markdown", "md"), ("导出脱敏 JSON", "json")]:
             screen.click(label)
             output = screen.wait(
-                "new sanitized report",
+                f"new sanitized {ext} report",
                 lambda: next(downloads.glob(f"DirectDesk-diagnostics-*.{ext}"), None),
             )
             body = output.read_text()

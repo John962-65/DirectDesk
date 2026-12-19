@@ -123,7 +123,7 @@ index 81f29a5..8e61394 100644
                  let entry = Forward::target(Some(device), peer, ip, &name, &service);
                  let (f, created) = self.pool.acquire(
 diff --git a/crates/directlink-core/src/devices.rs b/crates/directlink-core/src/devices.rs
-index 41794e9..fa569c7 100644
+index 41794e9..b432319 100644
 --- a/crates/directlink-core/src/devices.rs
 +++ b/crates/directlink-core/src/devices.rs
 @@ -1,5 +1,9 @@
@@ -254,7 +254,7 @@ index 41794e9..fa569c7 100644
      pub latency: String,
      pub loss: String,
  }
-@@ -109,28 +198,56 @@ impl DeviceRoute {
+@@ -109,28 +198,74 @@ impl DeviceRoute {
          }
          ips
      }
@@ -280,26 +280,6 @@ index 41794e9..fa569c7 100644
 -                        .any(|(network, mask)| u32::from(ip) & mask == *network)
 -                })
 -            })
-+    // EasyTier's short peer table lists all transports, including idle ones.
-+    // Match the same default connection used for latency and loss in 2.6.4.
-+    fn active_tunnel(&self) -> Option<&Tunnel> {
-+        let peer = self.peer.as_ref()?;
-+        let mut live = peer.conns.iter().filter(|conn| !conn.is_closed);
-+        let first = live.next()?;
-+        if live.clone().next().is_none() {
-+            return first.tunnel.as_ref();
-+        }
-+        let id = peer.default_conn_id.as_ref()?.uuid();
-+        if id.is_nil() {
-+            return None;
-+        }
-+        std::iter::once(first)
-+            .chain(live)
-+            .find(|conn| conn.conn_id.as_ref().and_then(|s| s.parse().ok()) == Some(id))?
-+            .tunnel
-+            .as_ref()
-+    }
-+
 +    pub(crate) fn path(
 +        &self,
 +        cost: &str,
@@ -310,8 +290,46 @@ index 41794e9..fa569c7 100644
 +        if !link.direct() {
 +            return (link, None);
 +        }
-+        let Some(tunnel) = self.active_tunnel() else {
++        let Some(peer) = self.peer.as_ref() else {
 +            return (link, None);
++        };
++        let mut live = peer.conns.iter().filter(|conn| !conn.is_closed);
++        if let Some(id) = peer
++            .default_conn_id
++            .as_ref()
++            .map(WireUuid::uuid)
++            .filter(|id| !id.is_nil())
++        {
++            if let Some(active) = live
++                .clone()
++                .find(|conn| conn.conn_id.as_ref().and_then(|s| s.parse().ok()) == Some(id))
++            {
++                return active.path(networks);
++            }
++        }
++        // EasyTier 2.6.4 clears the preferred ID every five seconds when
++        // multiple connections exist. Keep only properties all live paths share.
++        let Some(first) = live.next() else {
++            return (link, None);
++        };
++        let (mut location, mut carrier) = first.path(networks);
++        for conn in live {
++            let (next_location, next_carrier) = conn.path(networks);
++            if next_location != location {
++                location = Link::P2p;
++            }
++            if next_carrier != carrier {
++                carrier = None;
++            }
++        }
++        (location, carrier)
++    }
++}
++
++impl Connection {
++    fn path(&self, networks: &[(u32, u32)]) -> (Link, Option<Carrier>) {
++        let Some(tunnel) = self.tunnel.as_ref() else {
++            return (Link::P2p, None);
 +        };
 +        let carrier = tunnel.tunnel_type.as_deref().and_then(Carrier::parse);
 +        let ip = [&tunnel.resolved_remote_addr, &tunnel.remote_addr]
@@ -329,11 +347,11 @@ index 41794e9..fa569c7 100644
 +                .iter()
 +                .any(|(network, mask)| u32::from(ip) & mask == *network)
 +        });
-+        (if local { Link::Lan } else { link }, carrier)
++        (if local { Link::Lan } else { Link::P2p }, carrier)
      }
  }
  /// Ignore a duplicated instance UUID until the overlay reports a single route for it.
-@@ -155,23 +272,25 @@ pub fn online(peers: &[Peer], routes: &[DeviceRoute], profile: &Profile) -> Vec<
+@@ -155,23 +290,25 @@ pub fn online(peers: &[Peer], routes: &[DeviceRoute], profile: &Profile) -> Vec<
                  return None;
              }
              let (p, ip) = resolve(peers, &selector, profile).ok()?;
@@ -371,7 +389,7 @@ index 41794e9..fa569c7 100644
              })
          })
          .collect()
-@@ -181,19 +300,66 @@ pub fn online(peers: &[Peer], routes: &[DeviceRoute], profile: &Profile) -> Vec<
+@@ -181,19 +318,82 @@ pub fn online(peers: &[Peer], routes: &[DeviceRoute], profile: &Profile) -> Vec<
  mod tests {
      use super::*;
      #[test]
@@ -416,6 +434,22 @@ index 41794e9..fa569c7 100644
 +            path(serde_json::json!([local, distant]), None),
 +            (Link::P2p, None)
 +        );
++        let other = conn(Uuid::new_v4(), "udp", "udp://198.51.100.10:5001");
++        let cleared = serde_json::json!({"part1":0,"part2":0,"part3":0,"part4":0});
++        assert_eq!(
++            path(serde_json::json!([distant, other]), Some(cleared)),
++            (Link::P2p, Some(Carrier::Udp))
++        );
++        let lan = conn(Uuid::new_v4(), "udp", "udp://192.0.2.10:5010");
++        assert_eq!(
++            path(serde_json::json!([distant, lan]), None),
++            (Link::P2p, Some(Carrier::Udp))
++        );
++        assert_eq!(
++            path(serde_json::json!([local, lan]), None),
++            (Link::Lan, None)
++        );
++        assert_eq!(path(serde_json::json!([lan, {}]), None), (Link::P2p, None));
 +        distant["is_closed"] = true.into();
 +        assert_eq!(
 +            path(serde_json::json!([local, distant]), None),

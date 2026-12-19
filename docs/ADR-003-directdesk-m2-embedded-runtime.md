@@ -49,8 +49,10 @@ network namespace. It completed the following sequence with RustDesk's native
 6. Leaving the profile and exiting both instances with no profile control or
    Sidecar files left behind.
 
-The test is `scripts/backend_e2e.py`. Its fixture only uses loopback, temporary
-profiles, private credentials, and PID handles created by the fixture.
+The test is `scripts/backend_e2e.py`. The default fixture uses loopback,
+temporary profiles, private credentials, and PID handles created by the fixture.
+The additional `--nat` test creates two isolated routed networks and verifies
+automatic UDP traversal through a pair of port-restricted NAT gateways.
 
 ## Known limits
 
