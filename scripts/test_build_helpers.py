@@ -1,0 +1,156 @@
+"""Offline regression tests for the release bundle and codec checks."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+from threading import Barrier
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import build_backend
+import stage_sidecar
+
+
+class StageSidecarTests(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name)
+        self.bundle = self.root / "bundle"
+        self.destination = self.bundle / "sidecar"
+        self.destination.mkdir(parents=True)
+        self.files = {"easytier-core": b"core", "easytier-cli": b"cli"}
+        self.old = {name: b"old-" + content for name, content in self.files.items()}
+        for name, content in self.old.items():
+            (self.destination / name).write_bytes(content)
+        self.archive = self.root / "fixture.zip"
+        self.pins = {"files": {name: hashlib.sha256(data).hexdigest()
+                               for name, data in self.files.items()}}
+        vendor = patch.object(stage_sidecar, "VENDOR", self.root)
+        vendor.start()
+        self.addCleanup(vendor.stop)
+
+    def make_archive(self, prefix="", omit=None):
+        with zipfile.ZipFile(self.archive, "w") as zipped:
+            for name, data in self.files.items():
+                if name != omit:
+                    zipped.writestr(prefix + name, data)
+        self.pins["sha256"] = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        if prefix:
+            self.pins["directory"] = prefix.rstrip("/")
+        else:
+            self.pins["archive"] = self.archive.name
+        (self.root / "pins.json").write_text(json.dumps({"test": self.pins}))
+
+    def stage(self):
+        stage_sidecar.stage(self.destination, "test", work_dir=self.root)
+
+    def assert_installed(self, expected):
+        self.assertEqual(list(self.bundle.iterdir()), [self.destination])
+        self.assertEqual({p.name: p.read_bytes() for p in self.destination.iterdir()}, expected)
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"bundle", "fixture.zip", "pins.json"})
+
+    def test_verify_pair_and_reuse_without_download(self):
+        self.make_archive("release/")
+
+        def download(command, check):
+            output = Path(command[command.index("-o") + 1])
+            self.assertTrue(check)
+            self.assertNotIn(self.bundle, output.parents)
+            shutil.copyfile(self.archive, output)
+            self.assertEqual({p.name for p in self.destination.iterdir()}, set(self.old))
+
+        with patch("stage_sidecar.subprocess.run", side_effect=download) as curl:
+            self.stage()
+            self.stage()
+            curl.assert_called_once()
+        self.assert_installed(self.files)
+
+    def test_bad_second_digest_keeps_previous_pair(self):
+        self.pins["files"]["easytier-cli"] = "0" * 64
+        self.make_archive()
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.stage()
+        self.assert_installed(self.old)
+
+    def test_missing_member_keeps_previous_pair(self):
+        self.make_archive(omit="easytier-cli")
+        with self.assertRaisesRegex(ValueError, "missing easytier-cli"):
+            self.stage()
+        self.assert_installed(self.old)
+
+    def test_interrupted_publication_restores_both_files(self):
+        self.make_archive()
+        replace = os.replace
+
+        def interrupt(source, destination):
+            if source.name == "verified":
+                raise KeyboardInterrupt()
+            replace(source, destination)
+
+        with patch("stage_sidecar.os.replace", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.stage()
+        self.assert_installed(self.old)
+
+    def test_concurrent_first_install_accepts_only_the_verified_winner(self):
+        self.make_archive()
+        shutil.rmtree(self.destination)
+        both_verified = Barrier(2, timeout=5)
+        replace = os.replace
+
+        def publish(source, destination):
+            if source.name == "verified":
+                both_verified.wait()
+            replace(source, destination)
+
+        with patch("stage_sidecar.os.replace", side_effect=publish), ThreadPoolExecutor(2) as pool:
+            builds = [pool.submit(self.stage) for _ in range(2)]
+            for build in builds:
+                build.result()
+        self.assert_installed(self.files)
+
+    def test_other_builds_are_never_cleaned_by_prefix(self):
+        self.make_archive()
+        other = self.destination / ".directlink-sidecar-active"
+        other.mkdir()
+        with self.assertRaisesRegex(ValueError, "Unexpected sidecar"):
+            self.stage()
+        self.assertTrue(other.is_dir())
+        other.rmdir()
+        self.assert_installed(self.old)
+
+
+class CodecGateTests(unittest.TestCase):
+    def test_missing_vaapi_stops_build(self):
+        required = build_backend.REQUIRED_LINUX_CODEC_SYMBOLS
+        missing = "ff_hevc_vaapi_hwaccel"
+        output = "\n".join(f"00000000 D {s}" for s in required if s != missing)
+        with patch.dict(os.environ, VCPKG_ROOT="fixture"), patch("subprocess.check_output") as nm:
+            nm.return_value = output
+            with self.assertRaisesRegex(RuntimeError, missing):
+                build_backend.check_linux_codecs()
+            nm.return_value += f"\n00000000 D {missing}\n"
+            build_backend.check_linux_codecs()
+            nm.assert_called_with(["nm", "-g", "--defined-only",
+                                   Path("fixture/installed/x64-linux/lib/libavcodec.a")], text=True)
+
+    def test_only_linux_x64_checks_archive_and_only_windows_uses_vram(self):
+        for system, machine in [("linux", "x86_64"), ("darwin", "x86_64"),
+                                ("darwin", "arm64"), ("win32", "AMD64")]:
+            with self.subTest(system=system, machine=machine), \
+                    patch("sys.platform", system), patch("platform.machine", return_value=machine), \
+                    patch("sys.argv", ["build_backend.py"]), patch("build_backend.check_linux_codecs") as check, \
+                    patch("build_backend.build_bundle") as build:
+                build_backend.main()
+                self.assertEqual(check.call_count, int(system == "linux"))
+                features = "flutter,hwcodec,vram" if system == "win32" else "flutter,hwcodec"
+                build.assert_called_once_with(build_backend.DESKTOP, stage_sidecar.stage, features)
+
+
+if __name__ == "__main__":
+    unittest.main()

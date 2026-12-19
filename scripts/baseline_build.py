@@ -64,7 +64,9 @@ def main(src=None, stage=None, features="flutter"):
         if len(outputs) < 2:
             raise RuntimeError("missing embedded RustDesk library")
     if stage:
-        stage((bundle / "Resources" if target == "macos" else bundle) / "sidecar")
+        resources = bundle / "Resources" if target == "macos" else bundle
+        work_dir = bundle.parent.parent if target == "macos" else bundle.parent
+        stage(resources / "sidecar", work_dir=work_dir)
         if target == "macos":
             run("codesign", "--force", "--sign", "-", str(bundle / "MacOS/service"))
             run("codesign", "--force", "--preserve-metadata=entitlements", "--sign", "-", str(bundle.parent))
