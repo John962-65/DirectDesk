@@ -21,13 +21,11 @@ class SessionMetrics extends StatelessWidget {
       builder: (context, peers, _) {
         final peer = peers[alias];
         if (peer == null) return row('DirectLink', '链路未知');
-        final latency = DirectLinkDevice.metric(peer['latency_ms']);
-        final loss = DirectLinkDevice.metric(peer['loss_percent']);
+        final path = DirectLinkPath.fromJson(peer);
         return Column(mainAxisSize: MainAxisSize.min, children: [
-          row('DirectLink',
-              DirectLinkDevice.linkLabel(peer['link'] as String?)),
-          row('隧道延迟', latency == null ? '—' : '$latency ms'),
-          row('隧道丢包', loss == null ? '—' : '$loss%'),
+          row('DirectLink', path.label),
+          row(path.link == 'relay' ? '路由估算' : '隧道延迟', path.latencyText),
+          row('隧道丢包', path.lossText),
         ]);
       },
     );

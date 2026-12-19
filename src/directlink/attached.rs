@@ -74,6 +74,11 @@ impl Attached {
                     "main window unavailable"
                 );
             }
+            Command::SetSignaling { .. } => {
+                let result = service::rpc(Wire::Command(command)).await?;
+                self.clipboard.take();
+                return Ok(result);
+            }
             Command::LeaveNetwork => {
                 self.clipboard.take();
                 return service::rpc(Wire::Command(command)).await;

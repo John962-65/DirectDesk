@@ -132,13 +132,17 @@ class DiagnosticsPage extends StatelessWidget {
         else if (tunnel.isEmpty)
           const Text('当前没有在线节点')
         else
-          for (final n in tunnel)
-            Text('节点 ${n['node']} · ${const {
-                  'local': '本机',
-                  'relay': '中继',
-                  'p2p': 'P2P 直连'
-                }[n['link']] ?? '链路未知'} · ${unit(n['latency_ms'], 'ms')} · 丢包 ${unit(n['loss_percent'], '%')}'),
+          for (final node in tunnel) _peerRow(node),
       ]),
     ];
+  }
+
+  Widget _peerRow(Json node) {
+    final path = DirectLinkPath.fromJson(node);
+    return Text([
+      '节点 ${node['node']}',
+      path.label,
+      if (path.summary.isNotEmpty) path.summary
+    ].join(' · '));
   }
 }

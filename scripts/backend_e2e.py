@@ -1,6 +1,7 @@
-"""Two librustdesk processes in a disposable Linux namespace. Only loopback is available."""
+"""Isolated librustdesk processes in a disposable Linux namespace with only loopback."""
 import argparse
 import contextlib
+from collections import deque
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -39,7 +41,7 @@ def wait(label, fn, timeout=45, on_timeout=None):
 
 
 class Instance:
-    def __init__(self, stack, root, label, binary, bins, role="standalone", uid=None):
+    def __init__(self, stack, root, label, binary, bins, role="standalone", uid=None, *, manual_routes=False):
         self.dir = root / label
         self.dir.mkdir(mode=0o700)
         side = self.dir / "sidecar"
@@ -56,7 +58,11 @@ class Instance:
         else:
             cli.symlink_to(bins / "easytier-cli")
         wrapper = side / "easytier-core"
-        wrapper.write_text('#!/bin/sh\nset -eu\numask 077\nprintf "%s %s\\n" "$$" "$4" > "$DIRECTDESK_LAB/node"\nexec "$DIRECTDESK_LAB_BIN/easytier-core" "$@"\n')
+        # In the relay fixture, hold off automatic direct links until we explicitly add UDP.
+        manual = 'sed -i -e \'s/^need_p2p = true$/need_p2p = false/\' -e \'/^\\[flags\\]$/a disable_p2p = true\' "$2"\n' if manual_routes else ""
+        wrapper.write_text('#!/bin/sh\nset -eu\numask 077\n'
+                           'printf "%s %s\\n" "$$" "$4" > "$DIRECTDESK_LAB/node"\n'
+                           + manual + 'exec "$DIRECTDESK_LAB_BIN/easytier-core" "$@"\n')
         wrapper.chmod(0o700)
         control = stack.enter_context(socket.socket(socket.AF_UNIX))
         control.bind(str(self.dir / "control.sock"))
@@ -158,139 +164,133 @@ def release_check(fd, timeout=10):
         raise RuntimeError("owned sidecar survived cleanup")
 
 
-def private_test(binary, bins, udp=False):
+@contextlib.contextmanager
+def udp_link(target):
+    """Delay and then cut only the two fixture peers' loopback datagrams."""
+    upstream = ("127.0.0.1", urlsplit(target).port)
+    stop = threading.Event()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+
+        def deliver():
+            downstream = None
+            queue = deque()
+            while not stop.is_set():
+                while queue and queue[0][0] <= time.monotonic():
+                    _, data, address = queue.popleft()
+                    sock.sendto(data, address)
+                delay = max(0, queue[0][0] - time.monotonic()) if queue else 0.1
+                if not select.select([sock], [], [], delay)[0]:
+                    continue
+                data, address = sock.recvfrom(65535)
+                if downstream is None and address != upstream:
+                    downstream = address
+                if address not in (upstream, downstream) or downstream is None:
+                    continue
+                destination = downstream if address == upstream else upstream
+                queue.append((time.monotonic() + 0.015, data, destination))
+
+        worker = threading.Thread(target=deliver)
+        worker.start()
+        try:
+            yield f"udp://127.0.0.1:{sock.getsockname()[1]}"
+        finally:
+            stop.set()
+            worker.join()
+
+
+def path_changes(host, client, relay, bins):
+    seed = f"tcp://127.0.0.1:{relay.listen}"
+
+    def expect_route(link, carrier=None):
+        for local, remote in ((client, host), (host, client)):
+            def observed():
+                device = next((p for p in local.peers() if p["id"] == remote.uuid), None)
+                if not device or device["link"] != link or device.get("carrier") != carrier:
+                    return False
+                status = local.call("status")["runtime"]["peers"]
+                return next((p for p in status if p["device"] == remote.uuid
+                             and p["link"] == link and p.get("carrier") == carrier), None)
+
+            peer = wait("matching device and session route: " + link, observed)
+            if link not in ("lan", "p2p"):
+                assert peer["loss_percent"] is None, "missing relay loss was reported as measured"
+            if link == "pending":
+                assert peer["latency_ms"] is None, "unusable route advertised a latency"
+
+    def configure(mode):
+        for node in (host, client):
+            old = node.node()[0]
+            node.call("set_signaling", mode=mode, relays=[seed], transport="kcp")
+            wait("sidecar applied new mode", lambda: node.node()[0] != old)
+            wait("runtime online", lambda: node.call("status")["runtime"]["phase"] == "online")
+
+    def fresh_frame(label):
+        result = client.call("fixture_refresh")
+        assert result["probe_to_frame_ms"] >= result["rtt_ms"]
+        print("PASS", label, "on original session", result, flush=True)
+        return result
+
+    configure("community")
+    expect_route("pending")
+    for op in ("connect", "fixture_port"):
+        try:
+            client.call(op, peer=host.uuid, **({"in_main_window": True} if op == "connect" else {}))
+        except ValueError:
+            continue
+        raise RuntimeError("P2P-only peer opened a session before the direct path was ready")
+    assert len(json.loads(client.cli(bins, "port-forward", "list"))["cfgs"]) == 1
+    print("PASS discovery through a seed without claiming relay access in P2P-only mode", flush=True)
+    configure("self-hosted")
+    expect_route("relay")
+    host.call("set_controlled", enabled=True)
+    port = client.call("fixture_port", peer=host.uuid)
+    assert client.call("fixture_handshake", peer=host.uuid, password=host.call("fixture_password"), mode="hold")
+    expect_route("relay")
+    fresh_frame("authenticated relay frame")
+
+    # The isolated namespace only has loopback, so the direct hop is on-link.
+    with udp_link(wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))) as endpoint:
+        client.cli(bins, "connector", "add", endpoint)
+        expect_route("lan", "udp")
+        assert client.call("fixture_port", peer=host.uuid) == port
+        assert fresh_frame("UDP P2P upgrade")["rtt_ms"] >= 30, "probe skipped the delayed path"
+        client.cli(bins, "connector", "remove", endpoint)
+    expect_route("relay")
+    assert client.call("fixture_port", peer=host.uuid) == port
+    fresh_frame("relay fallback")
+    host.call("force_disconnect")
+    assert client.call("fixture_held", closed=True)
+
+
+def private_test(binary, bins, udp=False, routes=False):
     assert [name for _, name in socket.if_nameindex()] == ["lo"], "network namespace required"
     subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"], input=secrets.token_hex(32).encode(),
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
-        host = Instance(stack, root, "host", binary, bins)
-        client = Instance(stack, root, "client", binary, bins)
+        host = Instance(stack, root, "host", binary, bins, manual_routes=routes)
+        client = Instance(stack, root, "client", binary, bins, manual_routes=routes)
+        nodes = [host, client]
+        if routes:
+            nodes.append(Instance(stack, root, "relay", binary, bins, manual_routes=True))
         # Explicit LAN mode suppresses STUN; seed the two loopback-only instances below.
         code = host.call("pair_create", network={"network_name":"private-lab","signaling":"lan","relay_urls":[]}, name="receiver")
-        client.call("pair_join", code=code, name="controller")
+        for node in nodes[1:]:
+            node.call("pair_join", code=code, name=node.dir.name)
         del code
-        for node in (host, client):
+        for node in nodes:
             wait("runtime online", lambda: node.call("status")["runtime"]["phase"] == "online")
             # Read only nonsecret fields of this fixture's own profile. Core secrets live separately.
             config = (node.dir / "profile/config.toml").read_text()
             node.uuid = re.search(r'^node_id = "([a-f0-9-]+)"', config, re.M)[1]
             node.listen = int(re.search(r'"tcp://0\.0\.0\.0:(\d+)"', config)[1])
 
-        previous_udp = None
-
-        def peers():
-            nonlocal previous_udp
-            endpoint = f"tcp://127.0.0.1:{host.listen}"
-            if udp:
-                endpoint = wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))
-                if previous_udp:
-                    client.cli(bins, "connector", "remove", previous_udp)
-                    wait("old UDP route removed", lambda: not client.remote_peers(bins))
-                previous_udp = endpoint
-            client.cli(bins, "connector", "add", endpoint)
-            wait("authenticated peer", lambda: any(p["id"] == host.uuid for p in client.peers()))
-            if udp:
-                wait("bidirectional UDP P2P route", udp_route)
-
-        def udp_route():
-            return host.udp_p2p(bins) and client.udp_p2p(bins)
-
-        def acl(tcp, udp):
-            raw = json.loads(host.cli(bins, "whitelist", "show"))
-            assert raw["tcp_ports"] == tcp and raw["udp_ports"] == udp, "unexpected EasyTier ACL"
-
-        def denied(port):
-            # A reachable canary stands on the actual destination. No bytes may reach it.
-            with socket.socket() as canary:
-                canary.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                canary.bind(("127.0.0.1", 21118))
-                canary.listen()
-                with socket.create_connection(("127.0.0.1", port), timeout=4) as test:
-                    test.sendall(b"acl")
-                    assert not select.select([canary], [], [], 1.5)[0], "closed ACL reached canary"
-
-        peers()
-        acl(["0"], ["0"])
-        port = client.call("fixture_port", peer=host.uuid)
-        denied(port)
-        print("PASS pair, authenticated route and default zero ACL", flush=True)
-
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
-            busy.bind(("127.0.0.1", 21118))
-            try:
-                host.call("set_controlled", enabled=True)
-            except ValueError:
-                pass
-            else:
-                raise RuntimeError("busy UDP port opened the ACL")
-            acl(["0"], ["0"])
-
-        def handshake():
-            host.call("set_controlled", enabled=True)
-            acl(["21118"], ["21118"])
-            assert client.call("fixture_handshake", peer=host.uuid)
-
-        def desktop_frame():
-            assert client.call("fixture_handshake", peer=host.uuid, password=host.call("fixture_password"))
-            if udp:
-                assert udp_route(), "desktop frame lost its UDP P2P path"
-
-        handshake()
-        print("PASS native FlutterSession -> Client::start -> RustDesk authentication challenge", flush=True)
-        desktop_frame()
-        if udp:
-            print("PASS bidirectional EasyTier UDP P2P during RustDesk session", flush=True)
-        if "DIRECTDESK_LAB_REQUIRE_HW" in os.environ:
-            print("PASS H.264/H.265 hardware session", flush=True)
-        print("PASS native password login, PeerInfo and encoded Xvfb desktop frame", flush=True)
-        with socket.create_connection(("127.0.0.1", port), timeout=8) as established:
-            assert established.recv(4096), "expected RustDesk challenge"
-            host.call("set_controlled", enabled=False)
-            acl(["0"], ["0"])
-            until = time.monotonic() + 0.3
-            while time.monotonic() < until and select.select([established], [], [], 0.15)[0]:
-                assert established.recv(65536), "revoke cut an established session"
-            old, _ = host.node()
-            old_fd = os.pidfd_open(old)
-            stack.callback(os.close, old_fd)
-            host.call("force_disconnect")
-            release_check(old_fd)
-            # UDP has no FIN. Restore reachability to the replacement peer
-            # so the sender can observe the reset of the old forwarded stream.
-            if udp:
-                wait("new UDP sidecar", lambda: host.node()[0] != old)
-                peers()
-            established.settimeout(8)
-            try:
-                while established.recv(65536):
-                    pass
-            except ConnectionResetError:
-                pass
-        wait("restarted tunnel online", lambda: host.call("status")["runtime"]["phase"] == "online")
-        if not udp:
-            peers()
-        assert client.call("fixture_port", peer=host.uuid) == port
-        denied(port)
-        client.call("release", peer=host.uuid, service="rustdesk")
-        rules = json.loads(client.cli(bins, "port-forward", "list"))["cfgs"]
-        anchor = {"ip": {"Ipv4": {"addr": 0x7f000001}}, "port": 0}
-        assert len(rules) == 1 and rules[0]["bind_addr"] == rules[0]["dst_addr"] == anchor
-        assert client.call("fixture_port", peer=host.uuid) == port
-        handshake()
-        desktop_frame()
-        print("PASS revoke, release-to-zero and a new desktop frame on the same stable port", flush=True)
-        old, _ = host.node()
-        fd = os.pidfd_open(old)
-        stack.callback(os.close, fd)
-        signal.pidfd_send_signal(fd, signal.SIGKILL)
-        release_check(fd)
-        wait("owned sidecar replacement", lambda: host.node()[0] != old)
-        wait("recovered runtime", lambda: host.call("status")["runtime"]["phase"] == "online")
-        peers()
-        assert client.call("fixture_handshake", peer=host.uuid)
-        print("PASS owned sidecar crash recovery and protocol reconnect", flush=True)
-        for node in (client, host):
+        if routes:
+            path_changes(host, client, nodes[2], bins)
+        else:
+            direct_session(host, client, stack, bins, udp)
+        for node in reversed(nodes):
             child = os.pidfd_open(node.node()[0])
             stack.callback(os.close, child)
             if node is client:
@@ -303,6 +303,122 @@ def private_test(binary, bins, udp=False):
         print("PASS profile leave, runtime exit and owned child reaping", flush=True)
 
 
+def direct_session(host, client, stack, bins, udp):
+    previous_udp = None
+
+    def peers():
+        nonlocal previous_udp
+        endpoint = f"tcp://127.0.0.1:{host.listen}"
+        if udp:
+            endpoint = wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))
+            if previous_udp:
+                client.cli(bins, "connector", "remove", previous_udp)
+                wait("old UDP route removed", lambda: not client.remote_peers(bins))
+            previous_udp = endpoint
+        client.cli(bins, "connector", "add", endpoint)
+        wait("authenticated peer", lambda: any(p["id"] == host.uuid for p in client.peers()))
+        if udp:
+            wait("bidirectional UDP P2P route", udp_route)
+
+    def udp_route():
+        return host.udp_p2p(bins) and client.udp_p2p(bins)
+
+    def acl(tcp, udp):
+        raw = json.loads(host.cli(bins, "whitelist", "show"))
+        assert raw["tcp_ports"] == tcp and raw["udp_ports"] == udp, "unexpected EasyTier ACL"
+
+    def denied(port):
+        # A reachable canary stands on the actual destination. No bytes may reach it.
+        with socket.socket() as canary:
+            canary.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            canary.bind(("127.0.0.1", 21118))
+            canary.listen()
+            with socket.create_connection(("127.0.0.1", port), timeout=4) as test:
+                test.sendall(b"acl")
+                assert not select.select([canary], [], [], 1.5)[0], "closed ACL reached canary"
+
+    peers()
+    acl(["0"], ["0"])
+    port = client.call("fixture_port", peer=host.uuid)
+    denied(port)
+    print("PASS pair, authenticated route and default zero ACL", flush=True)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
+        busy.bind(("127.0.0.1", 21118))
+        try:
+            host.call("set_controlled", enabled=True)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("busy UDP port opened the ACL")
+        acl(["0"], ["0"])
+
+    def handshake():
+        host.call("set_controlled", enabled=True)
+        acl(["21118"], ["21118"])
+        assert client.call("fixture_handshake", peer=host.uuid)
+
+    def desktop_frame():
+        assert client.call("fixture_handshake", peer=host.uuid, password=host.call("fixture_password"))
+        if udp:
+            assert udp_route(), "desktop frame lost its UDP P2P path"
+
+    handshake()
+    print("PASS native FlutterSession -> Client::start -> RustDesk authentication challenge", flush=True)
+    desktop_frame()
+    if udp:
+        print("PASS bidirectional EasyTier UDP P2P during RustDesk session", flush=True)
+    if "DIRECTDESK_LAB_REQUIRE_HW" in os.environ:
+        print("PASS H.264/H.265 hardware session", flush=True)
+    print("PASS native password login, PeerInfo and encoded Xvfb desktop frame", flush=True)
+    with socket.create_connection(("127.0.0.1", port), timeout=8) as established:
+        assert established.recv(4096), "expected RustDesk challenge"
+        host.call("set_controlled", enabled=False)
+        acl(["0"], ["0"])
+        until = time.monotonic() + 0.3
+        while time.monotonic() < until and select.select([established], [], [], 0.15)[0]:
+            assert established.recv(65536), "revoke cut an established session"
+        old, _ = host.node()
+        old_fd = os.pidfd_open(old)
+        stack.callback(os.close, old_fd)
+        host.call("force_disconnect")
+        release_check(old_fd)
+        # UDP has no FIN. Restore reachability to the replacement peer
+        # so the sender can observe the reset of the old forwarded stream.
+        if udp:
+            wait("new UDP sidecar", lambda: host.node()[0] != old)
+            peers()
+        established.settimeout(8)
+        try:
+            while established.recv(65536):
+                pass
+        except ConnectionResetError:
+            pass
+    wait("restarted tunnel online", lambda: host.call("status")["runtime"]["phase"] == "online")
+    if not udp:
+        peers()
+    assert client.call("fixture_port", peer=host.uuid) == port
+    denied(port)
+    client.call("release", peer=host.uuid, service="rustdesk")
+    rules = json.loads(client.cli(bins, "port-forward", "list"))["cfgs"]
+    anchor = {"ip": {"Ipv4": {"addr": 0x7f000001}}, "port": 0}
+    assert len(rules) == 1 and rules[0]["bind_addr"] == rules[0]["dst_addr"] == anchor
+    assert client.call("fixture_port", peer=host.uuid) == port
+    handshake()
+    desktop_frame()
+    print("PASS revoke, release-to-zero and a new desktop frame on the same stable port", flush=True)
+    old, _ = host.node()
+    fd = os.pidfd_open(old)
+    stack.callback(os.close, fd)
+    signal.pidfd_send_signal(fd, signal.SIGKILL)
+    release_check(fd)
+    wait("owned sidecar replacement", lambda: host.node()[0] != old)
+    wait("recovered runtime", lambda: host.call("status")["runtime"]["phase"] == "online")
+    peers()
+    assert client.call("fixture_handshake", peer=host.uuid)
+    print("PASS owned sidecar crash recovery and protocol reconnect", flush=True)
+
+
 def enable_nvidia(cmd):
     for device in ["/dev/nvidiactl", "/dev/nvidia-uvm", *sorted(Path("/dev").glob("nvidia[0-9]*"))]:
         cmd.extend(["--dev-bind", str(device), str(device)])
@@ -313,12 +429,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("test_binary", type=Path)
     parser.add_argument("bins", type=Path)
-    parser.add_argument("--udp", action="store_true", help="require UDP P2P before and after a desktop frame")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--routes", action="store_true", help="exercise P2P-only, self-hosted relay and UDP upgrade")
+    mode.add_argument("--udp", action="store_true", help="require UDP P2P before and after a desktop frame")
     parser.add_argument("--nvidia", action="store_true", help="allow NVIDIA devices in the lab and require H.264/H.265")
     parser.add_argument("--isolated", action="store_true")
     args = parser.parse_args()
     if args.isolated:
-        private_test(args.test_binary, args.bins, args.udp)
+        private_test(args.test_binary, args.bins, args.udp, args.routes)
         return
     binary = args.test_binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -340,7 +458,9 @@ def main():
         cmd.extend(["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]])
     cmd.extend(["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp",
                 "python3", str(HERE), str(binary), str(args.bins.resolve()), "--isolated"])
-    if args.udp:
+    if args.routes:
+        cmd.append("--routes")
+    elif args.udp:
         cmd.append("--udp")
     subprocess.run(cmd, check=True)
 

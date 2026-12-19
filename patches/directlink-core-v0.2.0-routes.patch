@@ -1,0 +1,611 @@
+diff --git a/crates/directlink-bridge/src/events.rs b/crates/directlink-bridge/src/events.rs
+index f124b6f..a15aad0 100644
+--- a/crates/directlink-bridge/src/events.rs
++++ b/crates/directlink-bridge/src/events.rs
+@@ -1,4 +1,6 @@
+ //! Subscribers get the latest complete snapshot, including after a slow UI resumes.
++use directlink_core::devices::Carrier;
++pub use directlink_core::devices::Link;
+ use serde::Serialize;
+ use serde_json::Value;
+ use tokio::sync::watch;
+@@ -14,18 +16,11 @@ pub enum Phase {
+     Unavailable,
+ }
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+-#[serde(rename_all = "snake_case")]
+-pub enum Link {
+-    Lan,
+-    P2p,
+-    Relay,
+-}
+-
+ #[derive(Clone, Debug, PartialEq, Serialize)]
+ pub struct PeerStatus {
+     pub device: Uuid,
+     pub link: Link,
++    pub carrier: Option<Carrier>,
+     pub latency_ms: Option<f64>,
+     pub loss_percent: Option<f64>,
+ }
+@@ -64,16 +59,25 @@ impl RuntimeStatus {
+                         .ok()
+                         .filter(|n| n.is_finite() && *n >= 0.0)
+                 };
++                let link: Link = serde_json::from_value(d["link"].clone()).ok()?;
++                let direct = link.direct();
+                 Some(PeerStatus {
+                     device: d["id"].as_str()?.parse().ok()?,
+-                    link: match d["link"].as_str()? {
+-                        "lan" => Link::Lan,
+-                        "p2p" => Link::P2p,
+-                        "relay" => Link::Relay,
+-                        _ => return None,
++                    link,
++                    carrier: if direct {
++                        serde_json::from_value(d["carrier"].clone()).ok()
++                    } else {
++                        None
+                     },
+-                    latency_ms: number("latency"),
+-                    loss_percent: number("loss"),
++                    latency_ms: link
++                        .usable()
++                        .then(|| number("latency"))
++                        .flatten()
++                        .filter(|n| *n > 0.0),
++                    loss_percent: direct
++                        .then(|| number("loss"))
++                        .flatten()
++                        .filter(|n| *n <= 100.0),
+                 })
+             })
+             .collect();
+@@ -111,3 +115,35 @@ pub(crate) fn publish(tx: &watch::Sender<RuntimeStatus>, next: RuntimeStatus) {
+         }
+     });
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_direct_routes_carry_a_transport_and_loss_measurement() {
++        let device = Uuid::new_v4();
++        let mut wire = serde_json::json!({"state":"up","devices":[{
++            "id":device,"link":"p2p","carrier":"udp","latency":"14.25","loss":"0%"
++        }]});
++        let status = RuntimeStatus::from_wire(&wire);
++        let peer = &status.peers[0];
++        assert_eq!(peer.carrier, Some(Carrier::Udp));
++        assert_eq!(peer.loss_percent, Some(0.0));
++        assert_eq!(peer.latency_ms, Some(14.25));
++        wire["devices"][0]["carrier"] = "tcp://192.0.2.1:11010".into();
++        wire["devices"][0]["loss"] = "101%".into();
++        let status = RuntimeStatus::from_wire(&wire);
++        assert_eq!(status.peers[0].carrier, None);
++        assert_eq!(status.peers[0].loss_percent, None);
++        for (link, delay) in [("relay", Some(14.25)), ("pending", None), ("unknown", None)] {
++            wire["devices"][0]["link"] = link.into();
++            wire["devices"][0]["carrier"] = "tcp".into();
++            wire["devices"][0]["loss"] = "0.0%".into();
++            let status = RuntimeStatus::from_wire(&wire);
++            assert_eq!(status.peers[0].carrier, None);
++            assert_eq!(status.peers[0].loss_percent, None);
++            assert_eq!(status.peers[0].latency_ms, delay);
++        }
++    }
++}
+diff --git a/crates/directlink-core/src/daemon.rs b/crates/directlink-core/src/daemon.rs
+index 81f29a5..8e61394 100644
+--- a/crates/directlink-core/src/daemon.rs
++++ b/crates/directlink-core/src/daemon.rs
+@@ -721,6 +721,8 @@ impl Supervisor<'_> {
+         if matches!(r, Request::DiagnosticPeers) {
+             return Ok(serde_json::to_value(crate::diagnostics::node_quality(
+                 &s.cli.peers()?,
++                &s.cli.device_routes().unwrap_or_default(),
++                self.profile.network.mode(),
+             ))?);
+         }
+         let peers = s.cli.peers()?;
+@@ -751,6 +753,10 @@ impl Supervisor<'_> {
+                     .remove(&device)
+                     .context("device is offline or ambiguous")?;
+                 let (peer, ip) = resolve(&peers, &selector, &self.profile)?;
++                ensure!(
++                    devices::Link::classify(&peer.cost, self.profile.network.mode()).usable(),
++                    "no usable route to device"
++                );
+                 let (name, service) = target.service(&self.profile)?;
+                 let entry = Forward::target(Some(device), peer, ip, &name, &service);
+                 let (f, created) = self.pool.acquire(
+diff --git a/crates/directlink-core/src/devices.rs b/crates/directlink-core/src/devices.rs
+index 41794e9..fa569c7 100644
+--- a/crates/directlink-core/src/devices.rs
++++ b/crates/directlink-core/src/devices.rs
+@@ -1,5 +1,9 @@
+ //! Desktop metadata from the same authenticated EasyTier route table used for forwarding.
+-use crate::{config::Profile, easytier_cli::Peer, forwarder::resolve};
++use crate::{
++    config::{Profile, SignalingMode},
++    easytier_cli::Peer,
++    forwarder::resolve,
++};
+ use serde::{Deserialize, Serialize};
+ use std::{collections::BTreeMap, net::Ipv4Addr};
+ use uuid::Uuid;
+@@ -47,16 +51,34 @@ struct RouteStun {
+ }
+ #[derive(Deserialize)]
+ struct PeerInfo {
++    default_conn_id: Option<WireUuid>,
+     conns: Vec<Connection>,
+ }
+ #[derive(Deserialize)]
++struct WireUuid {
++    part1: u32,
++    part2: u32,
++    part3: u32,
++    part4: u32,
++}
++impl WireUuid {
++    fn uuid(&self) -> Uuid {
++        Uuid::from_u64_pair(
++            (u64::from(self.part1) << 32) | u64::from(self.part2),
++            (u64::from(self.part3) << 32) | u64::from(self.part4),
++        )
++    }
++}
++#[derive(Deserialize)]
+ struct Connection {
++    conn_id: Option<String>,
+     tunnel: Option<Tunnel>,
+     #[serde(default)]
+     is_closed: bool,
+ }
+ #[derive(Deserialize)]
+ struct Tunnel {
++    tunnel_type: Option<String>,
+     remote_addr: Option<WireUrl>,
+     resolved_remote_addr: Option<WireUrl>,
+ }
+@@ -65,13 +87,80 @@ struct WireUrl {
+     url: String,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Link {
++    Local,
++    Lan,
++    P2p,
++    Relay,
++    Pending,
++    Unknown,
++}
++
++impl Link {
++    pub(crate) fn classify(cost: &str, mode: SignalingMode) -> Self {
++        if cost.eq_ignore_ascii_case("local") {
++            return Self::Local;
++        }
++        if cost.eq_ignore_ascii_case("p2p") {
++            return Self::P2p;
++        }
++        let relay = cost == "relay"
++            || cost
++                .strip_prefix("relay(")
++                .and_then(|value| value.strip_suffix(')'))
++                .and_then(|value| value.parse::<u32>().ok())
++                .is_some_and(|hops| hops > 1);
++        match (relay, mode) {
++            (false, _) => Self::Unknown,
++            (true, SignalingMode::SelfHosted) => Self::Relay,
++            (true, _) => Self::Pending,
++        }
++    }
++
++    pub fn direct(self) -> bool {
++        matches!(self, Self::Lan | Self::P2p)
++    }
++
++    pub fn usable(self) -> bool {
++        self.direct() || self == Self::Relay
++    }
++}
++
++// A tunnel type can contain a URL. Only export explicit protocol names.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum Carrier {
++    Udp,
++    Tcp,
++    Ws,
++    Wss,
++    Quic,
++}
++
++impl Carrier {
++    fn parse(value: &str) -> Option<Self> {
++        match value {
++            "udp" => Some(Self::Udp),
++            "tcp" => Some(Self::Tcp),
++            "ws" => Some(Self::Ws),
++            "wss" => Some(Self::Wss),
++            "quic" => Some(Self::Quic),
++            _ => None,
++        }
++    }
++}
++
+ #[derive(Clone, Serialize, Deserialize)]
+ pub struct Device {
+     pub id: Uuid,
+     pub name: String,
+     pub os: Option<String>,
+     pub ip: Ipv4Addr,
+-    pub link: String,
++    pub link: Link,
++    #[serde(default)]
++    pub carrier: Option<Carrier>,
+     pub latency: String,
+     pub loss: String,
+ }
+@@ -109,28 +198,56 @@ impl DeviceRoute {
+         }
+         ips
+     }
+-    fn local_carrier(&self, networks: &[(u32, u32)]) -> bool {
+-        let Some(peer) = &self.peer else { return false };
+-        let mut live = peer.conns.iter().filter(|c| !c.is_closed).peekable();
+-        live.peek().is_some()
+-            && live.all(|c| {
+-                let Some(t) = &c.tunnel else { return false };
+-                let ip = [&t.resolved_remote_addr, &t.remote_addr]
+-                    .into_iter()
+-                    .flatten()
+-                    .find_map(|addr| {
+-                        url::Url::parse(&addr.url)
+-                            .ok()?
+-                            .host_str()?
+-                            .parse::<Ipv4Addr>()
+-                            .ok()
+-                    });
+-                ip.is_some_and(|ip| {
+-                    networks
+-                        .iter()
+-                        .any(|(network, mask)| u32::from(ip) & mask == *network)
+-                })
+-            })
++    // EasyTier's short peer table lists all transports, including idle ones.
++    // Match the same default connection used for latency and loss in 2.6.4.
++    fn active_tunnel(&self) -> Option<&Tunnel> {
++        let peer = self.peer.as_ref()?;
++        let mut live = peer.conns.iter().filter(|conn| !conn.is_closed);
++        let first = live.next()?;
++        if live.clone().next().is_none() {
++            return first.tunnel.as_ref();
++        }
++        let id = peer.default_conn_id.as_ref()?.uuid();
++        if id.is_nil() {
++            return None;
++        }
++        std::iter::once(first)
++            .chain(live)
++            .find(|conn| conn.conn_id.as_ref().and_then(|s| s.parse().ok()) == Some(id))?
++            .tunnel
++            .as_ref()
++    }
++
++    pub(crate) fn path(
++        &self,
++        cost: &str,
++        mode: SignalingMode,
++        networks: &[(u32, u32)],
++    ) -> (Link, Option<Carrier>) {
++        let link = Link::classify(cost, mode);
++        if !link.direct() {
++            return (link, None);
++        }
++        let Some(tunnel) = self.active_tunnel() else {
++            return (link, None);
++        };
++        let carrier = tunnel.tunnel_type.as_deref().and_then(Carrier::parse);
++        let ip = [&tunnel.resolved_remote_addr, &tunnel.remote_addr]
++            .into_iter()
++            .flatten()
++            .find_map(|addr| {
++                url::Url::parse(&addr.url)
++                    .ok()?
++                    .host_str()?
++                    .parse::<Ipv4Addr>()
++                    .ok()
++            });
++        let local = ip.is_some_and(|ip| {
++            networks
++                .iter()
++                .any(|(network, mask)| u32::from(ip) & mask == *network)
++        });
++        (if local { Link::Lan } else { link }, carrier)
+     }
+ }
+ /// Ignore a duplicated instance UUID until the overlay reports a single route for it.
+@@ -155,23 +272,25 @@ pub fn online(peers: &[Peer], routes: &[DeviceRoute], profile: &Profile) -> Vec<
+                 return None;
+             }
+             let (p, ip) = resolve(peers, &selector, profile).ok()?;
+-            let link = if p.cost.eq_ignore_ascii_case("p2p") {
+-                if route.local_carrier(&networks) {
+-                    "lan"
+-                } else {
+-                    "p2p"
+-                }
+-            } else {
+-                "relay"
+-            };
++            let (link, carrier) = route.path(&p.cost, profile.network.mode(), &networks);
+             Some(Device {
+                 id,
+                 name: p.hostname.clone(),
+                 os: p.os.clone(),
+                 ip,
+-                link: link.into(),
+-                latency: p.lat_ms.clone(),
+-                loss: p.loss_rate.clone(),
++                link,
++                carrier,
++                latency: if link.usable() {
++                    p.lat_ms.clone()
++                } else {
++                    "-".into()
++                },
++                // The CLI fills missing end-to-end loss with 0% on relayed routes.
++                loss: if link.direct() {
++                    p.loss_rate.clone()
++                } else {
++                    "-".into()
++                },
+             })
+         })
+         .collect()
+@@ -181,19 +300,66 @@ pub fn online(peers: &[Peer], routes: &[DeviceRoute], profile: &Profile) -> Vec<
+ mod tests {
+     use super::*;
+     #[test]
+-    fn lan_requires_an_on_link_endpoint_for_every_live_carrier() {
++    fn default_live_connection_selects_the_transport_and_lan_badge() {
+         let networks = [(u32::from(Ipv4Addr::new(192, 0, 2, 0)), 0xffffff00)];
+-        let connection = |url: &str| serde_json::json!({"tunnel":{"remote_addr":{"url":url}}});
+-        let route = |conns: serde_json::Value| {
+-            serde_json::from_value::<DeviceRoute>(serde_json::json!({"peer":{"conns":conns}}))
+-                .unwrap()
++        let conn = |id: Uuid, proto: &str, url: &str| serde_json::json!({"conn_id":id,"tunnel":{"tunnel_type":proto, "remote_addr":{"url":url}}});
++        let selected = WireUuid {
++            part1: 1,
++            part2: 2,
++            part3: 3,
++            part4: 4,
++        };
++        let local = conn(Uuid::new_v4(), "tcp", "tcp://192.0.2.15:5000");
++        let mut distant = conn(selected.uuid(), "udp", "udp://198.51.100.10:5000");
++        let path = |conns: serde_json::Value, default_id: Option<serde_json::Value>| {
++            let route: DeviceRoute = serde_json::from_value(serde_json::json!({
++                "peer":{"conns":conns, "default_conn_id":default_id}
++            }))
++            .unwrap();
++            route.path("p2p", SignalingMode::Lan, &networks)
+         };
+-        let local = connection("tcp://192.0.2.15:5000");
+-        let distant = connection("udp://198.51.100.10:5000");
+-        assert!(route(serde_json::json!([local])).local_carrier(&networks));
+-        assert!(!route(serde_json::json!([local, distant])).local_carrier(&networks));
+-        assert!(!route(serde_json::json!([])).local_carrier(&networks));
++        assert_eq!(
++            path(serde_json::json!([local]), None),
++            (Link::Lan, Some(Carrier::Tcp))
++        );
++        let id = serde_json::json!({"part1":1,"part2":2,"part3":3,"part4":4});
++        assert_eq!(
++            path(serde_json::json!([local, distant]), Some(id)),
++            (Link::P2p, Some(Carrier::Udp))
++        );
++        assert_eq!(
++            path(serde_json::json!([local, distant]), None),
++            (Link::P2p, None)
++        );
++        distant["is_closed"] = true.into();
++        assert_eq!(
++            path(serde_json::json!([local, distant]), None),
++            (Link::Lan, Some(Carrier::Tcp))
++        );
++        assert_eq!(path(serde_json::json!([]), None), (Link::P2p, None));
++        assert_eq!(Carrier::parse("udp://198.51.100.10:5000"), None);
++    }
++
++    #[test]
++    fn discovery_via_seed_does_not_imply_an_allowed_relay() {
++        use SignalingMode::*;
++        for mode in [Lan, Community, SelfHosted] {
++            assert_eq!(Link::classify("P2P", mode), Link::P2p);
++            assert_eq!(Link::classify("relay(invalid)", mode), Link::Unknown);
++            assert_eq!(Link::classify("relay(1)", mode), Link::Unknown);
++            let link = Link::classify("relay(2)", mode);
++            assert_eq!(
++                link,
++                if mode == SelfHosted {
++                    Link::Relay
++                } else {
++                    Link::Pending
++                }
++            );
++            assert_eq!(link.usable(), mode == SelfHosted);
++        }
+     }
++
+     #[test]
+     fn metadata_is_optional_and_long_wire_names_survive() {
+         let mut n = "workstation~W".to_owned();
+diff --git a/crates/directlink-core/src/diagnostics.rs b/crates/directlink-core/src/diagnostics.rs
+index e201237..6fa3251 100644
+--- a/crates/directlink-core/src/diagnostics.rs
++++ b/crates/directlink-core/src/diagnostics.rs
+@@ -1,7 +1,8 @@
+ //! Read-only, concurrent link diagnostics. The export schema has no free-text fields.
+ use crate::{
+-    config::Profile,
++    config::{Profile, SignalingMode},
+     daemon::{self, Request},
++    devices::{Carrier, DeviceRoute, Link},
+     easytier_cli::Peer,
+ };
+ use anyhow::{bail, Context, Result};
+@@ -274,14 +275,6 @@ fn proxy(targets: &[Target], gateway: Option<&Gateway>) -> Proxy {
+     }
+ }
+ 
+-#[derive(Clone, Copy, Serialize, Deserialize)]
+-#[serde(rename_all = "snake_case")]
+-enum Link {
+-    Local,
+-    P2p,
+-    Relay,
+-    Unknown,
+-}
+ #[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
+ enum Nat {
+     OpenInternet,
+@@ -300,11 +293,24 @@ enum Nat {
+ pub(crate) struct NodeQuality {
+     node: usize,
+     link: Link,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    carrier: Option<Carrier>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    estimated_latency_ms: Option<f64>,
+     nat: Nat,
+     latency_ms: Option<f64>,
+     loss_percent: Option<f64>,
+ }
+-pub(crate) fn node_quality(peers: &[Peer]) -> Vec<NodeQuality> {
++pub(crate) fn node_quality(
++    peers: &[Peer],
++    routes: &[DeviceRoute],
++    mode: SignalingMode,
++) -> Vec<NodeQuality> {
++    let networks = directlink_platform::interface_networks();
++    let by_peer: std::collections::BTreeMap<_, _> = routes
++        .iter()
++        .filter_map(|r| Some((r.identity()?.1, r)))
++        .collect();
+     fn metric(value: &str, max: f64) -> Option<f64> {
+         value
+             .trim()
+@@ -316,21 +322,11 @@ pub(crate) fn node_quality(peers: &[Peer]) -> Vec<NodeQuality> {
+         .iter()
+         .enumerate()
+         .map(|(index, p)| {
+-            let cost = &p.cost;
+-            let link = if p.local() {
+-                Link::Local
+-            } else if cost.eq_ignore_ascii_case("p2p") {
+-                Link::P2p
+-            } else if cost == "relay"
+-                || cost
+-                    .strip_prefix("relay(")
+-                    .and_then(|s| s.strip_suffix(')'))
+-                    .is_some_and(|s| s.parse::<u32>().is_ok())
+-            {
+-                Link::Relay
+-            } else {
+-                Link::Unknown
++            let (link, carrier) = match by_peer.get(&p.id) {
++                Some(route) => route.path(&p.cost, mode, &networks),
++                None => (Link::classify(&p.cost, mode), None),
+             };
++            let delay = metric(&p.lat_ms, 86_400_000.0).filter(|ms| *ms > 0.0);
+             let nat = Nat::deserialize(
+                 serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&p.nat_type),
+             )
+@@ -339,8 +335,14 @@ pub(crate) fn node_quality(peers: &[Peer]) -> Vec<NodeQuality> {
+                 node: index + 1,
+                 link,
+                 nat,
+-                latency_ms: metric(&p.lat_ms, 86_400_000.0),
+-                loss_percent: p.loss_rate.strip_suffix('%').and_then(|v| metric(v, 100.0)),
++                carrier,
++                latency_ms: if link.direct() { delay } else { None },
++                estimated_latency_ms: if link == Link::Relay { delay } else { None },
++                loss_percent: if link.direct() {
++                    p.loss_rate.strip_suffix('%').and_then(|v| metric(v, 100.0))
++                } else {
++                    None
++                },
+             }
+         })
+         .collect()
+@@ -551,16 +553,18 @@ fn markdown(r: &Report) -> String {
+         Some(nodes) if nodes.is_empty() => s.push_str("No nodes / 当前无节点\n"),
+         Some(nodes) => {
+             s.push_str(
+-                "| Node | Link | NAT | RTT (ms) | Loss (%) |\n| --- | --- | --- | ---: | ---: |\n",
++                "| Node | Link | Carrier | NAT | RTT (ms) | Route estimate (ms) | Loss (%) |\n| --- | --- | --- | --- | ---: | ---: | ---: |\n",
+             );
+             for n in nodes {
+                 writeln!(
+                     s,
+-                    "| {} | {} | {} | {} | {} |",
++                    "| {} | {} | {} | {} | {} | {} | {} |",
+                     n.node,
+                     label(n.link),
++                    label(n.carrier),
+                     label(n.nat),
+                     num(n.latency_ms),
++                    num(n.estimated_latency_ms),
+                     num(n.loss_percent)
+                 )
+                 .unwrap();
+@@ -654,10 +658,17 @@ mod tests {
+             "rx_bytes":ipv4,"tx_bytes":ipv6,"config":secret});
+         let hostile = serde_json::from_value::<Peer>(raw.clone()).unwrap();
+         let mut good: Peer = serde_json::from_value(raw).unwrap();
+-        good.cost = "relay(3)".into();
++        good.cost = "p2p".into();
+         good.lat_ms = "4.25".into();
+         good.loss_rate = "2.5%".into();
+         good.nat_type = "FullCone".into();
++        let mut relay = good.clone();
++        relay.cost = "relay(3)".into();
++        relay.loss_rate = "0.0%".into();
++        let pending = node_quality(std::slice::from_ref(&relay), &[], SignalingMode::Community);
++        assert_eq!(pending[0].link, Link::Pending);
++        assert_eq!(pending[0].estimated_latency_ms, None);
++        assert_eq!(pending[0].loss_percent, None);
+         let target = Target::from_url(&format!("wss://[{ipv6}]:8443/{network}")).unwrap();
+         let g = Gateway {
+             ip: ipv4.parse().unwrap(),
+@@ -693,7 +704,11 @@ mod tests {
+                 dns_resolved: !target.ips.is_empty(),
+                 timing: None,
+             }],
+-            tunnel: Some(node_quality(&[hostile, good])),
++            tunnel: Some(node_quality(
++                &[hostile, good, relay],
++                &[],
++                SignalingMode::SelfHosted,
++            )),
+         };
+         let dir = tempfile::tempdir().unwrap();
+         for format in [Format::Json, Format::Markdown] {
+@@ -715,6 +730,9 @@ mod tests {
+                     json["tunnel"][0],
+                     serde_json::json!({"node":1,"link":"unknown","nat":"Unknown","latency_ms":null,"loss_percent":null})
+                 );
++                assert_eq!(json["tunnel"][2]["estimated_latency_ms"], 4.25);
++                assert!(json["tunnel"][2]["latency_ms"].is_null());
++                assert!(json["tunnel"][2]["loss_percent"].is_null());
+                 assert_eq!(json["proxy"]["routes"][0]["egress"][0], "mihomo_tun");
+             }
+         }

@@ -297,7 +297,11 @@ impl Backend {
                 mode,
                 relays,
                 transport,
-            } => self.net.set_signaling(mode, relays, transport).await?,
+            } => {
+                self.net.set_signaling(mode, relays, transport).await?;
+                self.report = None;
+                self.clipboard.take();
+            }
             Command::ListPeers => return Ok(serde_json::to_value(self.net.list_peers().await?)?),
             Command::Connect {
                 peer,
@@ -305,7 +309,11 @@ impl Backend {
             } => {
                 // The native client acquires its lease when the native page starts the session.
                 ensure!(
-                    self.net.list_peers().await?.iter().any(|p| p.id == peer),
+                    self.net
+                        .list_peers()
+                        .await?
+                        .iter()
+                        .any(|p| p.id == peer && p.link.usable()),
                     "peer offline"
                 );
                 let alias = format!("directlink-{peer}");

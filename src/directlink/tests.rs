@@ -25,7 +25,7 @@ fn bridge_rejects_unknown_operations_and_untyped_forward_targets() {
 mod isolated {
     use super::*;
     use crate::client::Interface;
-    use base::message_proto::{login_response, message, video_frame, Message};
+    use base::message_proto::{login_response, message, video_frame, Message, Misc, TestDelay};
     use hbb_common::{protobuf::Message as _, rendezvous_proto::ConnType};
     use std::{
         io::{BufRead, BufReader, Write},
@@ -162,6 +162,61 @@ mod isolated {
         result?
     }
 
+    // Prove both directions still work on the held stream after a route change.
+    // Drain queued frames up to a unique echo before requesting a fresh frame.
+    async fn fresh_frame(stream: &mut hbb_common::Stream) -> ResultType<Value> {
+        use std::time::Instant;
+        let marker = Uuid::new_v4().as_u128() as i64;
+        let mut ping = Message::new();
+        ping.set_test_delay(TestDelay {
+            from_client: true,
+            time: marker,
+            ..Default::default()
+        });
+        let start = Instant::now();
+        stream.send(&ping).await?;
+        let mut rtt = None;
+        loop {
+            let bytes = stream.next().await.context("held session closed")??;
+            let msg = Message::parse_from_bytes(&bytes)?;
+            match msg.union {
+                Some(message::Union::TestDelay(t)) if t.from_client && t.time == marker => {
+                    rtt = Some(start.elapsed());
+                    let mut misc = Misc::new();
+                    misc.set_refresh_video(true);
+                    let mut refresh = Message::new();
+                    refresh.set_misc(misc);
+                    stream.send(&refresh).await?;
+                }
+                Some(message::Union::TestDelay(t)) if !t.from_client => {
+                    let mut reply = Message::new();
+                    reply.set_test_delay(t);
+                    stream.send(&reply).await?;
+                }
+                Some(message::Union::VideoFrame(frame)) => {
+                    let mut misc = Misc::new();
+                    misc.set_video_received(true);
+                    let mut ack = Message::new();
+                    ack.set_misc(misc);
+                    stream.send(&ack).await?;
+                    if let Some(elapsed) = rtt {
+                        use video_frame::Union::*;
+                        if let Some(Vp8s(v) | Vp9s(v) | Av1s(v) | H264s(v) | H265s(v)) = frame.union
+                        {
+                            if v.frames.iter().any(|packet| !packet.data.is_empty()) {
+                                return Ok(json!({
+                                    "rtt_ms": elapsed.as_millis(),
+                                    "probe_to_frame_ms": start.elapsed().as_millis(),
+                                }));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // A real non-root listener at the expected private lab path must be rejected before any request.
     #[test]
     #[ignore = "scripts/service_e2e.py supplies an isolated Unix socket and account"]
@@ -225,6 +280,16 @@ mod isolated {
                     q["mode"].as_str().unwrap_or("challenge"),
                     &mut held,
                 ),
+                Some("fixture_refresh") => {
+                    let (stream, _) = held.as_mut().context("no established session")?;
+                    executor.block_on(async {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            fresh_frame(stream),
+                        )
+                        .await?
+                    })
+                }
                 Some("fixture_held") => {
                     let (stream, id) = held.as_mut().context("no established session")?;
                     let closed = q["closed"].as_bool().unwrap_or(false);

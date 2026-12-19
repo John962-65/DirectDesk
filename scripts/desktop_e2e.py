@@ -419,6 +419,9 @@ def private(binary, bundle, managed):
             tcp = re.search(r'"tcp://0\.0\.0\.0:(\d+)"', profile.read_text())[1]
             host.cli(bins, "connector", "add", f"tcp://127.0.0.1:{tcp}")
         screen.click("设备")
+        expected_carrier = "udp" if hardware else "tcp"
+        path_label = "局域网 · " + expected_carrier.upper()
+        screen.see(path_label)
         screen.click("FixtureReceiver")
         # RustDesk keeps its first-use Direct IP warning before native password authentication.
         screen.see("Insecure connection")
@@ -444,7 +447,7 @@ def private(binary, bundle, managed):
         screen.wait("second remote frame on client", lambda: frame(FRAME_COLORS[1]), timeout=90)
         assert windows() == [win], "native session opened an extra window"
         if not managed:
-            for label in ("FPS", "Codec", "隧道延迟", "隧道丢包"):
+            for label in ("FPS", "Codec", "隧道延迟", "隧道丢包", path_label):
                 screen.see(label)
             if hardware:
                 codec = screen.wait(
@@ -463,6 +466,9 @@ def private(binary, bundle, managed):
         screen.click("DirectLink", exact=True)
         screen.click("代理与加速")
         screen.see("控制器 · HTTP")
+        screen.click("本机信令模式")
+        screen.see("应用并重启隧道")
+        screen.click("取消", exact=True)
         screen.click("网络诊断")
         screen.click("开始体检")
         screen.see("代理节点命中 · 1")
@@ -494,7 +500,10 @@ def private(binary, bundle, managed):
                     "proxied": 1,
                     "unknown": 0,
                 }
-                assert report["tunnel"]
+                assert any(node["link"] == "lan" and node.get("carrier") == expected_carrier
+                           for node in report["tunnel"])
+            else:
+                assert f"| lan | {expected_carrier} |" in body
         screen.wait(
             "30-second clipboard expiry",
             lambda: time.monotonic() >= copied_at + 30

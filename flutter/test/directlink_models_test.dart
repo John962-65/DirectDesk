@@ -11,6 +11,8 @@ import 'package:qr_flutter/qr_flutter.dart';
 class FakeBackend extends DirectLinkBackend {
   bool paired = false, controlled = false;
   List<Json> peers = [];
+  String link = 'lan', mode = 'lan';
+  List<String> seeds = [];
   bool trust = false;
   final pins = <String>{};
   @override
@@ -76,7 +78,8 @@ class FakeBackend extends DirectLinkBackend {
           'id': 'device',
           'name': 'Fixture peer',
           'os': 'Linux',
-          'link': 'lan',
+          'link': link,
+          'carrier': 'udp',
           'latency': '12.5',
           'loss': '4%'
         }
@@ -107,7 +110,9 @@ class FakeBackend extends DirectLinkBackend {
 
   @override
   Future<Json> acceleration() async => {
-        'mode': 'lan',
+        'mode': mode,
+        'transport': 'quic',
+        'relays': seeds,
         'options': options,
         'status': {
           'proxy': {
@@ -124,6 +129,14 @@ class FakeBackend extends DirectLinkBackend {
           },
         }
       };
+  @override
+  Future<void> setSignaling(
+      String mode, List<String> seeds, String transport) async {
+    calls.add('configure $mode $transport');
+    this.mode = mode;
+    this.seeds = seeds;
+  }
+
   @override
   Future<void> setAcceleration(Json value) async {
     options = value;
@@ -157,15 +170,21 @@ void main() {
     expect(find.text('链路未知'), findsOneWidget);
     api.peers = [
       {'device': 'a', 'link': 'lan', 'latency_ms': 2},
-      {'device': 'b', 'link': 'p2p', 'latency_ms': 13.5, 'loss_percent': 0.2},
+      {
+        'device': 'b',
+        'link': 'p2p',
+        'carrier': 'udp',
+        'latency_ms': 13.5,
+        'loss_percent': 0.2
+      },
     ];
     await controller.refresh();
     await tester.pump();
-    expect(find.text('P2P 直连'), findsOneWidget);
+    expect(find.text('P2P 直连 · UDP'), findsOneWidget);
     expect(find.text('13.5 ms'), findsOneWidget);
     expect(find.text('0.2%'), findsOneWidget);
     api.peers = [
-      {'device': 'b', 'link': 'relay'}
+      {'device': 'b', 'link': 'relay', 'carrier': 'udp', 'loss_percent': 0}
     ];
     await controller.refresh();
     await tester.pump();
@@ -177,10 +196,139 @@ void main() {
     expect(find.text('中继'), findsNothing);
   });
 
+  test(
+      'route estimates and inactive transports cannot masquerade as direct metrics',
+      () {
+    final relay = DirectLinkPath.fromJson({
+      'link': 'relay',
+      'carrier': 'tcp',
+      'estimated_latency_ms': 25,
+      'loss_percent': 0,
+    });
+    expect(relay.label, '中继');
+    expect(relay.summary, '路由估算 25.0 ms · 丢包 —');
+    expect(relay.usable, isTrue);
+    final invalid = DirectLinkPath.fromJson({
+      'link': 'p2p',
+      'carrier': 'tcp://192.0.2.10:11010',
+      'latency': '0',
+      'loss': '150%'
+    });
+    expect(invalid.label, 'P2P 直连');
+    expect(invalid.latencyText, '—');
+    expect(invalid.lossText, '—');
+  });
+
+  testWidgets(
+      'pending devices enable desktop and SSH only after a direct path arrives',
+      (tester) async {
+    final api = FakeBackend()
+      ..paired = true
+      ..link = 'pending';
+    final controller = DirectLinkController(api: api);
+    String? opened;
+    await tester.pumpWidget(MaterialApp(
+        home: DirectLinkPage(
+      controller: controller,
+      openSession: (alias, _) => opened = alias,
+      onLeave: () {},
+    )));
+    await tester.pumpAndSettle();
+    expect(find.text('等待直连'), findsOneWidget);
+    expect(find.textContaining('仅允许直连'), findsOneWidget);
+    expect(
+        tester
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.terminal))
+            .onPressed,
+        isNull);
+    await tester.tap(find.text('Fixture peer'));
+    await tester.pumpAndSettle();
+    expect(opened, isNull);
+    api.link = 'p2p';
+    await controller.refresh();
+    await tester.pumpAndSettle();
+    expect(find.text('P2P 直连 · UDP'), findsOneWidget);
+    expect(
+        tester
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.terminal))
+            .onPressed,
+        isNotNull);
+    await tester.tap(find.text('Fixture peer'));
+    await tester.pumpAndSettle();
+    expect(opened, 'directlink-device');
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets(
+      'changing signaling keeps the transport and separates private relay addresses',
+      (tester) async {
+    final api = FakeBackend()
+      ..paired = true
+      ..mode = 'community'
+      ..seeds = ['udp://seed.invalid:11010'];
+    final controller = DirectLinkController(api: api);
+    await tester.pumpWidget(MaterialApp(
+        home: DirectLinkPage(
+      controller: controller,
+      openSession: (_, __) {},
+      onLeave: () {},
+    )));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('代理与加速'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('本机信令模式'));
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '应用并重启隧道'))
+            .onPressed,
+        isNull);
+    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('自建 / 自营中继').last);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty);
+    expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '应用并重启隧道'))
+            .onPressed,
+        isNull);
+    await tester.enterText(find.byType(TextField),
+        'tcp://relay.invalid:11010, tcp://relay.invalid:11010');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('应用并重启隧道'));
+    await tester.pumpAndSettle();
+    expect(api.calls, ['configure self-hosted quic']);
+    expect(api.seeds, ['tcp://relay.invalid:11010']);
+    expect(api.paired, isTrue);
+    expect(find.text('自建 / 自营中继'), findsOneWidget);
+    await tester.tap(find.text('本机信令模式'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(api.calls, hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  test('concurrent signaling edits are not overwritten by a stale dialog',
+      () async {
+    final api = FakeBackend()..paired = true;
+    final controller = DirectLinkController(api: api);
+    addTearDown(controller.dispose);
+    final previous = DirectLinkAcceleration.fromJson(await api.acceleration());
+    api.mode = 'community';
+    api.seeds = ['tcp://other.invalid:11010'];
+    expect(await controller.setSignaling(previous, 'lan', []), isFalse);
+    expect(api.calls, isEmpty);
+  });
+
   test('device metrics handle unavailable and percentage wire values', () {
-    expect(DirectLinkDevice.metric('23%'), 23);
+    expect(DirectLinkPath.metric('23%'), 23);
     for (final value in [null, 'N/A', 'NaN', -1]) {
-      expect(DirectLinkDevice.metric(value), isNull);
+      expect(DirectLinkPath.metric(value), isNull);
     }
   });
 

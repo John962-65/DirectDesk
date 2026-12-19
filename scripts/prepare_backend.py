@@ -29,13 +29,16 @@ def main():
     # Keep the accepted core-v0.2.0 base immutable and apply the protocol extension locally.
     core = ROOT / "build/directlink"
     checkout(ROOT / "upstream/directlink", core, "be56eb8113f421365843c9314fe7324ab55dc128")
-    core_patch = ROOT / "patches/directlink-core-v0.2.0-m4.patch"
-    paths = [line.split(" b/", 1)[1] for line in core_patch.read_text(encoding="utf-8").splitlines() if line.startswith("diff --git ")]
+    core_patches = [ROOT / f"patches/directlink-core-v0.2.0-{name}.patch" for name in ("m4", "routes")]
+    paths = sorted({line.split(" b/", 1)[1] for patch in core_patches
+                    for line in patch.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("diff --git ")})
     tracked = git(core, "ls-files", "--", *paths).splitlines()
     git(core, "restore", "--source=HEAD", "--", *tracked)
     for name in set(paths) - set(tracked):
         (core / name).unlink(missing_ok=True)
-    git(core, "apply", "--whitespace=nowarn", str(core_patch))
+    for patch in core_patches:
+        git(core, "apply", "--whitespace=nowarn", str(patch))
     # All three embedded crates share DirectDesk's resolution and unit-test targets.
     (core / "Cargo.toml").unlink(missing_ok=True)
     checkout(UPSTREAM, DESKTOP, REV)

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'controller.dart';
 import 'models.dart';
+import 'signaling.dart';
 
 const _states = {
   'waiting': '等待检测',
@@ -35,6 +36,17 @@ String _label(dynamic state) => _states[state] ?? state?.toString() ?? '待检�
 class AccelerationPage extends StatelessWidget {
   final DirectLinkController controller;
   const AccelerationPage({super.key, required this.controller});
+
+  Future<void> editSignaling(
+      BuildContext context, DirectLinkAcceleration settings) async {
+    final next = await showDialog<SignalingChange>(
+      context: context,
+      builder: (_) => SignalingDialog(settings: settings),
+    );
+    if (next != null && context.mounted) {
+      await controller.setSignaling(settings, next.mode, next.seeds);
+    }
+  }
 
   Future<void> editCidrs(BuildContext context, List cidrs) async {
     var input = cidrs.join('\n');
@@ -85,6 +97,14 @@ class AccelerationPage extends StatelessWidget {
             controller.busy ? null : (v) => controller.setOption(key, v));
     return ListView(padding: const EdgeInsets.all(20), children: [
       Text('代理协同与直连加速', style: Theme.of(context).textTheme.headlineSmall),
+      Card(
+          child: ListTile(
+        leading: const Icon(Icons.hub_outlined),
+        title: const Text('本机信令模式'),
+        subtitle: Text(signalingLabels[data.mode] ?? '未知模式'),
+        trailing: const Icon(Icons.edit_outlined),
+        onTap: controller.busy ? null : () => editSignaling(context, data),
+      )),
       Card(
           child: Column(children: [
         toggle('proxy_guard', 'Clash Verge / Mihomo 代理协同'),

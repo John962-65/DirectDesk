@@ -111,7 +111,7 @@ class DevicesPage extends StatelessWidget {
         Card(
             child: ListTile(
                 key: ValueKey(device.id),
-                onTap: ready
+                onTap: ready && device.path.usable
                     ? () => controller.run(() async {
                           final alias =
                               await controller.api.sessionAlias(device.id);
@@ -136,15 +136,16 @@ class DevicesPage extends StatelessWidget {
                           child: Padding(
                               padding: const EdgeInsets.symmetric(
                                   horizontal: 6, vertical: 1),
-                              child: Text(
-                                  DirectLinkDevice.linkLabel(device.link)))),
-                      Text(
-                          '${device.os} · ${device.latency ?? '—'} ms · 丢包 ${device.loss ?? '—'}%'),
+                              child: Text(device.path.label))),
+                      Text([
+                        device.os,
+                        if (device.path.summary.isNotEmpty) device.path.summary
+                      ].join(' · ')),
                     ]),
                 trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                   IconButton(
                       tooltip: '打开 SSH',
-                      onPressed: ready
+                      onPressed: ready && device.path.usable
                           ? () => controller.run(
                               () => controller.api.openSsh(device.id),
                               failure: '无法启动 SSH，请检查本机客户端和对端服务。')

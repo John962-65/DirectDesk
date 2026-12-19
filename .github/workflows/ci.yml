@@ -188,6 +188,7 @@ jobs:
         run: |
           features=$(python ../../scripts/build_backend.py --print-features)
           cargo test --locked --release --lib --features "$features" -- directlink:: platform::gtk_sudo::
+          cargo test --locked --release --lib -p directlink-core -p directlink-bridge -p directlink-platform
       - name: Check installed Windows sidecars and PE imports
         if: runner.os == 'Windows'
         shell: pwsh
@@ -211,6 +212,7 @@ jobs:
           binary=$(jq -rs '[.[] | select(.reason=="compiler-artifact" and .target.name=="librustdesk" and .profile.test and .executable!=null) | .executable] | if length==1 then .[0] else error("ambiguous test binary") end' "$RUNNER_TEMP/directdesk-artifacts.jsonl")
           python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar
           python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --udp
+          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --routes
           python3 ../../scripts/service_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --accounts
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service

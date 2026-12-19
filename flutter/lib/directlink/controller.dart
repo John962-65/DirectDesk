@@ -157,6 +157,24 @@ class DirectLinkController extends ChangeNotifier {
   Future<bool> setControlled(bool enabled) =>
       run(() => api.setControlled(enabled));
   Future<bool> forceDisconnect() => run(api.forceDisconnect);
+  Future<bool> setSignaling(
+          DirectLinkAcceleration previous, String mode, List<String> seeds) =>
+      run(() async {
+        final current =
+            DirectLinkAcceleration.fromJson(await api.acceleration());
+        if (current.mode != previous.mode ||
+            !listEquals(current.relays, previous.relays)) {
+          throw StateError('Signaling changed while editing');
+        }
+        await api.setSignaling(mode, seeds, current.transport);
+        if (_disposed) return;
+        hideInvite();
+        diagnostics = null;
+        acceleration = null;
+        devices = [];
+        _sessionPeers.value = const {};
+      }, failure: '信令设置未应用，请检查节点地址和当前模式后重试。');
+
   Future<bool> setOption(String key, Object value) => run(() async {
         final current = await api.acceleration();
         await api.setAcceleration({...current['options'] as Json, key: value});

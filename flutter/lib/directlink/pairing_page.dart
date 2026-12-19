@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import 'controller.dart';
+import 'signaling.dart';
 
 class PairingPage extends StatefulWidget {
   final DirectLinkController controller;
@@ -48,7 +49,10 @@ class _PairingPageState extends State<PairingPage> {
             networkName: _networkName,
             relayUrls: _relayUrls,
             mode: _mode,
-            onModeChanged: (value) => setState(() => _mode = value),
+            onModeChanged: (value) => setState(() {
+              _relayUrls.clear();
+              _mode = value;
+            }),
             onCreate: _create,
             busy: controller.busy,
           ),
@@ -73,12 +77,8 @@ class _PairingPageState extends State<PairingPage> {
   Future<void> _create() async {
     final name = _networkName.text.trim();
 
-    final relays = _relayUrls.text
-        .split(RegExp(r'[\s,]+'))
-        .map((value) => value.trim())
-        .where((value) => value.isNotEmpty)
-        .toList(growable: false);
-    await controller.createNetwork(name, _mode, _mode == 'lan' ? [] : relays);
+    await controller.createNetwork(
+        name, _mode, signalingSeeds(_mode, _relayUrls.text));
   }
 
   Future<void> _join() async {
@@ -131,39 +131,8 @@ class _CreateCard extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 14),
-            DropdownButtonFormField<String>(
-              value: mode,
-              decoration: const InputDecoration(
-                labelText: '信令模式',
-                border: OutlineInputBorder(),
-              ),
-              items: const [
-                DropdownMenuItem(value: 'lan', child: Text('仅局域网')),
-                DropdownMenuItem(
-                  value: 'community',
-                  child: Text('社区公共打洞信令'),
-                ),
-                DropdownMenuItem(
-                  value: 'self-hosted',
-                  child: Text('自建 / 自营中继'),
-                ),
-              ],
-              onChanged: (value) {
-                if (value != null) onModeChanged(value);
-              },
-            ),
-            const SizedBox(height: 10),
-            Text(_modeDescription(mode)),
-            if (mode != 'lan') ...[
-              const SizedBox(height: 12),
-              TextField(
-                controller: relayUrls,
-                decoration: const InputDecoration(
-                  labelText: '信令节点地址（多个地址用空格分隔）',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-            ],
+            SignalingFields(
+                mode: mode, addresses: relayUrls, onModeChanged: onModeChanged),
             const SizedBox(height: 14),
             Align(
               alignment: Alignment.centerRight,
@@ -314,16 +283,5 @@ class _PairedCard extends StatelessWidget {
       ),
     );
     if (confirmed == true && await controller.leaveNetwork()) onLeave();
-  }
-}
-
-String _modeDescription(String mode) {
-  switch (mode) {
-    case 'community':
-      return '端到端加密仅使用公共信令撮合，客户端保持 private_mode=true、p2p_only=true。';
-    case 'self-hosted':
-      return '自建或自营中继支持弱网兜底，客户端使用 private_mode=true、p2p_only=false。';
-    default:
-      return '仅在局域网内发现设备，不使用中继服务器。';
   }
 }

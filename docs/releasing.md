@@ -26,6 +26,10 @@ Set both triplets to the same native target, including `x64-windows-static` on W
 
 The desktop builds enable `hwcodec` on all platforms and `vram` on Windows x64. Both peers negotiate the codec. On Linux the backend CI test runs TCP and UDP sessions without GPU devices. Run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --udp --nvidia` on a supported NVIDIA workstation to additionally require an H.264 or H.265 desktop frame. For a rendered session run `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --nvidia`. It checks the UDP P2P route on both sides of login, two different desktop frames and the negotiated codec in the quality monitor. These checks use a fresh local network namespace and Xvfb. Public NAT traversal has its own two-runner workflow.
 
+Run the fast packaging checks with `python3 scripts/test_build_helpers.py`. The staging step keeps its download outside the bundle, verifies both members before replacing the pair, and checks existing digests before reusing a cached pair.
+
+For an isolated route change test, run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --routes`. Three fixture processes share a loopback-only namespace. The test holds back automatic direct connections so it can check discovery in P2P-only mode, then authorizes a self-hosted relay. It opens one native password-authenticated session, adds a UDP link with 15 ms delay each way, and cuts that link to force relay fallback. At each stage the client requires a fresh RustDesk echo followed by an encoded video frame on the original stream. The printed times cover an application round trip and the interval from the probe to receipt of a frame. Public hole punching and interactive display latency require their own measurements.
+
 ## Linux from the integrated release bundle
 
 Ubuntu 22.04 x64 needs `dpkg-deb`, `mksquashfs`, `tar`, `curl` and Python 3.10+. The script downloads the pinned Type 2 runtime and verifies its digest. With the Flutter bundle built by `scripts/build_backend.py`, run:
