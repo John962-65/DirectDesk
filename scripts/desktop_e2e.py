@@ -20,7 +20,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
-from backend_e2e import Instance, release_check, wait
+from backend_e2e import Instance, enable_nvidia, release_check, wait
 
 HERE = Path(__file__).resolve()
 
@@ -147,6 +147,13 @@ class Screen:
             name = node.name or ""
             if name == text or (not exact and text in name):
                 return node
+
+    def hardware_codec(self):
+        # Flutter may expose multiple monitor rows as a single accessible name.
+        for node in self.nodes():
+            codec = re.search(r"\bH26[45]\b", node.name or "")
+            if codec:
+                return codec.group()
 
     def screenshot(self):
         from PIL import ImageGrab
@@ -278,7 +285,8 @@ def private(binary, bundle, managed):
         (app / "sidecar/easytier-cli").symlink_to(bins / "easytier-cli")
         wrapper = app / "sidecar/easytier-core"
         wrapper.write_text(
-            '#!/bin/sh\numask 077\nprintf "%s\\n" "$$" > "$FIXTURE_PID_FILE"\nexec "$FIXTURE_CORE" "$@"\n'
+            '#!/bin/sh\numask 077\nprintf "%s\\n" "$$" > "$FIXTURE_PID_FILE"\n'
+            'printf "%s\\n" "$4" > "$FIXTURE_PID_FILE.rpc"\nexec "$FIXTURE_CORE" "$@"\n'
         )
         wrapper.chmod(0o700)
         client_config = root / "client-config"
@@ -398,8 +406,18 @@ def private(binary, bundle, managed):
         copied_at = time.monotonic()
         print("PASS unpaired release UI, join, QR and sensitive clipboard", flush=True)
 
-        tcp = re.search(r'"tcp://0\.0\.0\.0:(\d+)"', profile.read_text())[1]
-        host.cli(bins, "connector", "add", f"tcp://127.0.0.1:{tcp}")
+        hardware = "DIRECTDESK_LAB_REQUIRE_HW" in os.environ
+        if hardware:
+            # The GUI's sidecar only accepts RPC on its own loopback endpoint.
+            rpc = (root / "client.pid.rpc").read_text().strip()
+            assert rpc.startswith("127.0.0.1:")
+            node_id = re.search(r'^node_id = "([a-f0-9-]+)"', profile.read_text(), re.M)[1]
+            endpoint = wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))
+            run([bins / "easytier-cli", "-p", rpc, "-i", node_id, "connector", "add", endpoint])
+            wait("UDP P2P before login", lambda: host.udp_p2p(bins))
+        else:
+            tcp = re.search(r'"tcp://0\.0\.0\.0:(\d+)"', profile.read_text())[1]
+            host.cli(bins, "connector", "add", f"tcp://127.0.0.1:{tcp}")
         screen.click("设备")
         screen.click("FixtureReceiver")
         # RustDesk keeps its first-use Direct IP warning before native password authentication.
@@ -428,6 +446,14 @@ def private(binary, bundle, managed):
         if not managed:
             for label in ("FPS", "Codec", "隧道延迟", "隧道丢包"):
                 screen.see(label)
+            if hardware:
+                codec = screen.wait(
+                    "negotiated H.264 or H.265",
+                    screen.hardware_codec,
+                    timeout=20,
+                )
+                assert host.udp_p2p(bins), "UDP P2P route lost during rendering"
+                print("PASS release client displayed UDP P2P frames using", codec, flush=True)
             print("PASS native quality monitor and live DirectLink metrics", flush=True)
         print(
             "PASS native password and two distinct captured frames in the original window",
@@ -514,7 +540,9 @@ def main():
     p.add_argument("test_binary", type=Path)
     p.add_argument("bundle", type=Path)
     p.add_argument("--isolated", action="store_true")
-    p.add_argument("--service", action="store_true", help="launch the release service and reopen the attached window")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--nvidia", action="store_true", help="verify rendered H.264/H.265 over UDP P2P on an NVIDIA workstation")
+    mode.add_argument("--service", action="store_true", help="launch the release service and reopen the attached window")
     args = p.parse_args()
     binary, bundle = args.test_binary.resolve(strict=True), args.bundle.resolve(
         strict=True
@@ -558,6 +586,8 @@ def main():
         "TOKIO_WORKER_THREADS",
         "2",
     ]
+    if args.nvidia:
+        enable_nvidia(cmd)
     if args.service:
         cmd += ["--uid", "0", "--gid", "0"]
     if os.environ.get("LD_LIBRARY_PATH"):

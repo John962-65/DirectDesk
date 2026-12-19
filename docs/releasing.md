@@ -24,7 +24,7 @@ python3 scripts/build_backend.py --print-features
 
 Set both triplets to the same native target, including `x64-windows-static` on Windows. The manifest builds FFmpeg as a host dependency. Linux x64 builds check the FFmpeg archive for H.264 and HEVC support via NVENC, NVDEC, AMF and VA-API before compiling the desktop. If VA-API is missing, check that pkg-config can find `libva` and `libva-drm` inside the vcpkg build environment and rebuild FFmpeg.
 
-The desktop builds enable `hwcodec` on all platforms and `vram` on Windows x64. Both peers negotiate the codec. On Linux the backend CI test runs TCP and UDP sessions without GPU devices. Run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --udp --nvidia` on a supported NVIDIA workstation to additionally require an H.264 or H.265 desktop frame. This uses a fresh local network namespace and Xvfb. Public NAT traversal has its own two-runner workflow.
+The desktop builds enable `hwcodec` on all platforms and `vram` on Windows x64. Both peers negotiate the codec. On Linux the backend CI test runs TCP and UDP sessions without GPU devices. Run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --udp --nvidia` on a supported NVIDIA workstation to additionally require an H.264 or H.265 desktop frame. For a rendered session run `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --nvidia`. It checks the UDP P2P route on both sides of login, two different desktop frames and the negotiated codec in the quality monitor. These checks use a fresh local network namespace and Xvfb. Public NAT traversal has its own two-runner workflow.
 
 ## Linux from the integrated release bundle
 

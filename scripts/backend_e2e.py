@@ -123,6 +123,28 @@ class Instance:
             raise RuntimeError("fixture CLI failed")
         return result.stdout
 
+    def udp_endpoint(self, bins):
+        try:
+            urls = json.loads(self.cli(bins, "node"))["listeners"]
+        except RuntimeError:
+            # The launcher records the new PID just before RPC starts.
+            return None
+        # IPv4 and IPv6 listeners use different ephemeral ports.
+        for url in urls:
+            if url.startswith("udp://0.0.0.0:"):
+                return f"udp://127.0.0.1:{urlsplit(url).port}"
+        return None
+
+    def remote_peers(self, bins):
+        return [p for p in json.loads(self.cli(bins, "peer")) if p["cost"].lower() != "local"]
+
+    def udp_p2p(self, bins):
+        peers = self.remote_peers(bins)
+        if len(peers) != 1:
+            return False
+        peer = peers[0]
+        return peer["cost"].lower() == "p2p" and peer["tunnel_proto"].lower() == "udp"
+
     def exit(self):
         self.call("fixture_exit")
         if self.child.wait(timeout=20):
@@ -155,29 +177,16 @@ def private_test(binary, bins, udp=False):
             node.uuid = re.search(r'^node_id = "([a-f0-9-]+)"', config, re.M)[1]
             node.listen = int(re.search(r'"tcp://0\.0\.0\.0:(\d+)"', config)[1])
 
-        def udp_port():
-            try:
-                urls = json.loads(host.cli(bins, "node"))["listeners"]
-            except RuntimeError:
-                # The launcher records the new PID just before RPC starts.
-                return None
-            # IPv4 and IPv6 listeners use different ephemeral ports.
-            return next((urlsplit(u).port for u in urls if u.startswith("udp://0.0.0.0:")), None)
-
-        def remote_peers(node):
-            return [p for p in json.loads(node.cli(bins, "peer")) if p["cost"].lower() != "local"]
-
         previous_udp = None
 
         def peers():
             nonlocal previous_udp
             endpoint = f"tcp://127.0.0.1:{host.listen}"
             if udp:
-                port = wait("IPv4 UDP listener", udp_port)
-                endpoint = f"udp://127.0.0.1:{port}"
+                endpoint = wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))
                 if previous_udp:
                     client.cli(bins, "connector", "remove", previous_udp)
-                    wait("old UDP route removed", lambda: not remote_peers(client))
+                    wait("old UDP route removed", lambda: not client.remote_peers(bins))
                 previous_udp = endpoint
             client.cli(bins, "connector", "add", endpoint)
             wait("authenticated peer", lambda: any(p["id"] == host.uuid for p in client.peers()))
@@ -185,14 +194,7 @@ def private_test(binary, bins, udp=False):
                 wait("bidirectional UDP P2P route", udp_route)
 
         def udp_route():
-            for node in (host, client):
-                remote = remote_peers(node)
-                if len(remote) != 1:
-                    return False
-                peer = remote[0]
-                if peer["cost"].lower() != "p2p" or peer["tunnel_proto"].lower() != "udp":
-                    return False
-            return True
+            return host.udp_p2p(bins) and client.udp_p2p(bins)
 
         def acl(tcp, udp):
             raw = json.loads(host.cli(bins, "whitelist", "show"))
@@ -301,6 +303,12 @@ def private_test(binary, bins, udp=False):
         print("PASS profile leave, runtime exit and owned child reaping", flush=True)
 
 
+def enable_nvidia(cmd):
+    for device in ["/dev/nvidiactl", "/dev/nvidia-uvm", *sorted(Path("/dev").glob("nvidia[0-9]*"))]:
+        cmd.extend(["--dev-bind", str(device), str(device)])
+    cmd.extend(["--setenv", "DIRECTDESK_LAB_REQUIRE_HW", "1"])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("test_binary", type=Path)
@@ -327,9 +335,7 @@ def main():
            "--setenv", "PATH", lab_path, "--setenv", "XDG_RUNTIME_DIR", "/tmp/session",
            "--setenv", "HOME", "/tmp/session"]
     if args.nvidia:
-        for device in ["/dev/nvidiactl", "/dev/nvidia-uvm", *sorted(Path("/dev").glob("nvidia[0-9]*"))]:
-            cmd.extend(["--dev-bind", str(device), str(device)])
-        cmd.extend(["--setenv", "DIRECTDESK_LAB_REQUIRE_HW", "1"])
+        enable_nvidia(cmd)
     if os.environ.get("LD_LIBRARY_PATH"):
         cmd.extend(["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]])
     cmd.extend(["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp",
