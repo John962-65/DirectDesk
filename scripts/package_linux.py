@@ -14,7 +14,8 @@ RUNTIME_URL = "https://github.com/AppImage/type2-runtime/releases/download/20251
 RUNTIME_SHA256 = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
 DEPENDS = ("init-system-helpers, libgtk-3-0t64 | libgtk-3-0, libxtst6, libxfixes3, "
            "libxdo3 | libxdo4, libxcb-randr0, libxcb-shm0, libxcb-shape0, libxcb-xfixes0, "
-           "libasound2t64 | libasound2, libpulse0, libxkbcommon0, libgl1, "
+           "libasound2t64 | libasound2, libpulse0, libxkbcommon0, libgl1, libdrm2, "
+           "libva2, libva-drm2, libva-x11-2, "
            "libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libayatana-appindicator3-1")
 
 

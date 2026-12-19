@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'acceleration_page.dart';
@@ -34,8 +35,9 @@ class _DirectLinkPageState extends State<DirectLinkPage>
   @override
   void initState() {
     super.initState();
-    controller = widget.controller ?? DirectLinkController();
-    ownsController = widget.controller == null;
+    final shared = widget.controller ?? context.read<DirectLinkController?>();
+    controller = shared ?? DirectLinkController();
+    ownsController = shared == null;
     controller.initialize();
   }
 

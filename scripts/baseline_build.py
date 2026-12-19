@@ -10,7 +10,7 @@ def run(*args, cwd=None, env=None):
     subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
-def main(src=None, stage=None):
+def main(src=None, stage=None, features="flutter"):
     src = src or Path(__file__).resolve().parents[1] / "upstream/rustdesk"
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=src, text=True).strip() != "244a2dc3e66453747902824b618f5a73dfd17d80":
         raise RuntimeError("RustDesk source differs from M0 release")
@@ -31,9 +31,9 @@ def main(src=None, stage=None):
     if target == "windows":
         # build.py builds this workspace member separately before it assembles the bundle.
         run("cargo", "build", "--locked", "--release", "-p", "dylib_virtual_display", cwd=src, env=cargo_env)
-    run("cargo", "build", "--locked", "--lib", "--release", "--features", "flutter", cwd=src, env=cargo_env)
+    run("cargo", "build", "--locked", "--lib", "--release", "--features", features, cwd=src, env=cargo_env)
     if target == "macos":
-        run("cargo", "build", "--locked", "--bin", "service", "--release", "--features", "flutter", cwd=src, env=cargo_env)
+        run("cargo", "build", "--locked", "--bin", "service", "--release", "--features", features, cwd=src, env=cargo_env)
         shutil.copy2(src / "target/release/liblibrustdesk.dylib", src / "target/release/librustdesk.dylib")
         cargo_env.update(FLUTTER_XCODE_ARCHS=platform.machine(), FLUTTER_XCODE_ONLY_ACTIVE_ARCH="YES")
     if target == "linux":

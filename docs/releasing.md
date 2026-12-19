@@ -12,6 +12,20 @@ python3 scripts/prepare_backend.py
 
 The integrated sources are in `build/rustdesk` and `build/directlink`. Generate FRB and build the native bundle with the tool versions, dependency setup and commands from `.github/workflows/ci.yml`. Set `DIRECTDESK_RELEASE_TAG` when building a tagged distribution to embed its display version. The Xcode and MSVC jobs run on their native architecture. Ordinary main pushes compile the anonymously cloned public core and run the history scanner. The release workflow reuses the desktop jobs and takes packaging inputs from the same checkout.
 
+## Hardware video and tunnel checks
+
+Use the full vcpkg history at the CI revision. RustDesk pins historical NVIDIA and AMD headers in its manifest. Install dependencies from the prepared tree, for example on Linux x64 with VA-API and DRM development packages available.
+
+```sh
+"$VCPKG_ROOT/vcpkg" install --x-manifest-root="$PWD/build/rustdesk" --x-install-root="$VCPKG_ROOT/installed" --triplet x64-linux --host-triplet x64-linux
+python3 scripts/build_backend.py
+python3 scripts/build_backend.py --print-features
+```
+
+Set both triplets to the same native target, including `x64-windows-static` on Windows. The manifest builds FFmpeg as a host dependency. Linux x64 builds check the FFmpeg archive for H.264 and HEVC support via NVENC, NVDEC, AMF and VA-API before compiling the desktop. If VA-API is missing, check that pkg-config can find `libva` and `libva-drm` inside the vcpkg build environment and rebuild FFmpeg.
+
+The desktop builds enable `hwcodec` on all platforms and `vram` on Windows x64. Both peers negotiate the codec. On Linux the backend CI test runs TCP and UDP sessions without GPU devices. Run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --udp --nvidia` on a supported NVIDIA workstation to additionally require an H.264 or H.265 desktop frame. This uses a fresh local network namespace and Xvfb. Public NAT traversal has its own two-runner workflow.
+
 ## Linux from the integrated release bundle
 
 Ubuntu 22.04 x64 needs `dpkg-deb`, `mksquashfs`, `tar`, `curl` and Python 3.10+. The script downloads the pinned Type 2 runtime and verifies its digest. With the Flutter bundle built by `scripts/build_backend.py`, run:

@@ -93,6 +93,8 @@ jobs:
           repository: microsoft/vcpkg
           ref: 9e593bb18ea69cc5095e012465dcd675a822ed0d
           path: vcpkg
+          # The manifest pins historical AMF and NVIDIA header port trees.
+          fetch-depth: 0
           persist-credentials: false
       - run: python scripts/prepare_backend.py
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -107,7 +109,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get -qq update
-          sudo apt-get install -yqq clang cmake ninja-build nasm bubblewrap xvfb xauth gnome-keyring dbus-x11 openbox xdotool xclip x11-xserver-utils at-spi2-core python3-pyatspi python3-pil libgl1-mesa-dri fonts-noto-cjk libclang-dev libgtk-3-dev libasound2-dev libpulse-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xtest0-dev libxdo-dev libxfixes-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev libva-dev libvdpau-dev libwayland-dev wayland-protocols
+          sudo apt-get install -yqq clang cmake ninja-build nasm bubblewrap xvfb xauth gnome-keyring dbus-x11 openbox xdotool xclip x11-xserver-utils at-spi2-core python3-pyatspi python3-pil libgl1-mesa-dri fonts-noto-cjk libclang-dev libgtk-3-dev libasound2-dev libpulse-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xtest0-dev libxdo-dev libxfixes-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev libva-dev libdrm-dev libvdpau-dev libwayland-dev wayland-protocols
       - name: macOS NASM 2.16.03
         if: runner.os == 'macOS' && runner.arch == 'X64'
         run: |
@@ -137,8 +139,8 @@ jobs:
         id: codecs
         with:
           path: vcpkg/installed
-          key: codecs-${{ matrix.os }}-${{ matrix.triplet }}-9e593bb-${{ hashFiles('build/rustdesk/res/vcpkg/**','build/rustdesk/vcpkg.json') }}
-      - name: Build software codec libraries
+          key: hwcodecs-${{ matrix.os }}-${{ matrix.triplet }}-9e593bb-${{ hashFiles('build/rustdesk/res/vcpkg/**','build/rustdesk/vcpkg.json') }}
+      - name: Build hardware and software codec libraries
         if: steps.codecs.outputs.cache-hit != 'true'
         shell: bash
         env:
@@ -149,7 +151,7 @@ jobs:
           else
             ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
           fi
-          vcpkg/vcpkg install --classic --overlay-ports="$PWD/build/rustdesk/res/vcpkg" --triplet "$TRIPLET" aom libyuv libvpx opus
+          vcpkg/vcpkg install --x-manifest-root="$PWD/build/rustdesk" --x-install-root="$PWD/vcpkg/installed" --triplet "$TRIPLET" --host-triplet "$TRIPLET"
       - name: Save compiled codec libraries
         if: steps.codecs.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
@@ -174,7 +176,10 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/build/rustdesk/target
           CARGO_PROFILE_RELEASE_LTO: 'false'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-        run: "cargo test --locked --release --lib --features flutter directlink::"
+        shell: bash
+        run: |
+          features=$(python ../../scripts/build_backend.py --print-features)
+          cargo test --locked --release --lib --features "$features" -- directlink:: platform::gtk_sudo::
       - name: Check installed Windows sidecars and PE imports
         if: runner.os == 'Windows'
         shell: pwsh
@@ -193,9 +198,11 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: 'false'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
         run: |
-          cargo test --locked --release --lib --features flutter --no-run --message-format=json > "$RUNNER_TEMP/directdesk-artifacts.jsonl"
+          features=$(python3 ../../scripts/build_backend.py --print-features)
+          cargo test --locked --release --lib --features "$features" --no-run --message-format=json > "$RUNNER_TEMP/directdesk-artifacts.jsonl"
           binary=$(jq -rs '[.[] | select(.reason=="compiler-artifact" and .target.name=="librustdesk" and .profile.test and .executable!=null) | .executable] | if length==1 then .[0] else error("ambiguous test binary") end' "$RUNNER_TEMP/directdesk-artifacts.jsonl")
           python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar
+          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --udp
           python3 ../../scripts/service_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --accounts
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service

@@ -7,11 +7,13 @@ import re
 from pathlib import Path
 import secrets
 import select
+import shutil
 import signal
 import socket
 import subprocess
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve()
 
@@ -134,7 +136,7 @@ def release_check(fd, timeout=10):
         raise RuntimeError("owned sidecar survived cleanup")
 
 
-def private_test(binary, bins):
+def private_test(binary, bins, udp=False):
     assert [name for _, name in socket.if_nameindex()] == ["lo"], "network namespace required"
     subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"], input=secrets.token_hex(32).encode(),
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
@@ -153,9 +155,44 @@ def private_test(binary, bins):
             node.uuid = re.search(r'^node_id = "([a-f0-9-]+)"', config, re.M)[1]
             node.listen = int(re.search(r'"tcp://0\.0\.0\.0:(\d+)"', config)[1])
 
+        def udp_port():
+            try:
+                urls = json.loads(host.cli(bins, "node"))["listeners"]
+            except RuntimeError:
+                # The launcher records the new PID just before RPC starts.
+                return None
+            # IPv4 and IPv6 listeners use different ephemeral ports.
+            return next((urlsplit(u).port for u in urls if u.startswith("udp://0.0.0.0:")), None)
+
+        def remote_peers(node):
+            return [p for p in json.loads(node.cli(bins, "peer")) if p["cost"].lower() != "local"]
+
+        previous_udp = None
+
         def peers():
-            client.cli(bins, "connector", "add", f"tcp://127.0.0.1:{host.listen}")
+            nonlocal previous_udp
+            endpoint = f"tcp://127.0.0.1:{host.listen}"
+            if udp:
+                port = wait("IPv4 UDP listener", udp_port)
+                endpoint = f"udp://127.0.0.1:{port}"
+                if previous_udp:
+                    client.cli(bins, "connector", "remove", previous_udp)
+                    wait("old UDP route removed", lambda: not remote_peers(client))
+                previous_udp = endpoint
+            client.cli(bins, "connector", "add", endpoint)
             wait("authenticated peer", lambda: any(p["id"] == host.uuid for p in client.peers()))
+            if udp:
+                wait("bidirectional UDP P2P route", udp_route)
+
+        def udp_route():
+            for node in (host, client):
+                remote = remote_peers(node)
+                if len(remote) != 1:
+                    return False
+                peer = remote[0]
+                if peer["cost"].lower() != "p2p" or peer["tunnel_proto"].lower() != "udp":
+                    return False
+            return True
 
         def acl(tcp, udp):
             raw = json.loads(host.cli(bins, "whitelist", "show"))
@@ -191,9 +228,19 @@ def private_test(binary, bins):
             host.call("set_controlled", enabled=True)
             acl(["21118"], ["21118"])
             assert client.call("fixture_handshake", peer=host.uuid)
+
+        def desktop_frame():
+            assert client.call("fixture_handshake", peer=host.uuid, password=host.call("fixture_password"))
+            if udp:
+                assert udp_route(), "desktop frame lost its UDP P2P path"
+
         handshake()
         print("PASS native FlutterSession -> Client::start -> RustDesk authentication challenge", flush=True)
-        assert client.call("fixture_handshake", peer=host.uuid, password=host.call("fixture_password"))
+        desktop_frame()
+        if udp:
+            print("PASS bidirectional EasyTier UDP P2P during RustDesk session", flush=True)
+        if "DIRECTDESK_LAB_REQUIRE_HW" in os.environ:
+            print("PASS H.264/H.265 hardware session", flush=True)
         print("PASS native password login, PeerInfo and encoded Xvfb desktop frame", flush=True)
         with socket.create_connection(("127.0.0.1", port), timeout=8) as established:
             assert established.recv(4096), "expected RustDesk challenge"
@@ -202,7 +249,16 @@ def private_test(binary, bins):
             until = time.monotonic() + 0.3
             while time.monotonic() < until and select.select([established], [], [], 0.15)[0]:
                 assert established.recv(65536), "revoke cut an established session"
+            old, _ = host.node()
+            old_fd = os.pidfd_open(old)
+            stack.callback(os.close, old_fd)
             host.call("force_disconnect")
+            release_check(old_fd)
+            # UDP has no FIN. Restore reachability to the replacement peer
+            # so the sender can observe the reset of the old forwarded stream.
+            if udp:
+                wait("new UDP sidecar", lambda: host.node()[0] != old)
+                peers()
             established.settimeout(8)
             try:
                 while established.recv(65536):
@@ -210,7 +266,8 @@ def private_test(binary, bins):
             except ConnectionResetError:
                 pass
         wait("restarted tunnel online", lambda: host.call("status")["runtime"]["phase"] == "online")
-        peers()
+        if not udp:
+            peers()
         assert client.call("fixture_port", peer=host.uuid) == port
         denied(port)
         client.call("release", peer=host.uuid, service="rustdesk")
@@ -219,7 +276,8 @@ def private_test(binary, bins):
         assert len(rules) == 1 and rules[0]["bind_addr"] == rules[0]["dst_addr"] == anchor
         assert client.call("fixture_port", peer=host.uuid) == port
         handshake()
-        print("PASS revoke, release-to-zero and stable native session reconnect", flush=True)
+        desktop_frame()
+        print("PASS revoke, release-to-zero and a new desktop frame on the same stable port", flush=True)
         old, _ = host.node()
         fd = os.pidfd_open(old)
         stack.callback(os.close, fd)
@@ -247,23 +305,38 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("test_binary", type=Path)
     parser.add_argument("bins", type=Path)
+    parser.add_argument("--udp", action="store_true", help="require UDP P2P before and after a desktop frame")
+    parser.add_argument("--nvidia", action="store_true", help="allow NVIDIA devices in the lab and require H.264/H.265")
     parser.add_argument("--isolated", action="store_true")
     args = parser.parse_args()
     if args.isolated:
-        private_test(args.test_binary, args.bins)
+        private_test(args.test_binary, args.bins, args.udp)
         return
     binary = args.test_binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise RuntimeError("provide the librustdesk test executable from this build")
     # Fresh user, PID, network, device and mount namespaces. No host D-Bus, GUI, /run or NIC.
+    # Local SDKs may provide Xvfb outside the host system PATH.
+    xvfb = shutil.which("xvfb-run")
+    if not xvfb:
+        raise RuntimeError("xvfb-run is required for the isolated desktop")
+    lab_path = os.pathsep.join(["/usr/bin", "/bin", str(Path(xvfb).resolve().parent)])
     cmd = ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/",
            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/tmp",
            "--dir", "/tmp/session", "--chdir", "/tmp/session", "--clearenv",
-           "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "XDG_RUNTIME_DIR", "/tmp/session",
+           "--setenv", "PATH", lab_path, "--setenv", "XDG_RUNTIME_DIR", "/tmp/session",
            "--setenv", "HOME", "/tmp/session"]
+    if args.nvidia:
+        for device in ["/dev/nvidiactl", "/dev/nvidia-uvm", *sorted(Path("/dev").glob("nvidia[0-9]*"))]:
+            cmd.extend(["--dev-bind", str(device), str(device)])
+        cmd.extend(["--setenv", "DIRECTDESK_LAB_REQUIRE_HW", "1"])
     if os.environ.get("LD_LIBRARY_PATH"):
         cmd.extend(["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]])
-    subprocess.run(cmd + ["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp", "python3", str(HERE), str(binary), str(args.bins.resolve()), "--isolated"], check=True)
+    cmd.extend(["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp",
+                "python3", str(HERE), str(binary), str(args.bins.resolve()), "--isolated"])
+    if args.udp:
+        cmd.append("--udp")
+    subprocess.run(cmd, check=True)
 
 
 if __name__ == "__main__":

@@ -3,11 +3,14 @@ import 'package:flutter_hbb/directlink/backend.dart';
 import 'package:flutter_hbb/directlink/controller.dart';
 import 'package:flutter_hbb/directlink/models.dart';
 import 'package:flutter_hbb/directlink/page.dart';
+import 'package:flutter_hbb/directlink/session_metrics.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 class FakeBackend extends DirectLinkBackend {
   bool paired = false, controlled = false;
+  List<Json> peers = [];
   bool trust = false;
   final pins = <String>{};
   @override
@@ -43,7 +46,7 @@ class FakeBackend extends DirectLinkBackend {
   Stream<Json> get events => const Stream.empty();
   @override
   Future<Json> status() async => {
-        'runtime': {'phase': paired ? 'online' : 'unpaired'},
+        'runtime': {'phase': paired ? 'online' : 'unpaired', 'peers': peers},
         'controlled': controlled
       };
   @override
@@ -140,6 +143,40 @@ class FakeBackend extends DirectLinkBackend {
 }
 
 void main() {
+  testWidgets('monitor tracks the selected tunnel peer and clears stale stats',
+      (tester) async {
+    final api = FakeBackend()..paired = true;
+    final controller = DirectLinkController(api: api);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: ChangeNotifierProvider.value(
+        value: controller,
+        child: SessionMetrics('directlink-b', (name, value) => Text(value)),
+      ),
+    ));
+    expect(find.text('链路未知'), findsOneWidget);
+    api.peers = [
+      {'device': 'a', 'link': 'lan', 'latency_ms': 2},
+      {'device': 'b', 'link': 'p2p', 'latency_ms': 13.5, 'loss_percent': 0.2},
+    ];
+    await controller.refresh();
+    await tester.pump();
+    expect(find.text('P2P 直连'), findsOneWidget);
+    expect(find.text('13.5 ms'), findsOneWidget);
+    expect(find.text('0.2%'), findsOneWidget);
+    api.peers = [
+      {'device': 'b', 'link': 'relay'}
+    ];
+    await controller.refresh();
+    await tester.pump();
+    expect(find.text('中继'), findsOneWidget);
+    expect(find.text('—'), findsNWidgets(2));
+    await controller.leaveNetwork();
+    await tester.pump();
+    expect(find.text('链路未知'), findsOneWidget);
+    expect(find.text('中继'), findsNothing);
+  });
+
   test('device metrics handle unavailable and percentage wire values', () {
     expect(DirectLinkDevice.metric('23%'), 23);
     for (final value in [null, 'N/A', 'NaN', -1]) {

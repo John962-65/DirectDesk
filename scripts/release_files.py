@@ -39,7 +39,8 @@ def licenses():
         "sidecar-pins.json": ROOT / "vendor/easytier/pins.json",
     }
     for name in ("Flutter-BSD.txt", "WiX-MS-RL.txt", "AppImage-runtime-MIT.txt", "aom.txt",
-                 "libvpx.txt", "libyuv.txt", "opus.txt"):
+                 "libvpx.txt", "libyuv.txt", "opus.txt", "FFmpeg-LGPL-2.1.txt",
+                 "FFmpeg-GPL-2.0.txt", "amd-amf.txt", "ffnvcodec.txt", "mfx-dispatch.txt"):
         sources[name] = PACKAGING / "licenses" / name
     return sources
 

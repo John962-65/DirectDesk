@@ -29,6 +29,8 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 3. 在被控设备上打开「允许被 DirectLink 同网控制」，在主控端点击在线设备卡片。首次连接使用原生 RustDesk 密码或本机确认。关闭受控开关会拒绝新连接，「强制断开」可终止已有会话。
 4. 在「网络诊断」查看网关、Wi-Fi、代理、中继与隧道状态并导出脱敏报告。「退出并切换网络」会删除当前 DirectLink 配置和对应凭据。
 
+在远程桌面工具栏打开「显示质量监测」，查看 DirectLink 链路、隧道延迟和丢包，以及会话帧率、目标码率和编码格式。两端会根据可用硬件协商编码格式。隧道延迟只反映网络传输，操作响应还受采集、编解码和显示影响。
+
 | 连接模式 | 信令与数据路径 |
 | --- | --- |
 | 仅局域网 | 无需服务器或种子。两端需要可直接互访的网络。 |
@@ -49,5 +51,7 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 **Pair and connect.** On the first device, open the DirectLink pairing page and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control on the destination, then select its card on the controller. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
 
 ## Source and releases
+
+Enable **Show quality monitor** in the remote desktop toolbar to see the DirectLink path, tunnel latency and loss alongside session FPS, target bitrate and negotiated codec. Hardware acceleration depends on both endpoints and their drivers.
 
 The source button in the DirectLink sidebar opens the release build's Git revision. Clone that revision recursively to obtain the RustDesk and DirectLink sources and apply the checked-in overlays. Rust 1.89.0 and the Cargo lockfile are shared across the desktop targets. The native jobs generate FRB with Flutter 3.22.3 and build the desktop bundle with Flutter 3.24.5. [Build and release steps](docs/releasing.md) · [Integration decisions](docs/ADR-003-directdesk-m2-embedded-runtime.md) · [Project plan](docs/directdesk_route1_plan.md) · [AGPL-3.0](LICENSE)

@@ -14,6 +14,14 @@ class DirectLinkDevice {
         latency = metric(device['latency']),
         loss = metric(device['loss']);
 
+  static String linkLabel(String? link) =>
+      const {
+        'lan': '局域网',
+        'p2p': 'P2P 直连',
+        'relay': '中继',
+      }[link] ??
+      '链路未知';
+
   static double? metric(Object? value) {
     final n = double.tryParse(
         value.toString().replaceFirst(RegExp(r'%$'), '').trim());

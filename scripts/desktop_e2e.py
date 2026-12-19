@@ -283,6 +283,10 @@ def private(binary, bundle, managed):
         wrapper.chmod(0o700)
         client_config = root / "client-config"
         fake_mihomo(stack, client_config)
+        if not managed:
+            defaults = client_config / "directdesk" / "DirectDesk_default.toml"
+            defaults.parent.mkdir(exist_ok=True)
+            defaults.write_text('[options]\nshow_quality_monitor = "Y"\n')
         downloads = Path.home() / "Downloads"
         downloads.mkdir(exist_ok=True)
         (client_config / "user-dirs.dirs").write_text(
@@ -421,6 +425,10 @@ def private(binary, bundle, managed):
         run(["xsetroot", "-display", remote_display, "-solid", "#26c888"])
         screen.wait("second remote frame on client", lambda: frame(FRAME_COLORS[1]), timeout=90)
         assert windows() == [win], "native session opened an extra window"
+        if not managed:
+            for label in ("FPS", "Codec", "隧道延迟", "隧道丢包"):
+                screen.see(label)
+            print("PASS native quality monitor and live DirectLink metrics", flush=True)
         print(
             "PASS native password and two distinct captured frames in the original window",
             flush=True,

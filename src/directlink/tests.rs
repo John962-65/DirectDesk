@@ -130,6 +130,12 @@ mod isolated {
                                 },
                                 Some(message::Union::VideoFrame(frame)) if authorized => {
                                     use video_frame::Union::*;
+                                    if require_hwcodec() {
+                                        ensure!(
+                                            matches!(&frame.union, Some(H264s(_) | H265s(_))),
+                                            "expected hardware H.264 or H.265"
+                                        );
+                                    }
                                     if let Some(Vp8s(v) | Vp9s(v) | Av1s(v) | H264s(v) | H265s(v)) =
                                         frame.union
                                     {
@@ -175,10 +181,21 @@ mod isolated {
         Ok(())
     }
 
+    fn require_hwcodec() -> bool {
+        std::env::var_os("DIRECTDESK_LAB_REQUIRE_HW").is_some()
+    }
+
     #[test]
     #[ignore = "launched twice by scripts/backend_e2e.py inside its private namespaces"]
     fn instance() -> ResultType<()> {
         let dir = PathBuf::from(std::env::var_os("DIRECTDESK_LAB").context("missing private lab")?);
+        if require_hwcodec() {
+            #[cfg(not(feature = "hwcodec"))]
+            bail!("test binary was built without hwcodec");
+            // The fixture has no normal RustDesk IPC server to run codec discovery.
+            #[cfg(feature = "hwcodec")]
+            scrap::hwcodec::HwCodecConfig::set(scrap::hwcodec::check_available_hwcodec());
+        }
         let profile = dir.join("profile");
         let role = std::env::var("DIRECTDESK_LAB_ROLE").unwrap_or_default();
         match role.as_str() {

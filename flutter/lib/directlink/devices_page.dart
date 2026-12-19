@@ -136,12 +136,8 @@ class DevicesPage extends StatelessWidget {
                           child: Padding(
                               padding: const EdgeInsets.symmetric(
                                   horizontal: 6, vertical: 1),
-                              child: Text(const {
-                                    'lan': '局域网',
-                                    'p2p': 'P2P 直连',
-                                    'relay': '中继'
-                                  }[device.link] ??
-                                  '链路未知'))),
+                              child: Text(
+                                  DirectLinkDevice.linkLabel(device.link)))),
                       Text(
                           '${device.os} · ${device.latency ?? '—'} ms · 丢包 ${device.loss ?? '—'}%'),
                     ]),

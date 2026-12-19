@@ -18,11 +18,30 @@ index 17dc0fc..83c6cc1 100644
        debugPrint("Start closing RustDesk...");
        await windowManager.setPreventClose(false);
        await windowManager.close();
+diff --git a/flutter/lib/common/widgets/overlay.dart b/flutter/lib/common/widgets/overlay.dart
+--- a/flutter/lib/common/widgets/overlay.dart
++++ b/flutter/lib/common/widgets/overlay.dart
+@@ -7,6 +7,7 @@
+ import 'package:provider/provider.dart';
+ 
+ import '../../consts.dart';
++import '../../directlink/session_metrics.dart';
+ import '../../desktop/widgets/tabbar_widget.dart';
+ import '../../models/chat_model.dart';
+ import '../../models/model.dart';
+@@ -594,6 +595,8 @@
+                   child: Column(
+                     crossAxisAlignment: CrossAxisAlignment.start,
+                     children: [
++                      if (qualityMonitorModel.parent.target?.id.startsWith('directlink-') == true)
++                        SessionMetrics(qualityMonitorModel.parent.target!.id, _row),
+                       _row("Speed", qualityMonitorModel.data.speed ?? '-'),
+                       _row("FPS", qualityMonitorModel.data.fps ?? '-'),
+                       // let delay be 0 if fps is 0
 diff --git a/flutter/lib/desktop/pages/desktop_tab_page.dart b/flutter/lib/desktop/pages/desktop_tab_page.dart
-index 6440e55..341600f 100644
 --- a/flutter/lib/desktop/pages/desktop_tab_page.dart
 +++ b/flutter/lib/desktop/pages/desktop_tab_page.dart
-@@ -11,6 +11,7 @@ import 'package:window_manager/window_manager.dart';
+@@ -11,6 +11,7 @@
  // import 'package:flutter/services.dart';
  
  import '../../common/shared_state.dart';
@@ -30,7 +49,7 @@ index 6440e55..341600f 100644
  
  class DesktopTabPage extends StatefulWidget {
    const DesktopTabPage({Key? key}) : super(key: key);
-@@ -63,6 +64,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
+@@ -63,6 +64,7 @@
          }
        };
      }
@@ -38,6 +57,24 @@ index 6440e55..341600f 100644
    }
  
    @override
+@@ -91,7 +93,7 @@
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final tabWidget = Container(
++    final tabWidget = directLinkScope(Container(
+         child: Scaffold(
+             backgroundColor: Theme.of(context).colorScheme.background,
+             body: DesktopTab(
+@@ -105,7 +107,7 @@
+                   isClose: false,
+                 ),
+               ),
+-            )));
++            ))));
+     return isMacOS || kUseCompatibleUiMode
+         ? tabWidget
+         : Obx(
 diff --git a/flutter/lib/web/bridge.dart b/flutter/lib/web/bridge.dart
 index 02b4b5b..6635b87 100644
 --- a/flutter/lib/web/bridge.dart
@@ -343,6 +380,85 @@ index f6e48a1..3fc2d4c 100644
  mod client;
  mod lan;
  #[cfg(not(any(target_os = "ios")))]
+diff --git a/src/platform/gtk_sudo.rs b/src/platform/gtk_sudo.rs
+--- a/src/platform/gtk_sudo.rs
++++ b/src/platform/gtk_sudo.rs
+@@ -2,7 +2,7 @@
+ // Sometimes reboot is needed to refresh sudoers.
+ 
+ use crate::lang::translate;
+-use base::platform::linux::CMD_SH;
++use base::platform::linux::{shell_quote, CMD_SH};
+ use gtk::{glib, prelude::*};
+ use hbb_common::{
+     anyhow::{bail, Error},
+@@ -476,17 +476,7 @@
+     params.push(CMD_SH.to_string());
+     params.push("-c".to_string());
+ 
+-    let command = args
+-        .iter()
+-        .map(|s| {
+-            if su_user.is_some() {
+-                s.to_string()
+-            } else {
+-                quote_shell_arg(s, true)
+-            }
+-        })
+-        .collect::<Vec<String>>()
+-        .join(" ");
++    let command = shell_command(&args);
+     let mut command = if bsd {
+         let lc = match std::env::var("LC_ALL") {
+             Ok(lc_all) => {
+@@ -507,7 +497,7 @@
+         command.to_string()
+     };
+     if su_user.is_some() {
+-        command = format!("'{}'", quote_shell_arg(&command, false));
++        command = shell_quote(&command);
+     }
+     params.push(command);
+     std::env::set_var("LC_ALL", "C");
+@@ -760,17 +750,24 @@
+     std::process::exit(exit_code);
+ }
+ 
+-fn quote_shell_arg(arg: &str, add_splash_if_match: bool) -> String {
+-    let mut rv = arg.to_string();
+-    let re = hbb_common::regex::Regex::new("(\\s|[][!\"#$&'()*,;<=>?\\^`{}|~])");
+-    let Ok(re) = re else {
+-        return rv;
+-    };
+-    if re.is_match(arg) {
+-        rv = rv.replace("'", "'\\''");
+-        if add_splash_if_match {
+-            rv = format!("'{}'", rv);
+-        }
+-    }
+-    rv
+-}
++fn shell_command(args: &[String]) -> String {
++    match args {
++        // run_cmds_privileged passes one complete script with paths already quoted.
++        [script] => script.clone(),
++        _ => args
++            .iter()
++            .map(|arg| shell_quote(arg))
++            .collect::<Vec<_>>()
++            .join(" "),
++    }
++}
++
++#[test]
++fn service_command_preserves_scripts_and_quotes_arguments() {
++    let script = "echo 'Direct Desk'".to_owned();
++    assert_eq!(shell_command(std::slice::from_ref(&script)), script);
++    assert_eq!(
++        shell_command(&["echo".into(), "desk's display".into(), "".into()]),
++        r"'echo' 'desk'\''s display' ''"
++    );
++}
 diff --git a/src/platform/linux.rs b/src/platform/linux.rs
 index 0ac43fd..16ce6d2 100644
 --- a/src/platform/linux.rs

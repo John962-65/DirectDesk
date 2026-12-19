@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:provider/provider.dart';
 
 import '../common/shared_state.dart';
 import '../common/widgets/dialog.dart';
@@ -9,7 +10,11 @@ import '../desktop/widgets/tabbar_widget.dart';
 import '../models/model.dart';
 import '../models/platform_model.dart';
 import '../models/state_model.dart';
+import 'controller.dart';
 import 'page.dart';
+
+Widget directLinkScope(Widget child) =>
+    ChangeNotifierProvider(create: (_) => DirectLinkController(), child: child);
 
 void installDirectLinkTab(DesktopTabController tabs) {
   const home = 'DirectLink';

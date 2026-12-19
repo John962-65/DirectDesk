@@ -12,6 +12,9 @@ class DirectLinkController extends ChangeNotifier {
 
   DirectLinkSection section = DirectLinkSection.devices;
   List<DirectLinkDevice> devices = [];
+  // The quality monitor shares the main window's single native event stream.
+  final _sessionPeers = ValueNotifier<Map<String, Json>>(const {});
+  ValueListenable<Map<String, Json>> get sessionPeers => _sessionPeers;
   DirectLinkStatus status = const DirectLinkStatus('loading', false);
   DirectLinkAcceleration? acceleration;
   Json? diagnostics;
@@ -38,6 +41,13 @@ class DirectLinkController extends ChangeNotifier {
         status.controlled != next.controlled ||
         status.managed != next.managed;
     status = next;
+    final peers = value['runtime']['peers'] as List?;
+    _sessionPeers.value = next.online && peers != null
+        ? {
+            for (final peer in peers.whereType<Json>())
+              'directlink-${peer['device']}': peer,
+          }
+        : const {};
     if (!next.online) devices = [];
     if (next.phase == 'unpaired' && changed) _clearNetwork();
     if (changed) notifyListeners();
@@ -45,6 +55,7 @@ class DirectLinkController extends ChangeNotifier {
 
   void _clearNetwork() {
     _hide?.cancel();
+    _sessionPeers.value = const {};
     pairingCode = null;
     acceleration = null;
     diagnostics = null;
@@ -82,6 +93,7 @@ class DirectLinkController extends ChangeNotifier {
       }
     } catch (_) {
       if (current()) {
+        _sessionPeers.value = const {};
         devices = [];
         acceleration = null;
         trustLoaded = false;
@@ -137,6 +149,7 @@ class DirectLinkController extends ChangeNotifier {
       run(() => api.pairJoin(code), failure: '加入失败，请检查配对码及系统凭据库。');
   Future<bool> leaveNetwork() => run(() async {
         await api.leaveNetwork();
+        if (_disposed) return;
         _clearNetwork();
         status = const DirectLinkStatus('unpaired', false);
       });
@@ -173,6 +186,7 @@ class DirectLinkController extends ChangeNotifier {
     _events?.cancel();
     _poll?.cancel();
     _clearNetwork();
+    _sessionPeers.dispose();
     super.dispose();
   }
 }
