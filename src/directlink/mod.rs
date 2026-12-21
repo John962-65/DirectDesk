@@ -144,14 +144,11 @@ impl Backend {
         Ok(self.home.join("config.toml").try_exists()?)
     }
     async fn start(&mut self) -> ResultType<()> {
-        let desired = Profile::load(&self.home)?
-            .services
-            .get(SERVICE)
-            .is_some_and(|v| v.enabled);
+        let service = listener::service(&self.home)?;
+        let desired = service.enabled;
         if self.managed && desired && self.listener.is_none() {
             // Reserve both sockets before the sidecar can apply the persisted ACL.
-            match listener::Listener::bind(listener::port(&Profile::load(&self.home)?)?, true).await
-            {
+            match listener::Listener::bind(service.port, true).await {
                 Ok(l) => self.listener = Some(l),
                 Err(e) => {
                     self.net.set_service_exposed(SERVICE.into(), false).await?;
@@ -171,13 +168,8 @@ impl Backend {
     }
     async fn controlled(&mut self, enabled: bool) -> ResultType<()> {
         if enabled && self.listener.is_none() {
-            self.listener = Some(
-                listener::Listener::bind(
-                    listener::port(&Profile::load(&self.home)?)?,
-                    self.managed,
-                )
-                .await?,
-            );
+            let service = listener::service(&self.home)?;
+            self.listener = Some(listener::Listener::bind(service.port, self.managed).await?);
         }
         if let Some(listener) = &self.listener {
             listener.allow(false);

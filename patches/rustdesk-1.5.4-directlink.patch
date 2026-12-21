@@ -38,6 +38,24 @@ diff --git a/flutter/lib/common/widgets/overlay.dart b/flutter/lib/common/widget
                        _row("Speed", qualityMonitorModel.data.speed ?? '-'),
                        _row("FPS", qualityMonitorModel.data.fps ?? '-'),
                        // let delay be 0 if fps is 0
+diff --git a/flutter/lib/desktop/pages/desktop_setting_page.dart b/flutter/lib/desktop/pages/desktop_setting_page.dart
+--- a/flutter/lib/desktop/pages/desktop_setting_page.dart
++++ b/flutter/lib/desktop/pages/desktop_setting_page.dart
+@@ -1463,9 +1463,11 @@
+     bool enabled = !locked;
+     return _Card(title: 'Security', children: [
+       shareRdp(context, enabled),
+-      _OptionCheckBox(context, 'Deny LAN discovery', 'enable-lan-discovery',
+-          reverse: true, enabled: enabled),
+-      ...directIp(context),
++      if (!isDesktop) ...[
++        _OptionCheckBox(context, 'Deny LAN discovery', 'enable-lan-discovery',
++            reverse: true, enabled: enabled),
++        ...directIp(context),
++      ],
+       whitelist(),
+       idWhitelist(),
+       ...autoDisconnect(context),
 diff --git a/flutter/lib/desktop/pages/desktop_tab_page.dart b/flutter/lib/desktop/pages/desktop_tab_page.dart
 --- a/flutter/lib/desktop/pages/desktop_tab_page.dart
 +++ b/flutter/lib/desktop/pages/desktop_tab_page.dart
@@ -75,6 +93,18 @@ diff --git a/flutter/lib/desktop/pages/desktop_tab_page.dart b/flutter/lib/deskt
      return isMacOS || kUseCompatibleUiMode
          ? tabWidget
          : Obx(
+diff --git a/flutter/lib/models/peer_tab_model.dart b/flutter/lib/models/peer_tab_model.dart
+--- a/flutter/lib/models/peer_tab_model.dart
++++ b/flutter/lib/models/peer_tab_model.dart
+@@ -40,7 +40,7 @@
+   List<bool> isEnabled = List.from([
+     true,
+     true,
+-    !isWeb && bind.mainGetLocalOption(key: "disable-discovery-panel") != "Y",
++    !isDesktop && !isWeb && bind.mainGetLocalOption(key: "disable-discovery-panel") != "Y",
+     !(bind.isDisableAb() || bind.isDisableAccount()),
+     !(bind.isDisableGroupPanel() || bind.isDisableAccount()),
+   ]);
 diff --git a/flutter/lib/web/bridge.dart b/flutter/lib/web/bridge.dart
 index 02b4b5b..6635b87 100644
 --- a/flutter/lib/web/bridge.dart
@@ -367,6 +397,19 @@ index b98729c..5ec747a 100644
  #[cfg(test)]
  #[path = "windows_tests.rs"]
  mod tests;
+diff --git a/src/lan.rs b/src/lan.rs
+--- a/src/lan.rs
++++ b/src/lan.rs
+@@ -75,6 +75,9 @@
+ 
+ #[tokio::main(flavor = "current_thread")]
+ pub async fn discover() -> ResultType<()> {
++    if cfg!(all(feature = "flutter", not(any(target_os = "android", target_os = "ios")))) {
++        return Ok(());
++    }
+     let sockets = send_query()?;
+     let rx = spawn_wait_responses(sockets);
+     handle_received_peers(rx).await?;
 diff --git a/src/lib.rs b/src/lib.rs
 index f6e48a1..3fc2d4c 100644
 --- a/src/lib.rs
@@ -554,6 +597,32 @@ index ade1629..960c3f1 100644
      let mut token_user_size = 0u32;
      let get_info_result = WinGetTokenInformation(token, TokenUser, None, 0, &mut token_user_size);
      match get_info_result {
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -329,14 +329,17 @@
+         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
+             crate::test_rendezvous_server();
+         }
+-        let server_cloned = server.clone();
+-        tokio::spawn(async move {
+-            direct_server(server_cloned).await;
+-        });
++        // DirectDesk owns its loopback listener and authenticated LAN discovery.
++        if !cfg!(all(feature = "flutter", not(target_os = "android"))) {
++            let server_cloned = server.clone();
++            tokio::spawn(async move {
++                direct_server(server_cloned).await;
++            });
++        }
+         #[cfg(target_os = "android")]
+         let start_lan_listening = true;
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-        let start_lan_listening = crate::platform::is_installed();
++        let start_lan_listening = !cfg!(feature = "flutter") && crate::platform::is_installed();
+         if start_lan_listening {
+             std::thread::spawn(move || {
+                 allow_err!(super::lan::start_listening());
 diff --git a/src/server/connection.rs b/src/server/connection.rs
 index f830852..a671cea 100644
 --- a/src/server/connection.rs

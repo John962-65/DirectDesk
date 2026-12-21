@@ -20,7 +20,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
-from backend_e2e import Instance, enable_nvidia, release_check, wait
+from backend_e2e import Instance, enable_nvidia, release_check, reserve_rustdesk_ports, wait
 
 HERE = Path(__file__).resolve()
 
@@ -282,7 +282,8 @@ def private(binary, bundle, managed):
         stack.callback(os.close, hostfd)
 
         # A copy of the exact runner resolves the bundle relative to its real path.
-        app = root / "bundle"
+        # Exercise the installed Linux agent's LAN listener policy in a private mount.
+        app = Path("/usr/local/directdesk") if managed else root / "bundle"
         app.mkdir()
         shutil.copy2(bundle / "rustdesk", app / "rustdesk")
         for part in ["lib", "data"]:
@@ -322,8 +323,14 @@ def private(binary, bundle, managed):
 
         pyatspi.Registry.getDesktop(0)
         if managed:
+            stale = client_config / "directdesk" / "DirectDesk2.toml"
+            stale.parent.mkdir(exist_ok=True)
+            stale.write_text('[options]\ndirect-server = "Y"\ndirect-access-port = "21118"\n')
             service = background(stack, [app / "rustdesk", "--service"], env)
-            wait("protected service listener", lambda: any(Path("/tmp").glob("*-service/ipc_service")))
+            wait("protected service listener", lambda: Path("/tmp/DirectDesk-service/ipc_service").is_socket())
+            # The sandbox has no logind seat to launch the display agent.
+            agent = background(stack, [app / "rustdesk", "--server"], env)
+            wait("display agent IPC", lambda: Path("/tmp/DirectDesk-0/ipc").is_socket())
         client = background(stack, [app / "rustdesk"], env)
         screen = Screen(client)
 
@@ -349,6 +356,9 @@ def private(binary, bundle, managed):
         screen.see("尚未加入私有网络")
         if managed:
             screen.see("后台服务托管")
+            assert agent.poll() is None
+            reserve_rustdesk_ports(stack)
+            print("PASS installed agent leaves both standalone RustDesk ports free", flush=True)
         screen.click("前往配对")
         run(["xdotool", "windowactivate", "--sync", win])
         screen.click("粘贴配对码")
@@ -604,7 +614,7 @@ def main():
     if args.nvidia:
         enable_nvidia(cmd)
     if args.service:
-        cmd += ["--uid", "0", "--gid", "0"]
+        cmd += ["--uid", "0", "--gid", "0", "--tmpfs", "/usr/local"]
     if os.environ.get("LD_LIBRARY_PATH"):
         cmd += ["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]]
     subprocess.run(

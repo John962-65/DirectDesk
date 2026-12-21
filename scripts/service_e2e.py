@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 
-from backend_e2e import Instance, release_check, wait
+from backend_e2e import Instance, release_check, reserve_rustdesk_ports, wait
 
 
 def controller(stack, config):
@@ -92,8 +92,20 @@ def private(binary, bins, accounts):
         def login(mode, **extra):
             assert client.call("fixture_handshake", peer=host.uuid, mode=mode, **extra)
 
-        peers()
+        # Restore an old, already paired and controlled machine with RustDesk running.
         gui.call("set_controlled", enabled=True)
+        previous = host.dir / "profile/config.toml"
+        current = previous.read_text()
+        gui.call("stop")
+        setting = "[services.rustdesk]\nport = 21128"
+        assert setting in current
+        previous.write_text(current.replace(setting, "[services.rustdesk]\nport = 21118"))
+        reserve_rustdesk_ports(stack)
+        gui.call("start")
+        wait("migrated service online", lambda: host.call("status")["runtime"]["phase"] == "online")
+        assert setting in previous.read_text()
+        assert gui.call("status")["controlled"]
+        peers()
         port = client.call("fixture_port", peer=host.uuid)
         child_pid, _ = host.node()
         fd = os.pidfd_open(child_pid)
@@ -141,7 +153,7 @@ def private(binary, bins, accounts):
         peers()
         assert client.call("fixture_port", peer=host.uuid) == port
         acl = json.loads(host.cli(bins, "whitelist", "show"))
-        assert acl["tcp_ports"] == ["21118"] == acl["udp_ports"]
+        assert acl["tcp_ports"] == ["21128"] == acl["udp_ports"]
         rules = json.loads(host.cli(bins, "port-forward", "list"))["cfgs"]
         assert any(r["bind_addr"]["port"] == 0 and r["dst_addr"] == r["bind_addr"] for r in rules)
         pid, _ = host.node()
@@ -180,7 +192,7 @@ def private(binary, bins, accounts):
         peers()
         assert client.call("fixture_port", peer=host.uuid) == port
         acl = json.loads(host.cli(bins, "whitelist", "show"))
-        assert acl["tcp_ports"] == ["21118"] == acl["udp_ports"]
+        assert acl["tcp_ports"] == ["21128"] == acl["udp_ports"]
         rules = json.loads(host.cli(bins, "port-forward", "list"))["cfgs"]
         assert any(r["bind_addr"]["port"] == 0 and r["dst_addr"] == r["bind_addr"] for r in rules)
         login("frame", password=agent.call("fixture_password"))

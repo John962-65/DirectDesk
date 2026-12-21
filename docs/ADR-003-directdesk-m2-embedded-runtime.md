@@ -20,7 +20,19 @@ sharing the same network profile.
 
 The controlled listener is a loopback-only TCP listener paired with a UDP port
 reservation. The service is disabled in the DirectLink ACL until the listener is
-ready. Revocation closes admission, writes and reads back the ACL, then releases the sockets. Enabling requires an available port and the legacy wildcard direct-server switch to be off. A conflict leaves the user’s settings intact and reports an error.
+ready. Revocation closes admission, writes and reads back the ACL, then releases the sockets. Both sockets must be available before the ACL can open.
+
+DirectDesk reserves TCP and UDP 21128 on loopback. Before starting the Sidecar,
+the desktop owner migrates the RustDesk service entry from the shared core's
+21118 default under the profile lock. The controller also uses this entry for
+its forwarding destination, so both endpoints need the upgrade. Stable local
+ports stay keyed by device and service. A failed connection ends at the
+configured port, keeping standalone RustDesk outside the retry path.
+
+Desktop builds skip the native wildcard Direct IP listener and RustDesk LAN
+broadcasts, including when a legacy option is present. Authenticated discovery
+uses DirectLink's UDP 41109. Standalone RustDesk can bind its own TCP 21118
+and UDP 21119 before or after DirectDesk starts.
 
 Windows packages stage the M0 Zero-TUN EasyTier pair and verify both executable
 digests before installation. The PE import audit remains a release check, so the

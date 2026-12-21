@@ -319,7 +319,17 @@ def private_test(binary, bins, udp=False, routes=False, nat=False):
         print("PASS profile leave, runtime exit and owned child reaping", flush=True)
 
 
+def reserve_rustdesk_ports(stack):
+    rustdesk = stack.enter_context(socket.socket())
+    rustdesk.bind(("0.0.0.0", 21118))
+    rustdesk.listen()
+    discovery = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+    discovery.bind(("0.0.0.0", 21119))
+    return rustdesk
+
+
 def direct_session(host, client, stack, bins, udp):
+    rustdesk = reserve_rustdesk_ports(stack)
     previous_udp = None
 
     def peers():
@@ -347,7 +357,7 @@ def direct_session(host, client, stack, bins, udp):
         # A reachable canary stands on the actual destination. No bytes may reach it.
         with socket.socket() as canary:
             canary.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            canary.bind(("127.0.0.1", 21118))
+            canary.bind(("127.0.0.1", 21128))
             canary.listen()
             with socket.create_connection(("127.0.0.1", port), timeout=4) as test:
                 test.sendall(b"acl")
@@ -360,7 +370,7 @@ def direct_session(host, client, stack, bins, udp):
     print("PASS pair, authenticated route and default zero ACL", flush=True)
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
-        busy.bind(("127.0.0.1", 21118))
+        busy.bind(("127.0.0.1", 21128))
         try:
             host.call("set_controlled", enabled=True)
         except ValueError:
@@ -371,7 +381,7 @@ def direct_session(host, client, stack, bins, udp):
 
     def handshake():
         host.call("set_controlled", enabled=True)
-        acl(["21118"], ["21118"])
+        acl(["21128"], ["21128"])
         assert client.call("fixture_handshake", peer=host.uuid)
 
     def desktop_frame():
@@ -432,7 +442,8 @@ def direct_session(host, client, stack, bins, udp):
     wait("recovered runtime", lambda: host.call("status")["runtime"]["phase"] == "online")
     peers()
     assert client.call("fixture_handshake", peer=host.uuid)
-    print("PASS owned sidecar crash recovery and protocol reconnect", flush=True)
+    assert not select.select([rustdesk], [], [], 0)[0], "forward reached standalone RustDesk"
+    print("PASS owned sidecar crash recovery and protocol reconnect with RustDesk ports reserved", flush=True)
 
 
 def enable_nvidia(cmd):

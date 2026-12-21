@@ -22,6 +22,12 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 邀请文件须由其所有者保存在私有目录中，权限为 `0600`。省略 `--invite-file` 会创建独立网络。无头包使用专用 `directlink` 账户和 `directlink.service`，可用 `sudo ./install-linux.sh --uninstall` 移除它管理的服务和配置。需要捕获真实桌面时，请安装桌面包并配置可用的图形会话。
 
+### 与原版 RustDesk 同时使用
+
+两款应用各自管理后台服务、密码和配置。原版 RustDesk 可继续使用 TCP 21118 和 UDP 21119。DirectDesk 在「允许被 DirectLink 同网控制」开启时默认只监听本机回环地址的 21128 端口，使用 DirectLink 的 UDP 41109 做局域网发现。
+
+从使用 21118 的旧版升级时，请同时更新主控端和被控端。首次启动会自动迁移默认端口，保留配对关系、受控开关和已分配的本地转发端口。使用自定义端口的设备需保持两端配置一致。
+
 ### 第一次连接
 
 1. 打开「DirectLink → 配对与网络」，在第一台设备创建网络。仅局域网模式使用本地发现。社区模式填写运营者开放的共享种子。自建模式填写自己管理的同网中继。
@@ -49,6 +55,8 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 - **macOS** — choose the Apple Silicon or Intel DMG and drag DirectDesk into Applications. These builds are ad-hoc signed and have no Developer ID notarization. If quarantine blocks the verified app, run `xattr -cr /Applications/DirectDesk.app`. Grant Screen Recording and Accessibility access when prompted.
 - **Linux x64** — install the DEB with `sudo apt install ./DirectDesk-<version>-linux-x64.deb`, or mark the AppImage executable and launch it on a compatible GTK 3 desktop. The AppImage uses the host's desktop libraries, including X11, PulseAudio and GStreamer. The build baseline is Ubuntu 22.04.
 - **Headless Linux** — extract the headless archive and run the two commands above from its top-level directory. The dry run previews its dedicated systemd tunnel unit. Joining takes an owner-only invite file. Omitting the invite creates a private network. The bundled `bin/directlinkd --help` lists CLI operations. Use the desktop package for graphical sessions.
+
+**Running alongside RustDesk.** Each application has its own service, password and settings. Standalone RustDesk can keep TCP 21118 and UDP 21119. DirectDesk uses loopback port 21128 by default when incoming control is enabled, and DirectLink uses UDP 41109 for LAN discovery. Upgrade both ends together when moving from a build that used 21118. DirectDesk migrates the default port on startup and retains pairing, the control setting and stable local forwards. Keep custom ports consistent on both ends.
 
 **Pair and connect.** On the first device, open the DirectLink pairing page and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control on the destination, then select its card on the controller. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
 

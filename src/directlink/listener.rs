@@ -1,4 +1,4 @@
-use directlink_core::config::{Profile, Protocol};
+use directlink_core::config::{try_owner, Profile, Protocol, Service};
 use hbb_common::{
     anyhow::{ensure, Context},
     config::{self, Config},
@@ -6,6 +6,7 @@ use hbb_common::{
 };
 use std::{
     net::{Ipv4Addr, UdpSocket},
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -19,24 +20,41 @@ pub(super) struct Listener {
     _udp: UdpSocket,
 }
 
-pub(super) fn port(profile: &Profile) -> ResultType<u16> {
+const RUSTDESK_PORT: u16 = 21118;
+const DIRECTDESK_PORT: u16 = 21128;
+
+/// The same profile drives the remote forward, the local listener and both ACLs.
+/// Only the desktop owner may migrate the shared library's RustDesk default.
+pub(super) fn service(home: &Path) -> ResultType<Service> {
+    let owner = try_owner(home)?;
+    let mut profile = Profile::load(home)?;
     let service = profile
         .services
-        .get("rustdesk")
+        .get_mut(super::SERVICE)
         .context("RustDesk service missing")?;
     ensure!(
-        service.port != 0
-            && service.protocols.len() == 2
-            && service.protocols.contains(&Protocol::Tcp)
-            && service.protocols.contains(&Protocol::Udp),
+        service.protocols.contains(&Protocol::Tcp) && service.protocols.contains(&Protocol::Udp),
         "invalid RustDesk service"
     );
-    Ok(service.port)
+    if service.port != RUSTDESK_PORT {
+        return Ok(service.clone());
+    }
+    ensure!(owner.is_some(), "cannot migrate a running network");
+    service.port = DIRECTDESK_PORT;
+    let migrated = service.clone();
+    ensure!(
+        !profile
+            .services
+            .iter()
+            .any(|(name, other)| name != super::SERVICE && other.port == DIRECTDESK_PORT),
+        "DirectDesk port reserved by another service"
+    );
+    profile.save(home)?;
+    Ok(migrated)
 }
 
 fn incoming_allowed() -> bool {
     !config::is_outgoing_only()
-        && !config::option2bool("direct-server", &Config::get_option("direct-server"))
         && !config::option2bool("stop-service", &Config::get_option("stop-service"))
 }
 
