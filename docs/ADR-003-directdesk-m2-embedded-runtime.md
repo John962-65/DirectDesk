@@ -34,6 +34,10 @@ broadcasts, including when a legacy option is present. Authenticated discovery
 uses DirectLink's UDP 41109. Standalone RustDesk can bind its own TCP 21118
 and UDP 21119 before or after DirectDesk starts.
 
+Linux uses `org.directdesk.directdesk` for the GTK application ID and the
+session bus interface that handles tray activation and links. Each desktop
+application can receive its own requests regardless of startup order.
+
 Windows packages stage the M0 Zero-TUN EasyTier pair and verify both executable
 digests before installation. The PE import audit remains a release check, so the
 bundle does not require Packet.dll, wpcap.dll, or Npcap.

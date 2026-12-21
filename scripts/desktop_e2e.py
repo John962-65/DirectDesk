@@ -36,6 +36,21 @@ def run(args, **kwargs):
     ).stdout
 
 
+def check_activation_bus(client):
+    # Both the tray and a second invocation send links to this session bus name.
+    def query(method, name):
+        return run([
+            "dbus-send", "--session", "--print-reply=literal",
+            "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus." + method, "string:" + name,
+        ]).split()
+
+    assert query("GetConnectionUnixProcessID", "org.directdesk.directdesk") == [
+        b"uint32", str(client.pid).encode()
+    ]
+    assert query("NameHasOwner", "org.rustdesk.rustdesk") == [b"boolean", b"false"]
+
+
 def background(stack, args, env=None):
     child = subprocess.Popen(
         args,
@@ -354,6 +369,7 @@ def private(binary, bundle, managed):
             ["xdotool", "windowsize", win, "1100", "800", "windowmove", win, "10", "10"]
         )
         screen.see("尚未加入私有网络")
+        check_activation_bus(client)
         if managed:
             screen.see("后台服务托管")
             assert agent.poll() is None
@@ -393,6 +409,7 @@ def private(binary, bundle, managed):
             client = background(stack, [app / "rustdesk"], env)
             screen = Screen(client)
             screen.see("后台服务托管")
+            check_activation_bus(client)
             screen.click("配对与网络")
             screen.see("退出并切换网络")
             assert int(pidfile.read_text()) == pid
