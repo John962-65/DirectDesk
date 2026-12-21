@@ -1,6 +1,7 @@
 """Run the machine owner, native display agent, attached GUI bridge and a peer in private namespaces."""
 import argparse
 import contextlib
+import fcntl
 import http.server
 import json
 import os
@@ -99,8 +100,36 @@ def private(binary, bins, accounts):
         gui.call("stop")
         setting = "[services.rustdesk]\nport = 21128"
         assert setting in current
-        previous.write_text(current.replace(setting, "[services.rustdesk]\nport = 21118"))
         reserve_rustdesk_ports(stack)
+
+        def reject_migration(profile):
+            previous.write_text(profile)
+            try:
+                gui.call("start")
+            except ValueError:
+                assert previous.read_text() == profile
+                return
+            raise AssertionError("unsafe profile migration accepted")
+
+        legacy = current.replace(setting, "[services.rustdesk]\nport = 21118")
+        conflict = legacy.replace("[services.ssh]\nport = 22\n", "[services.ssh]\nport = 21128\n")
+        assert conflict != legacy
+        reject_migration(conflict)
+        with (previous.parent / "owner.lock").open("r+") as owner_lock:
+            fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            reject_migration(legacy)
+
+        custom = "[services.rustdesk]\nport = 24128"
+        previous.write_text(current.replace(setting, custom))
+        gui.call("start")
+        wait("custom service online", lambda: host.call("status")["runtime"]["phase"] == "online")
+        assert custom in previous.read_text()
+        acl = json.loads(host.cli(bins, "whitelist", "show"))
+        assert acl["tcp_ports"] == ["24128"] == acl["udp_ports"]
+        gui.call("stop")
+        print("PASS port conflict, owner lock and custom port preservation", flush=True)
+
+        previous.write_text(legacy)
         gui.call("start")
         wait("migrated service online", lambda: host.call("status")["runtime"]["phase"] == "online")
         assert setting in previous.read_text()
@@ -168,6 +197,10 @@ def private(binary, bins, accounts):
         assert small[0] in tun["route-exclude-address"] and tun["enable"] and host.node()[0] == pid
         login("frame", password=agent.call("fixture_password"))
         print("PASS isolated NIC and route change repairs reset Mihomo exclusions without replacing the child; ACL, anchor and stable port verified", flush=True)
+        # Both peers share this namespace. Restore its loopback-only routing before
+        # testing RPC recovery so a restarted peer cannot bind to the dummy gateway.
+        subprocess.run(["ip", "link", "delete", "lab0"], check=True, capture_output=True)
+        assert [name for _, name in socket.if_nameindex()] == ["lo"]
         fault = host.dir / "peer-fault"
         observed = host.dir / "peer-fault-seen"
         fault.touch()
