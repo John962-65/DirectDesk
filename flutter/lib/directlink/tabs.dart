@@ -11,6 +11,7 @@ import '../desktop/widgets/tabbar_widget.dart';
 import '../models/model.dart';
 import '../models/platform_model.dart';
 import '../models/state_model.dart';
+import 'backend.dart';
 import 'controller.dart';
 import 'id_connect.dart';
 import 'models.dart';
@@ -36,6 +37,25 @@ Widget _idConnect(void Function(String, String) open) {
           ));
     },
   );
+}
+
+// The main window can close without disposing its embedded RemotePages.
+// Detach their native event streams while the Dart VM is still available.
+Future<void> shutdownDirectLinkTabs() async {
+  try {
+    if (!Get.isRegistered<DesktopTabController>()) return;
+    final tabs = Get.find<DesktopTabController>();
+    if (tabs.tabType != DesktopTabType.main) return;
+    await Future.wait([
+      for (final tab in tabs.state.value.tabs)
+        if (tab.page is RemotePage && Get.isRegistered<FFI>(tag: tab.key))
+          bind.sessionClose(sessionId: Get.find<FFI>(tag: tab.key).sessionId),
+    ]);
+  } catch (_) {
+    debugPrint('Unable to detach a desktop session during shutdown');
+  } finally {
+    await DirectLinkBackend.shutdown();
+  }
 }
 
 void installDirectLinkTab(DesktopTabController tabs) {
