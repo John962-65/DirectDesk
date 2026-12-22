@@ -1,0 +1,564 @@
+diff --git a/easytier/src/common/global_ctx.rs b/easytier/src/common/global_ctx.rs
+index 91a4c45..d1d4d17 100644
+--- a/easytier/src/common/global_ctx.rs
++++ b/easytier/src/common/global_ctx.rs
+@@ -287,7 +287,8 @@ impl GlobalCtx {
+ 
+         let (event_bus, _) = tokio::sync::broadcast::channel(16);
+ 
+-        let stun_info_collector = StunInfoCollector::new_with_default_servers();
++        let mut stun_info_collector = StunInfoCollector::new_with_default_servers();
++        stun_info_collector.bind_device = config_fs.get_flags().bind_device;
+ 
+         if let Some(stun_servers) = config_fs.get_stun_servers() {
+             stun_info_collector.set_stun_servers(stun_servers);
+diff --git a/easytier/src/common/mod.rs b/easytier/src/common/mod.rs
+index e323465..5deec88 100644
+--- a/easytier/src/common/mod.rs
++++ b/easytier/src/common/mod.rs
+@@ -25,6 +25,7 @@ pub mod os_info;
+ pub mod stats_manager;
+ pub mod stun;
+ pub mod stun_codec_ext;
++pub(crate) mod udp_egress;
+ pub mod token_bucket;
+ pub mod tracing_rolling_appender;
+ pub mod upnp;
+diff --git a/easytier/src/common/stun.rs b/easytier/src/common/stun.rs
+index 008a63f..a876331 100644
+--- a/easytier/src/common/stun.rs
++++ b/easytier/src/common/stun.rs
+@@ -24,6 +24,7 @@ use crate::common::error::Error;
+ 
+ use super::dns::resolve_txt_record;
+ use super::stun_codec_ext::*;
++use super::udp_egress::UdpEgress;
+ 
+ const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[
+     "txt:stun.easytier.cn",
+@@ -599,6 +600,7 @@ impl StunNatTypeDetectResult {
+ }
+ 
+ pub struct UdpNatTypeDetector {
++    egress: UdpEgress,
+     stun_server_hosts: Vec<String>,
+     max_ip_per_domain: u32,
+ }
+@@ -606,6 +608,7 @@ pub struct UdpNatTypeDetector {
+ impl UdpNatTypeDetector {
+     pub fn new(stun_server_hosts: Vec<String>, max_ip_per_domain: u32) -> Self {
+         Self {
++            egress: UdpEgress::default(),
+             stun_server_hosts,
+             max_ip_per_domain,
+         }
+@@ -616,7 +619,7 @@ impl UdpNatTypeDetector {
+         source_port: u16,
+         stun_server: SocketAddr,
+     ) -> Result<BindRequestResponse, Error> {
+-        let udp = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", source_port)).await?);
++        let udp = Arc::new(self.egress.socket(source_port)?);
+         let client_builder = StunClientBuilder::new(udp.clone());
+         client_builder
+             .new_stun_client(stun_server)
+@@ -628,7 +631,7 @@ impl UdpNatTypeDetector {
+         &self,
+         source_port: u16,
+     ) -> Result<StunNatTypeDetectResult, Error> {
+-        let udp = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", source_port)).await?);
++        let udp = Arc::new(self.egress.socket(source_port)?);
+         self.detect_nat_type_with_socket(udp).await
+     }
+ 
+@@ -919,6 +922,7 @@ pub trait StunInfoCollectorTrait: Send + Sync {
+ }
+ 
+ pub struct StunInfoCollector {
++    pub(crate) bind_device: bool,
+     stun_servers: Arc<RwLock<Vec<String>>>,
+     tcp_stun_servers: Arc<RwLock<Vec<String>>>,
+     stun_servers_v6: Arc<RwLock<Vec<String>>>,
+@@ -978,7 +982,7 @@ impl StunInfoCollectorTrait for StunInfoCollector {
+     }
+ 
+     async fn get_udp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error> {
+-        let udp = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", local_port)).await?);
++        let udp = Arc::new(UdpEgress::select(self.bind_device).socket(local_port)?);
+         self.get_udp_port_mapping_with_socket(udp).await
+     }
+ 
+@@ -1080,6 +1084,7 @@ impl StunInfoCollector {
+         stun_servers_v6: Vec<String>,
+     ) -> Self {
+         Self {
++            bind_device: false,
+             stun_servers: Arc::new(RwLock::new(udp_stun_servers)),
+             tcp_stun_servers: Arc::new(RwLock::new(tcp_stun_servers)),
+             stun_servers_v6: Arc::new(RwLock::new(stun_servers_v6)),
+@@ -1178,6 +1183,7 @@ impl StunInfoCollector {
+         self.started
+             .store(true, std::sync::atomic::Ordering::Relaxed);
+ 
++        let bind_device = self.bind_device;
+         let stun_servers = self.stun_servers.clone();
+         let udp_nat_test_result = self.udp_nat_test_result.clone();
+         let nat_test_time = self.nat_test_result_time.clone();
+@@ -1192,7 +1198,8 @@ impl StunInfoCollector {
+                     .map(|x| x.to_string())
+                     .collect();
+ 
+-                let udp_detector = UdpNatTypeDetector::new(udp_servers, 1);
++                let mut udp_detector = UdpNatTypeDetector::new(udp_servers, 1);
++                udp_detector.egress = UdpEgress::select(bind_device);
+                 let mut udp_ret = udp_detector.detect_nat_type(0).await;
+                 tracing::debug!(?udp_ret, "finish udp nat type detect");
+ 
+@@ -1233,7 +1240,7 @@ impl StunInfoCollector {
+ 
+                 tokio::select! {
+                     _ = redetect_notify.notified() => {}
+-                    _ = tokio::time::sleep(Duration::from_secs(sleep_sec)) => {}
++                    _ = udp_detector.egress.wait_for_refresh(bind_device, Duration::from_secs(sleep_sec)) => {}
+                 }
+             }
+         });
+diff --git a/easytier/src/common/udp_egress.rs b/easytier/src/common/udp_egress.rs
+new file mode 100644
+index 0000000..efc026c
+--- /dev/null
++++ b/easytier/src/common/udp_egress.rs
+@@ -0,0 +1,146 @@
++//! Pick the same IPv4 uplink for STUN, hole punching and the resulting UDP tunnel.
++//! Linux policy routes can send an unbound socket to a TUN even after a peer
++//! connector was explicitly bound. Never change the host routing table.
++use std::{io, net::Ipv4Addr};
++
++use tokio::net::UdpSocket;
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(crate) struct UdpEgress(Option<String>);
++
++impl UdpEgress {
++    pub(crate) fn select(bind_device: bool) -> Self {
++        #[cfg(target_os = "linux")]
++        if bind_device && let Ok(routes) = std::fs::read_to_string("/proc/net/route") {
++            return Self(default_uplink(&routes, |name| {
++                let path = std::path::Path::new("/sys/class/net").join(name);
++                if path.join("tun_flags").exists() {
++                    return None;
++                }
++                if std::fs::read_to_string(path.join("carrier")).is_ok_and(|s| s.trim() == "0") {
++                    return None;
++                }
++                Some(path.join("device").exists())
++            }));
++        }
++        #[cfg(not(target_os = "linux"))]
++        let _ = bind_device;
++        Self::default()
++    }
++
++    pub(crate) async fn wait_for_refresh(&self, bind_device: bool, delay: std::time::Duration) {
++        let deadline = tokio::time::Instant::now() + delay;
++        if bind_device && cfg!(target_os = "linux") {
++            while deadline.saturating_duration_since(tokio::time::Instant::now())
++                > std::time::Duration::from_secs(5)
++            {
++                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
++                if Self::select(true) != *self {
++                    return;
++                }
++            }
++        }
++        tokio::time::sleep_until(deadline).await;
++    }
++
++    pub(crate) fn socket(&self, port: u16) -> io::Result<UdpSocket> {
++        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
++        #[cfg(target_os = "linux")]
++        if let Some(name) = &self.0 {
++            // A changed route or a denied bind must not abort startup or
++            // invalidate the relay. The next attempt re-reads the main table.
++            if socket2::SockRef::from(&socket)
++                .bind_device(Some(name.as_bytes()))
++                .is_err()
++            {
++                tracing::debug!("UDP device binding unavailable; using system routing");
++            }
++        }
++        socket.set_nonblocking(true)?;
++        UdpSocket::from_std(socket)
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn default_uplink(routes: &str, classify: impl Fn(&str) -> Option<bool>) -> Option<String> {
++    // /proc/net/route is scoped to the calling network namespace. Prefer a
++    // live hardware NIC; an Ethernet gateway in a container/bridge is valid too.
++    routes
++        .lines()
++        .filter_map(|line| {
++            let mut fields = line.split_ascii_whitespace();
++            let name = fields.next()?;
++            if name == "lo"
++                || name.contains('/')
++                || matches!(name, "." | "..")
++                || fields.next()? != "00000000"
++            {
++                return None;
++            }
++            let gateway = fields.next()?;
++            let flags = u16::from_str_radix(fields.next()?, 16).ok()?;
++            let metric = fields.nth(2)?.parse::<u32>().ok()?;
++            if flags & 0x201 != 1 || fields.next()? != "00000000" {
++                return None;
++            }
++            let hardware = classify(name)?;
++            if !hardware && (flags & 2 == 0 || gateway == "00000000") {
++                return None;
++            }
++            Some((!hardware, metric, name))
++        })
++        .min()
++        .map(|(_, _, name)| name.to_owned())
++}
++
++#[cfg(all(test, target_os = "linux"))]
++mod tests {
++    use super::*;
++
++    const WIFI: &str = "wifi 00000000 01000000 0003 0 0 600 00000000";
++    const LAN: &str = "lan 00000000 01000000 0003 0 0 100 00000000";
++    const TUN: &str = "vpn 00000000 01000000 0003 0 0 1 00000000";
++    const VETH: &str = "veth 00000000 01000000 0003 0 0 10 00000000";
++
++    fn pick(rows: &[&str]) -> Option<String> {
++        default_uplink(&rows.join("\n"), |name| match name {
++            "vpn" => None,
++            "veth" => Some(false),
++            _ => Some(true),
++        })
++    }
++
++    #[test]
++    fn metric_and_network_change() {
++        assert_eq!(pick(&[WIFI, TUN, VETH, LAN]).as_deref(), Some("lan"));
++        assert_eq!(pick(&[TUN, VETH, WIFI]).as_deref(), Some("wifi"));
++        assert_eq!(pick(&[TUN, VETH]).as_deref(), Some("veth"));
++        assert_eq!(pick(&[TUN]), None);
++    }
++
++    #[test]
++    fn skip_invalid_down_reject_and_nondefault_routes() {
++        assert_eq!(
++            pick(&[
++                "header",
++                &LAN.replace("0003", "0000"),
++                &WIFI.replace("0003", "0203"),
++                &LAN.replace("100 00000000", "100 0000FFFF"),
++                &LAN.replace("lan", "lo"),
++                &VETH.replace("0003", "0001")
++            ]),
++            None
++        );
++    }
++
++    #[tokio::test]
++    async fn disabled_and_unavailable_binding_use_os_routing() {
++        for egress in [
++            UdpEgress::select(false),
++            UdpEgress(Some("dd-missing-nic".into())),
++        ] {
++            let socket = egress.socket(0).unwrap();
++            assert!(socket2::SockRef::from(&socket).device().unwrap().is_none());
++        }
++    }
++}
+diff --git a/easytier/src/connector/direct.rs b/easytier/src/connector/direct.rs
+index e6296f1..989f53f 100644
+--- a/easytier/src/connector/direct.rs
++++ b/easytier/src/connector/direct.rs
+@@ -14,7 +14,7 @@ use std::{
+ use crate::{
+     common::{
+         PeerId, dns::socket_addrs, error::Error, global_ctx::ArcGlobalCtx,
+-        stun::StunInfoCollectorTrait,
++        stun::StunInfoCollectorTrait, udp_egress::UdpEgress,
+     },
+     connector::udp_hole_punch::handle_rpc_result,
+     peers::{
+@@ -251,8 +251,8 @@ impl DirectConnectorManagerData {
+         let local_socket = {
+             let _g = self.global_ctx.net_ns.guard();
+             Arc::new(
+-                UdpSocket::bind("0.0.0.0:0")
+-                    .await
++                UdpEgress::select(self.global_ctx.get_flags().bind_device)
++                    .socket(0)
+                     .with_context(|| format!("failed to bind local socket for {}", remote_url))?,
+             )
+         };
+diff --git a/easytier/src/connector/udp_hole_punch/both_easy_sym.rs b/easytier/src/connector/udp_hole_punch/both_easy_sym.rs
+index 03f3072..48b9e91 100644
+--- a/easytier/src/connector/udp_hole_punch/both_easy_sym.rs
++++ b/easytier/src/connector/udp_hole_punch/both_easy_sym.rs
+@@ -76,8 +76,7 @@ impl PunchBothEasySymHoleServer {
+             .ok_or(anyhow::anyhow!("public_ip is required"))?;
+         let transaction_id = request.transaction_id;
+ 
+-        let udp_array =
+-            UdpSocketArray::new(socket_count, self.common.get_global_ctx().net_ns.clone());
++        let udp_array = UdpSocketArray::new(socket_count, &self.common.get_global_ctx());
+         udp_array.start().await?;
+         udp_array.add_intreast_tid(transaction_id);
+         let peer_mgr = self.common.get_peer_mgr();
+@@ -205,7 +204,7 @@ impl PunchBothEasySymHoleClient {
+ 
+         let udp_array = UdpSocketArray::new(
+             UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM,
+-            self.peer_mgr.get_global_ctx().net_ns.clone(),
++            &self.peer_mgr.get_global_ctx(),
+         );
+         udp_array.start().await?;
+ 
+diff --git a/easytier/src/connector/udp_hole_punch/common.rs b/easytier/src/connector/udp_hole_punch/common.rs
+index e82b066..98cb3aa 100644
+--- a/easytier/src/connector/udp_hole_punch/common.rs
++++ b/easytier/src/connector/udp_hole_punch/common.rs
+@@ -14,7 +14,8 @@ use zerocopy::FromBytes as _;
+ 
+ use crate::{
+     common::{
+-        PeerId, error::Error, global_ctx::ArcGlobalCtx, join_joinset_background, netns::NetNS, upnp,
++        PeerId, error::Error, global_ctx::ArcGlobalCtx, join_joinset_background, netns::NetNS,
++        udp_egress::UdpEgress, upnp,
+     },
+     peers::peer_manager::PeerManager,
+     proto::common::NatType,
+@@ -202,6 +203,7 @@ pub(crate) struct UdpSocketArray {
+     sockets: Arc<DashMap<SocketAddr, Arc<UdpSocket>>>,
+     max_socket_count: usize,
+     net_ns: NetNS,
++    egress: UdpEgress,
+     tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
+ 
+     intreast_tids: Arc<DashSet<u32>>,
+@@ -209,7 +211,9 @@ pub(crate) struct UdpSocketArray {
+ }
+ 
+ impl UdpSocketArray {
+-    pub fn new(max_socket_count: usize, net_ns: NetNS) -> Self {
++    pub fn new(max_socket_count: usize, ctx: &ArcGlobalCtx) -> Self {
++        let net_ns = ctx.net_ns.clone();
++        let egress = net_ns.run(|| UdpEgress::select(ctx.get_flags().bind_device));
+         let tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
+         join_joinset_background(tasks.clone(), "UdpSocketArray".to_owned());
+ 
+@@ -217,6 +221,7 @@ impl UdpSocketArray {
+             sockets: Arc::new(DashMap::new()),
+             max_socket_count,
+             net_ns,
++            egress,
+             tasks,
+ 
+             intreast_tids: Arc::new(DashSet::new()),
+@@ -224,6 +229,17 @@ impl UdpSocketArray {
+         }
+     }
+ 
++    pub fn matches_uplink(&self, ctx: &ArcGlobalCtx) -> bool {
++        self.egress
++            == self
++                .net_ns
++                .run(|| UdpEgress::select(ctx.get_flags().bind_device))
++    }
++
++    pub fn socket(&self) -> std::io::Result<UdpSocket> {
++        self.net_ns.run(|| self.egress.socket(0))
++    }
++
+     pub fn started(&self) -> bool {
+         !self.sockets.is_empty()
+     }
+@@ -288,10 +304,7 @@ impl UdpSocketArray {
+         tracing::info!("starting udp socket array");
+ 
+         while self.sockets.len() < self.max_socket_count {
+-            let socket = {
+-                let _g = self.net_ns.guard();
+-                Arc::new(UdpSocket::bind("0.0.0.0:0").await?)
+-            };
++            let socket = Arc::new(self.socket()?);
+ 
+             self.add_new_socket(socket).await?;
+         }
+@@ -349,6 +362,7 @@ impl std::fmt::Debug for UdpSocketArray {
+ #[derive(Debug)]
+ pub(crate) struct UdpHolePunchListener {
+     socket: Arc<UdpSocket>,
++    egress: UdpEgress,
+     tasks: JoinSet<()>,
+     running: Arc<AtomicCell<bool>>,
+     mapped_addr: SocketAddr,
+@@ -373,10 +387,11 @@ impl UdpHolePunchListener {
+         with_mapped_addr: bool,
+         port: Option<u16>,
+     ) -> Result<Self, Error> {
+-        let socket = {
+-            let _g = peer_mgr.get_global_ctx().net_ns.guard();
+-            Arc::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port.unwrap_or(0))).await?)
+-        };
++        let ctx = peer_mgr.get_global_ctx();
++        let _guard = ctx.net_ns.guard();
++        let egress = UdpEgress::select(ctx.get_flags().bind_device);
++        let socket = Arc::new(egress.socket(port.unwrap_or(0))?);
++        drop(_guard);
+         let local_port = socket.local_addr()?.port();
+         let listen_url: url::Url = format!("udp://0.0.0.0:{local_port}").parse().unwrap();
+ 
+@@ -438,6 +453,7 @@ impl UdpHolePunchListener {
+         Ok(Self {
+             tasks,
+             socket,
++            egress,
+             running,
+             mapped_addr,
+             has_port_mapping_lease: port_mapping_lease.is_some(),
+@@ -524,10 +540,22 @@ impl PunchHoleServerCommon {
+         use_new_listener: bool,
+         prefer_port_mapping: bool,
+     ) -> Option<(Arc<UdpSocket>, SocketAddr)> {
++        let ctx = self.get_global_ctx();
++        let current = ctx
++            .net_ns
++            .run(|| UdpEgress::select(ctx.get_flags().bind_device));
+         let (listener_count, has_reusable_listener, has_port_mapping_listener) = {
+-            let locked = self.listeners.lock().await;
++            let mut locked = self.listeners.lock().await;
++            // Active sessions keep their socket until the existing idle timeout.
++            // An old link must not supply new STUN candidates after a handover.
++            for listener in locked.iter_mut() {
++                if listener.egress != current {
++                    listener.running.store(false);
++                }
++            }
++            locked.retain(|l| l.running.load() || l.conn_counter.get().unwrap_or(0) != 0);
+             (
+-                locked.len(),
++                locked.iter().filter(|l| l.running.load()).count(),
+                 locked.iter().any(can_reuse_public_listener),
+                 locked.iter().any(can_reuse_port_mapping_listener),
+             )
+@@ -554,7 +582,7 @@ impl PunchHoleServerCommon {
+         }
+ 
+         let mut locked = self.listeners.lock().await;
+-        let listener_count = locked.len();
++        let listener_count = locked.iter().filter(|l| l.running.load()).count();
+         let listener_idx = if prefer_port_mapping {
+             select_reusable_port_mapping_listener_idx(locked.as_slice())
+                 .or_else(|| {
+@@ -566,7 +594,7 @@ impl PunchHoleServerCommon {
+                 })
+                 .or_else(|| select_reusable_public_listener_idx(locked.as_slice()))
+         } else if should_create {
+-            locked.len().checked_sub(1)
++            locked.iter().rposition(can_reuse_public_listener)
+         } else {
+             select_reusable_public_listener_idx(locked.as_slice())
+         };
+@@ -717,7 +745,9 @@ async fn check_udp_socket_local_addr(
+     global_ctx: ArcGlobalCtx,
+     remote_mapped_addr: SocketAddr,
+ ) -> Result<(), Error> {
+-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
++    let socket = global_ctx
++        .net_ns
++        .run(|| UdpEgress::select(global_ctx.get_flags().bind_device).socket(0))?;
+     socket.connect(remote_mapped_addr).await?;
+     if let Ok(local_addr) = socket.local_addr()
+         && let Some(err) = easytier_managed_local_addr_error(&global_ctx, local_addr)
+diff --git a/easytier/src/connector/udp_hole_punch/cone.rs b/easytier/src/connector/udp_hole_punch/cone.rs
+index bb738e0..a5e1e70 100644
+--- a/easytier/src/connector/udp_hole_punch/cone.rs
++++ b/easytier/src/connector/udp_hole_punch/cone.rs
+@@ -4,7 +4,6 @@ use std::{
+ };
+ 
+ use anyhow::Context;
+-use tokio::net::UdpSocket;
+ use tokio_util::task::AbortOnDropHandle;
+ 
+ use crate::{
+@@ -113,7 +112,7 @@ impl PunchConeHoleClient {
+         let tid = rand::random();
+ 
+         let global_ctx = self.peer_mgr.get_global_ctx();
+-        let udp_array = UdpSocketArray::new(1, global_ctx.net_ns.clone());
++        let udp_array = UdpSocketArray::new(1, &global_ctx);
+ 
+         let rpc_stub = self
+             .peer_mgr
+@@ -141,10 +140,7 @@ impl PunchConeHoleClient {
+             "select_punch_listener response missing listener_mapped_addr"
+         ))?;
+ 
+-        let local_socket = {
+-            let _g = self.peer_mgr.get_global_ctx().net_ns.guard();
+-            Arc::new(UdpSocket::bind("0.0.0.0:0").await?)
+-        };
++        let local_socket = Arc::new(udp_array.socket()?);
+         let local_addr = local_socket
+             .local_addr()
+             .with_context(|| "failed to get local addr from udp punch socket")?;
+diff --git a/easytier/src/connector/udp_hole_punch/sym_to_cone.rs b/easytier/src/connector/udp_hole_punch/sym_to_cone.rs
+index b527a50..d19324e 100644
+--- a/easytier/src/connector/udp_hole_punch/sym_to_cone.rs
++++ b/easytier/src/connector/udp_hole_punch/sym_to_cone.rs
+@@ -11,7 +11,7 @@ use std::{
+ use anyhow::Context;
+ use guarden::defer;
+ use rand::{Rng, seq::SliceRandom};
+-use tokio::{net::UdpSocket, sync::RwLock};
++use tokio::sync::RwLock;
+ use tokio_util::task::AbortOnDropHandle;
+ use tracing::Level;
+ 
+@@ -222,20 +222,25 @@ impl PunchSymToConeHoleClient {
+     }
+ 
+     async fn prepare_udp_array(&self) -> Result<Arc<UdpSocketArray>, anyhow::Error> {
++        let global_ctx = self.peer_mgr.get_global_ctx();
+         let rlocked = self.udp_array.read().await;
+-        if let Some(udp_array) = rlocked.clone() {
++        if let Some(udp_array) = rlocked.clone()
++            && udp_array.matches_uplink(&global_ctx)
++        {
+             return Ok(udp_array);
+         }
+ 
+         drop(rlocked);
+         let mut wlocked = self.udp_array.write().await;
+-        if let Some(udp_array) = wlocked.clone() {
++        if let Some(udp_array) = wlocked.clone()
++            && udp_array.matches_uplink(&global_ctx)
++        {
+             return Ok(udp_array);
+         }
+ 
+         let udp_array = Arc::new(UdpSocketArray::new(
+             UDP_ARRAY_SIZE_FOR_HARD_SYM,
+-            self.peer_mgr.get_global_ctx().net_ns.clone(),
++            &global_ctx,
+         ));
+         udp_array.start().await?;
+         wlocked.replace(udp_array.clone());
+@@ -450,7 +455,7 @@ impl PunchSymToConeHoleClient {
+         if self.try_direct_connect.load(Ordering::Relaxed)
+             && let Ok(tunnel) = try_connect_with_socket(
+                 global_ctx.clone(),
+-                Arc::new(UdpSocket::bind("0.0.0.0:0").await?),
++                Arc::new(udp_array.socket()?),
+                 remote_mapped_addr.into(),
+             )
+             .await

@@ -45,6 +45,12 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 | 社区公共打洞 | 客户端保留 `private_mode=true` 和 `p2p_only=true`。公共种子帮助发现与打洞，业务流量端到端加密并仅走直连。无法打洞时连接可能失败。 |
 | 自建/自营中继 | 客户端与中继使用同一私网身份，`private_mode=true`、`p2p_only=false`。能直连时走 P2P，直连受阻时可经自营中继。 |
 
+### 校园网直连
+
+两台设备位于同一校园网、分别接入不同路由器时，在两端新版桌面客户端打开「代理与加速 → 校内 UPnP 加速」。路由器需要支持 UPnP IGD 且允许限时租约。每端从 41112–41127 选择一个空闲端口，映射 EasyTier 的 TCP 和 UDP 加密入口。旧 EasyTier 可继续使用 11010。两端通过已连通的私网交换经过认证的映射地址。设备卡显示「P2P 直连」时，远控流量走设备间链路。路由器显示「已映射」仅表示已取得本端租约。
+
+自建模式可以先通过中继交换信息，再自动切到直连。社区仅直连模式需要先有可用的数据路径才能交换校内地址。Linux x64 开启「绑定出站网卡」后，IPv4 UDP 的 STUN 与打洞会优先使用活动物理出口。校园网隔离或出口防火墙可能阻止直连。
+
 ## English
 
 DirectDesk combines the native RustDesk desktop session with a paired DirectLink private network. Select an online device to open a session in the same window. Each desktop installer contains the application and both EasyTier processes. [Releases](https://github.com/John962-65/DirectDesk/releases)
@@ -57,6 +63,8 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 - **Headless Linux** — extract the headless archive and run the two commands above from its top-level directory. The dry run previews its dedicated systemd tunnel unit. Joining takes an owner-only invite file. Omitting the invite creates a private network. The bundled `bin/directlinkd --help` lists CLI operations. Use the desktop package for graphical sessions.
 
 **Running alongside RustDesk.** Each application has its own service, password and settings. Standalone RustDesk can keep TCP 21118 and UDP 21119. DirectDesk uses loopback port 21128 by default when incoming control is enabled, and DirectLink uses UDP 41109 for LAN discovery. Upgrade both ends together when moving from a build that used 21118. DirectDesk migrates the default port on startup and retains pairing, the control setting and stable local forwards. Keep custom ports consistent on both ends.
+
+**Campus connections.** In the desktop application, enable campus UPnP on both upgraded devices behind separate routers. Each IGD must allow temporary mappings. DirectDesk chooses one available TCP and UDP port in 41112–41127 for EasyTier. It exchanges signed endpoint information over the existing overlay. A self-hosted relay can bootstrap this exchange. Community P2P-only mode requires an existing direct path. Check the selected path on the peer card. A local lease alone cannot guarantee peer reachability. On Linux x64 the outbound device setting also applies to IPv4 UDP STUN and hole punching.
 
 **Pair and connect.** On the first device, open the DirectLink pairing page and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control on the destination, then select its card on the controller. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
 

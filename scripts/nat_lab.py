@@ -38,6 +38,17 @@ def gateway(name, lan):
     ip("-n", name, "addr", "add", f"{lan}.2/24", "dev", "eth0")
     ip("-n", name, "link", "set", "eth0", "up")
     ip("-n", name, "route", "add", "default", "via", f"{lan}.1")
+    # Reproduce a TUN policy which takes unbound IPv4 UDP, including STUN.
+    # A socket bound to eth0 skips the fake default and reaches the real NAT.
+    ip("-n", name, "link", "add", "test-tun", "type", "dummy")
+    ip("-n", name, "link", "set", "test-tun", "up")
+    ip("-n", name, "route", "add", "default", "dev", "test-tun", "table", "211")
+    ip("-n", name, "rule", "add", "pref", "90", "ipproto", "udp", "lookup", "211")
+    for extra, expected in (([], "test-tun"), (["oif", "eth0"], "eth0")):
+        route = subprocess.check_output(["ip", "-n", name, "-j", "route", "get", WAN,
+                                         "ipproto", "udp", *extra])
+        if json.loads(route)[0]["dev"] != expected:
+            raise RuntimeError("invalid UDP policy fixture")
     ip("netns", "exec", router, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
     # Drop unsolicited WAN traffic before the gateway can reply with port
     # unreachable. Inbound forwarding requires an established flow. The direct

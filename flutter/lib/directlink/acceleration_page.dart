@@ -86,6 +86,7 @@ class AccelerationPage extends StatelessWidget {
     final Json proxy = data.status['proxy'] ?? {};
     final Json pba = data.status['pba'] ?? {};
     final Json discovery = data.status['discovery'] ?? {};
+    final mappedPort = discovery['mapped_port'];
     final cidrs = data.options['direct_cidrs'] as List;
     final blocks = (pba['blocks'] as List? ?? []).cast<Json>();
     Widget toggle(String key, String title, {String? hint}) => SwitchListTile(
@@ -132,11 +133,15 @@ class AccelerationPage extends StatelessWidget {
       Card(
           child: Column(children: [
         toggle('lan', '局域网广播发现'),
-        toggle('upnp', '校内 UPnP 加速', hint: '申请路由器 TCP / UDP 11010 映射'),
+        toggle('upnp', '校内 UPnP 加速',
+            hint: '两端开启后，自动申请独立 TCP / UDP 短租约。仅映射加密隧道入口。'),
         ListTile(
             title: Text('局域网 · ${_label(discovery['lan'])}'),
             subtitle: Text(
-                '路由器 · ${_label(discovery['gateway'])}  /  已管理连接 · ${discovery['owned_connectors'] ?? '—'}')),
+                '路由器 · ${_label(discovery['gateway'])}'
+                '${mappedPort == null ? '' : ' · 端口 $mappedPort'}'
+                '\n已管理连接 · ${discovery['owned_connectors'] ?? '—'}'
+                '${mappedPort == null ? '' : '  /  地址交换 · ${_label(discovery['metadata'])}'}')),
       ])),
       Card(
           child: Column(children: [

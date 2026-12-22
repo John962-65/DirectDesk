@@ -11,6 +11,12 @@ DirectDesk's private-network path starts with TCP and UDP exposure disabled. The
 - The OS-authenticated service IPC checks the claiming account. Closing the GUI leaves a service-owned tunnel online. Administrator/root privileges, local access to the service account and access to EasyTier's own loopback RPC are part of the host trust boundary. Protect access to shared hosts accordingly.
 - Pairing data copied on Windows is marked for clipboard-history exclusion. On macOS it is marked concealed/transient. DirectDesk clears its current copy after approximately 30 seconds if unchanged. Other clipboard applications may already have read it.
 
+## Campus acceleration
+
+Campus UPnP is opt-in. Each desktop asks a local IGD for a 180-second lease for the two encrypted EasyTier listeners on a single external port in 41112–41127. DirectDesk checks both protocols for conflicts, verifies each response and renews after 65 seconds. It verifies ownership again before deletion. An abrupt shutdown relies on the router expiring the lease. Only use this option on networks where you can authorize port mappings.
+
+Peers exchange their mapped addresses and ports via the authenticated overlay metadata service. The private or shared address range must match on both ends unless a matching direct CIDR was explicitly configured. Network members can see these addresses. Remote desktop access still requires the service ACL and Mode A or B. Turning off UPnP releases the application's mappings. Linux x64 users who want system policy routing for UDP probes can turn off outbound device binding.
+
 ## Distribution and reporting
 
 Download binaries from this repository's Releases and verify their digest against the same release manifest. Source for the application and its bundled components is identified in the notices. Windows installers and macOS DMGs are currently distributed without publisher signing or notarization. [Releases](https://github.com/John962-65/DirectDesk/releases) · [Notices](THIRD_PARTY_NOTICES.md)

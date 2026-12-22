@@ -1,0 +1,717 @@
+diff --git a/crates/directlink-core/src/discovery/beacon.rs b/crates/directlink-core/src/discovery/beacon.rs
+index 98546af..15de70a 100644
+--- a/crates/directlink-core/src/discovery/beacon.rs
++++ b/crates/directlink-core/src/discovery/beacon.rs
+@@ -42,15 +42,15 @@ pub(super) enum Content {
+         ip: Ipv4Addr,
+         ports: Ports,
+     },
+-    Query {
+-        ip: Ipv4Addr,
++    CampusQuery {
++        endpoint: super::CampusEndpoint,
+         to: Uuid,
+         challenge: Uuid,
+     },
+-    Wan {
++    CampusReply {
+         to: Uuid,
+         challenge: Uuid,
+-        ip: Ipv4Addr,
++        endpoint: super::CampusEndpoint,
+     },
+ }
+ #[derive(Clone)]
+@@ -192,8 +192,11 @@ mod tests {
+         let peer = Uuid::new_v4();
+         let mut msg = key.sign(
+             peer,
+-            Content::Query {
+-                ip: Ipv4Addr::new(10, 0, 0, 2),
++            Content::CampusQuery {
++                endpoint: super::super::CampusEndpoint {
++                    ip: Ipv4Addr::new(10, 0, 0, 2),
++                    port: 41112,
++                },
+                 to: me,
+                 challenge: Uuid::new_v4(),
+             },
+diff --git a/crates/directlink-core/src/discovery/mod.rs b/crates/directlink-core/src/discovery/mod.rs
+index 5ad3727..166072f 100644
+--- a/crates/directlink-core/src/discovery/mod.rs
++++ b/crates/directlink-core/src/discovery/mod.rs
+@@ -68,6 +68,7 @@ impl Ports {
+ pub struct DiscoveryStatus {
+     pub lan: &'static str,
+     pub gateway: &'static str,
++    pub mapped_port: Option<u16>,
+     pub owned_connectors: usize,
+     pub connectors: Vec<String>,
+     pub metadata: &'static str,
+@@ -157,8 +158,8 @@ fn metadata_source(p: &Profile, ip: Ipv4Addr) -> bool {
+ }
+ fn serve_meta(
+     listener: TcpListener,
+-    learned: std::sync::mpsc::SyncSender<(Uuid, Ipv4Addr)>,
+-    wan: Arc<Mutex<Option<Ipv4Addr>>>,
++    learned: std::sync::mpsc::SyncSender<(Uuid, CampusEndpoint)>,
++    wan: Arc<Mutex<Option<CampusEndpoint>>>,
+     authority: &Mutex<crate::trust::Authority>,
+     key: GroupKey,
+     p: &Profile,
+@@ -212,34 +213,32 @@ fn serve_meta(
+                 continue;
+             }
+         }
+-        let Some(ip) = *wan.lock().unwrap() else {
++        let Some(own) = *wan.lock().unwrap() else {
+             continue;
+         };
+         let beacon::Message {
+             from,
+             content:
+-                Content::Query {
++                Content::CampusQuery {
+                     to,
+                     challenge,
+-                    ip: remote,
++                    endpoint: remote,
+                 },
+             ..
+         } = msg
+         else {
+             continue;
+         };
+-        if to == p.node_id {
+-            if campus(p, ip, remote) {
+-                let _ = learned.try_send((from, remote));
+-            }
++        if to == p.node_id && remote.valid_for(p, own) {
++            let _ = learned.try_send((from, remote));
+             let _ = write_message(
+                 &mut stream,
+                 &key.sign(
+                     p.node_id,
+-                    Content::Wan {
++                    Content::CampusReply {
+                         to: from,
+                         challenge,
+-                        ip,
++                        endpoint: own,
+                     },
+                 ),
+             );
+@@ -247,9 +246,11 @@ fn serve_meta(
+     }
+ }
+ 
+-fn campus(p: &Profile, own: Ipv4Addr, remote: Ipv4Addr) -> bool {
+-    if remote == own
+-        || remote.is_unspecified()
++fn campus_address(p: &Profile, ip: Ipv4Addr) -> bool {
++    campus_range(p, ip, ip)
++}
++fn campus_range(p: &Profile, own: Ipv4Addr, remote: Ipv4Addr) -> bool {
++    if remote.is_unspecified()
+         || remote.is_loopback()
+         || remote.is_multicast()
+         || remote.is_broadcast()
+@@ -272,14 +273,31 @@ fn campus(p: &Profile, own: Ipv4Addr, remote: Ipv4Addr) -> bool {
+     .any(|n| n.contains(&a) && n.contains(&b))
+ }
+ 
+-const WAN_PORTS: Ports = Ports {
+-    tcp: 11010,
+-    udp: 11010,
+-};
++#[derive(Clone, Copy, Serialize, Deserialize)]
++struct CampusEndpoint {
++    ip: Ipv4Addr,
++    port: u16,
++}
++impl CampusEndpoint {
++    fn valid_for(self, profile: &Profile, own: Self) -> bool {
++        self.ip != own.ip && igd::valid_port(self.port) && campus_range(profile, own.ip, self.ip)
++    }
++    fn observe(self, book: &mut Book, ttl: Duration) {
++        Ports {
++            tcp: self.port,
++            udp: self.port,
++        }
++        .observe(self.ip, book, ttl);
++    }
++}
+ struct CampusQuery {
+     known: std::collections::BTreeSet<Uuid>,
+     forwards: std::collections::BTreeMap<Uuid, Rule>,
+     cursor: usize,
++    // A peer without campus support should not consume every poll or hide
++    // another peer's successful exchange in the settings page.
++    retry: std::collections::BTreeMap<Uuid, Instant>,
++    verified: std::collections::BTreeMap<Uuid, Instant>,
+     stage: &'static str,
+ }
+ impl CampusQuery {
+@@ -297,22 +315,50 @@ impl CampusQuery {
+             let _ = self.retire(cli, id);
+         }
+         self.known.clear();
++        self.verified.clear();
++        self.retry.clear();
++        self.stage = "waiting_peer";
++    }
++    fn next_peer(&mut self, remote: &[(Uuid, Ipv4Addr)], now: Instant) -> Option<(Uuid, Ipv4Addr)> {
++        self.retry
++            .retain(|id, until| self.known.contains(id) && *until > now);
++        for _ in 0..remote.len() {
++            let (id, ip) = remote[self.cursor % remote.len()];
++            self.cursor = self.cursor.wrapping_add(1);
++            if let std::collections::btree_map::Entry::Vacant(slot) = self.retry.entry(id) {
++                // Back off even if a CLI or IO failure returns early.
++                slot.insert(now + Duration::from_secs(18));
++                return Some((id, ip));
++            }
++        }
++        None
++    }
++    fn observe(&mut self, id: Uuid, endpoint: CampusEndpoint, book: &mut Book) {
++        let ttl = Duration::from_secs((self.known.len() as u64 * 4 + 20).clamp(35, 180));
++        self.verified.insert(id, Instant::now() + ttl);
++        endpoint.observe(book, ttl);
++    }
++    fn status(&mut self, now: Instant) -> &'static str {
++        self.verified
++            .retain(|id, until| self.known.contains(id) && *until > now);
++        if self.verified.is_empty() {
++            self.stage
++        } else {
++            "verified"
++        }
+     }
+     fn poll(
+         &mut self,
+         cli: &Cli,
+         p: &Profile,
+         key: &GroupKey,
+-        own: Ipv4Addr,
++        own: CampusEndpoint,
+         book: &mut Book,
+     ) -> Result<()> {
+-        self.stage = "waiting_peer";
+         let peers = cli.peers()?;
+-        let remote: Vec<_> = cli
+-            .device_routes()?
+-            .iter()
+-            .filter_map(|r| {
+-                let (id, sel) = r.identity()?;
++        let remote: Vec<_> = crate::devices::identities(&cli.device_routes()?)
++            .into_iter()
++            .filter_map(|(id, sel)| {
+                 let (_, ip) = resolve(&peers, &sel, p).ok()?;
+                 Some((id, ip))
+             })
+@@ -327,10 +373,11 @@ impl CampusQuery {
+             }
+         }
+         if remote.is_empty() {
+-            return Ok(());
++            self.stage = "waiting_peer";
+         }
+-        let (id, ip) = remote[self.cursor % remote.len()];
+-        self.cursor = self.cursor.wrapping_add(1);
++        let Some((id, ip)) = self.next_peer(&remote, Instant::now()) else {
++            return Ok(());
++        };
+         self.stage = "forward";
+         let actual = cli.forwards()?;
+         let existing = self.forwards.get(&id).filter(|r| actual.contains(r));
+@@ -378,10 +425,10 @@ impl CampusQuery {
+         let challenge = Uuid::new_v4();
+         let request = key.sign(
+             p.node_id,
+-            Content::Query {
++            Content::CampusQuery {
+                 to: id,
+                 challenge,
+-                ip: own,
++                endpoint: own,
+             },
+         );
+         write_message(&mut query, &request)?;
+@@ -395,21 +442,19 @@ impl CampusQuery {
+         if let beacon::Message {
+             from,
+             content:
+-                Content::Wan {
++                Content::CampusReply {
+                     to,
+                     challenge: returned,
+-                    ip,
++                    endpoint,
+                 },
+             ..
+         } = reply
+         {
+-            if from == id && to == p.node_id && returned == challenge && campus(p, own, ip) {
+-                self.stage = "verified";
+-                WAN_PORTS.observe(
+-                    ip,
+-                    book,
+-                    Duration::from_secs((remote.len() as u64 * 4 + 20).clamp(35, 180)),
+-                );
++            if from == id && to == p.node_id && returned == challenge && endpoint.valid_for(p, own)
++            {
++                self.retry
++                    .insert(id, Instant::now() + Duration::from_secs(9));
++                self.observe(id, endpoint, book);
+             }
+         }
+         Ok(())
+@@ -441,6 +486,8 @@ pub(crate) fn run(
+             forwards: Default::default(),
+             known: Default::default(),
+             cursor: 0,
++            retry: Default::default(),
++            verified: Default::default(),
+             stage: "waiting_peer",
+         };
+         let mut listeners = Vec::new();
+@@ -482,22 +529,24 @@ pub(crate) fn run(
+                 receive(s, &net, p.node_id, &key, &mut book);
+             }
+             if p.acceleration.upnp && now >= renew {
+-                if lease.as_mut().is_some_and(|l| l.renew().is_err()) {
++                if lease.as_mut().is_some_and(|l| l.renew(p).is_err()) {
++                    *wan.lock().unwrap() = None;
++                    query.clear(cli);
++                    for _ in received.try_iter() {}
+                     lease.take();
+                 }
+                 if lease.is_none() {
+-                    lease = igd::Lease::open(&net, &listeners, p.node_id).ok();
++                    lease = igd::Lease::open(&net, &listeners, p).ok();
+                 }
+-                *wan.lock().unwrap() = lease.as_ref().map(|l| l.wan);
++                *wan.lock().unwrap() = lease.as_ref().map(|l| l.endpoint);
+                 renew = now + Duration::from_secs(if lease.is_some() { 65 } else { 30 });
+             }
+             if now >= poll {
+                 if let Some(l) = &lease {
+-                    let _ = query.poll(cli, p, &key, l.wan, &mut book);
+-                    for (id, ip) in received.try_iter().take(64) {
+-                        if query.known.contains(&id) && campus(p, l.wan, ip) {
+-                            query.stage = "verified";
+-                            WAN_PORTS.observe(ip, &mut book, Duration::from_secs(35));
++                    let _ = query.poll(cli, p, &key, l.endpoint, &mut book);
++                    for (id, endpoint) in received.try_iter().take(64) {
++                        if query.known.contains(&id) && endpoint.valid_for(p, l.endpoint) {
++                            query.observe(id, endpoint, &mut book);
+                         }
+                     }
+                 }
+@@ -519,7 +568,8 @@ pub(crate) fn run(
+                     } else {
+                         "unavailable"
+                     },
+-                    metadata: query.stage,
++                    mapped_port: lease.as_ref().map(|l| l.endpoint.port),
++                    metadata: query.status(Instant::now()),
+                     owned_connectors: book.owned().len(),
+                     connectors: book.owned().iter().cloned().collect(),
+                 });
+@@ -533,3 +583,64 @@ pub(crate) fn run(
+         let _ = book.sync(cli, Instant::now());
+     });
+ }
++
++#[cfg(test)]
++mod campus_tests {
++    use super::*;
++
++    #[test]
++    fn slow_or_legacy_peers_do_not_mask_a_verified_exchange() {
++        let now = Instant::now();
++        let id = Uuid::new_v4();
++        let legacy = Uuid::new_v4();
++        let peers = [(legacy, Ipv4Addr::LOCALHOST), (id, Ipv4Addr::LOCALHOST)];
++        let mut query = CampusQuery {
++            known: [id, legacy].into(),
++            forwards: Default::default(),
++            cursor: 0,
++            retry: Default::default(),
++            verified: Default::default(),
++            stage: "waiting_reply",
++        };
++        assert_eq!(query.next_peer(&peers, now), Some(peers[0]));
++        assert_eq!(query.next_peer(&peers, now), Some(peers[1]));
++        assert_eq!(query.next_peer(&peers, now), None);
++        query.verified.insert(id, now + Duration::from_secs(35));
++        assert_eq!(query.status(now), "verified");
++        assert_eq!(
++            query.next_peer(&peers, now + Duration::from_secs(18)),
++            Some(peers[0])
++        );
++        assert_eq!(query.status(now + Duration::from_secs(36)), "waiting_reply");
++        query.verified.insert(id, now + Duration::from_secs(70));
++        query.known.remove(&id);
++        assert_eq!(query.status(now + Duration::from_secs(37)), "waiting_reply");
++    }
++
++    #[test]
++    fn accepts_only_distinct_campus_hosts_and_dedicated_ports() {
++        let profile = Profile::fixture();
++        let own = CampusEndpoint {
++            ip: Ipv4Addr::new(10, 7, 0, 3),
++            port: 41112,
++        };
++        let other = CampusEndpoint {
++            ip: Ipv4Addr::new(10, 7, 1, 5),
++            port: 41124,
++        };
++        assert!(other.valid_for(&profile, own));
++        for ip in [
++            own.ip,
++            profile.virtual_ip,
++            Ipv4Addr::LOCALHOST,
++            Ipv4Addr::UNSPECIFIED,
++            Ipv4Addr::new(192, 0, 2, 1),
++            Ipv4Addr::new(192, 168, 1, 1),
++        ] {
++            assert!(!CampusEndpoint { ip, ..other }.valid_for(&profile, own));
++        }
++        for port in [0, 22, 11010, 21128, 41110, 41128] {
++            assert!(!CampusEndpoint { port, ..other }.valid_for(&profile, own));
++        }
++    }
++}
+diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-core/src/discovery/igd.rs
+index a850585..08e09f7 100644
+--- a/crates/directlink-core/src/discovery/igd.rs
++++ b/crates/directlink-core/src/discovery/igd.rs
+@@ -12,7 +12,6 @@ use std::{
+ use url::Url;
+ use uuid::Uuid;
+ 
+-const EXTERNAL: u16 = 11010;
+ const LEASE: u32 = 180;
+ const SEARCH:&[u8]=b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+ const SERVICES: [&str; 3] = [
+@@ -132,23 +131,25 @@ impl Gateway {
+                 .send()?,
+         )
+     }
+-    fn entry(&self, proto: &str) -> Result<Option<(String, Ipv4Addr, u16)>> {
+-        let xml = self.call("GetSpecificPortMappingEntry", &key(proto))?;
++    fn entry(&self, proto: &str, external: u16) -> Result<Option<Entry>> {
++        let xml = self.call("GetSpecificPortMappingEntry", &key(proto, external))?;
+         let doc = Document::parse(&xml)?;
+         if value(&doc, "errorCode") == Some("714") {
+             return Ok(None);
+         }
+-        Ok(Some((
+-            value(&doc, "NewPortMappingDescription")
++        Ok(Some(Entry {
++            tag: value(&doc, "NewPortMappingDescription")
+                 .unwrap_or("")
+                 .to_owned(),
+-            value(&doc, "NewInternalClient")
++            client: value(&doc, "NewInternalClient")
+                 .context("IGD lookup failed")?
+                 .parse()?,
+-            value(&doc, "NewInternalPort")
++            internal: value(&doc, "NewInternalPort")
+                 .context("IGD port unavailable")?
+                 .parse()?,
+-        )))
++            duration: value(&doc, "NewLeaseDuration").unwrap_or("0").parse()?,
++            enabled: matches!(value(&doc, "NewEnabled"), Some("1" | "true")),
++        }))
+     }
+     fn change(&self, action: &str, args: &str) -> Result<()> {
+         let xml = self.call(action, args)?;
+@@ -161,71 +162,241 @@ impl Gateway {
+         Ok(())
+     }
+ }
+-fn key(proto: &str) -> String {
+-    format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{EXTERNAL}</NewExternalPort><NewProtocol>{proto}</NewProtocol>")
++fn key(proto: &str, external: u16) -> String {
++    format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{external}</NewExternalPort><NewProtocol>{proto}</NewProtocol>")
+ }
++
++// Peers may only suggest ports in this small range. 11010 belongs to older
++// installations and may already serve a completely separate EasyTier network.
++const FIRST: u16 = 41112;
++const COUNT: u16 = 16;
++
++pub(super) fn valid_port(port: u16) -> bool {
++    (FIRST..FIRST + COUNT).contains(&port)
++}
++
++fn select_port(node: Uuid, mut free: impl FnMut(&str, u16) -> Result<bool>) -> Result<u16> {
++    let initial = node.as_u128() as u16 % COUNT;
++    for i in 0..COUNT {
++        let port = FIRST + (initial + i) % COUNT;
++        if free("UDP", port)? && free("TCP", port)? {
++            return Ok(port);
++        }
++    }
++    anyhow::bail!("no available campus port")
++}
++
++#[derive(PartialEq, Eq)]
++struct Entry {
++    tag: String,
++    client: Ipv4Addr,
++    internal: u16,
++    duration: u32,
++    enabled: bool,
++}
++
+ pub(super) struct Lease {
+     gateway: Gateway,
+     tag: String,
+     ports: Ports,
+-    pub wan: Ipv4Addr,
++    pub endpoint: super::CampusEndpoint,
+ }
+ impl Lease {
+-    pub fn open(network: &Network, listeners: &[String], node: Uuid) -> Result<Self> {
++    pub fn open(
++        network: &Network,
++        listeners: &[String],
++        profile: &crate::config::Profile,
++    ) -> Result<Self> {
+         let gateway = Gateway::find(network)?;
+         let ports = Ports::for_ip(listeners, gateway.local);
+         ensure!(
+             ports.tcp != 0 && ports.udp != 0,
+             "both EasyTier listeners required"
+         );
++        let external = select_port(profile.node_id, |proto, port| {
++            Ok(gateway.entry(proto, port)?.is_none())
++        })?;
+         let mut lease = Self {
+             gateway,
+-            tag: format!("DirectLink-{}", node.simple()),
++            // A new lease has a unique tag even when an old instance used the same port.
++            tag: format!("DD-{}", &Uuid::new_v4().simple().to_string()[..16]),
+             ports,
+-            wan: Ipv4Addr::UNSPECIFIED,
++            endpoint: super::CampusEndpoint {
++                ip: Ipv4Addr::UNSPECIFIED,
++                port: external,
++            },
+         };
+-        lease.renew()?;
++        lease.renew(profile)?;
+         Ok(lease)
+     }
+-    pub fn renew(&mut self) -> Result<()> {
++    fn owns(&self, mapping: &Entry, port: u16) -> bool {
++        mapping.tag == self.tag && mapping.client == self.gateway.local && mapping.internal == port
++    }
++    fn map(&self, proto: &str, port: u16) -> Result<()> {
++        let external = self.endpoint.port;
++        ensure!(
++            self.gateway
++                .entry(proto, external)?
++                .is_none_or(|entry| self.owns(&entry, port)),
++            "gateway port already owned"
++        );
++        let args =
++            format!(
++            "{}<NewInternalPort>{port}</NewInternalPort><NewInternalClient>{}</NewInternalClient>\
++             <NewEnabled>1</NewEnabled><NewPortMappingDescription>{}</NewPortMappingDescription>\
++             <NewLeaseDuration>{LEASE}</NewLeaseDuration>",
++            key(proto, external), self.gateway.local, self.tag
++        );
++        self.gateway.change("AddPortMapping", &args)?;
++        ensure!(
++            self.gateway.entry(proto, external)?.is_some_and(|entry| {
++                self.owns(&entry, port) && entry.enabled && (90..=LEASE).contains(&entry.duration)
++            }),
++            "gateway did not confirm a bounded lease"
++        );
++        Ok(())
++    }
++    pub fn renew(&mut self, profile: &crate::config::Profile) -> Result<()> {
+         let xml = self.gateway.call("GetExternalIPAddress", "")?;
+         let wan = value(&Document::parse(&xml)?, "NewExternalIPAddress")
+             .ok_or_else(|| anyhow!("no WAN address"))?
+             .parse::<Ipv4Addr>()?;
+         ensure!(
+-            !wan.is_unspecified()
+-                && !wan.is_loopback()
+-                && !wan.is_multicast()
+-                && !wan.is_broadcast(),
+-            "invalid router WAN"
++            super::campus_address(profile, wan),
++            "WAN outside campus network"
+         );
+-        for (proto, port) in [("TCP", self.ports.tcp), ("UDP", self.ports.udp)] {
+-            let expected = (self.tag.clone(), self.gateway.local, port);
+-            ensure!(
+-                self.gateway
+-                    .entry(proto)?
+-                    .is_none_or(|entry| entry.0 == self.tag && entry.1 == self.gateway.local),
+-                "gateway port already owned"
+-            );
+-            let args=format!("{}<NewInternalPort>{port}</NewInternalPort><NewInternalClient>{}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{}</NewPortMappingDescription><NewLeaseDuration>{LEASE}</NewLeaseDuration>",key(proto),self.gateway.local,self.tag);
+-            self.gateway.change("AddPortMapping", &args)?;
+-            ensure!(
+-                self.gateway.entry(proto)? == Some(expected),
+-                "gateway did not confirm lease"
+-            );
+-        }
+-        self.wan = wan;
++        self.map("UDP", self.ports.udp)?;
++        self.map("TCP", self.ports.tcp)?;
++        self.endpoint.ip = wan;
+         Ok(())
+     }
+ }
+ impl Drop for Lease {
+     fn drop(&mut self) {
+         for (proto, port) in [("TCP", self.ports.tcp), ("UDP", self.ports.udp)] {
+-            if self.gateway.entry(proto).ok().flatten()
+-                == Some((self.tag.clone(), self.gateway.local, port))
++            let external = self.endpoint.port;
++            if self
++                .gateway
++                .entry(proto, external)
++                .ok()
++                .flatten()
++                .is_some_and(|entry| self.owns(&entry, port))
+             {
+-                let _ = self.gateway.change("DeletePortMapping", &key(proto));
++                let _ = self
++                    .gateway
++                    .change("DeletePortMapping", &key(proto, external));
+             }
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn skips_both_protocols_and_wraps_without_touching_legacy_ports() {
++        let id = Uuid::from_u128(15);
++        let chosen = select_port(id, |proto, port| {
++            assert!(valid_port(port));
++            Ok(!matches!((proto, port), ("TCP", 41127) | ("UDP", 41112)))
++        })
++        .unwrap();
++        assert_eq!(chosen, 41113);
++        assert!(select_port(id, |_, _| Ok(false)).is_err());
++        assert!(select_port(id, |_, _| Err(anyhow!("query failed"))).is_err());
++        assert!(!valid_port(11010));
++        assert!(!valid_port(41110));
++        assert!(!valid_port(41128));
++    }
++
++    #[test]
++    fn partial_setup_releases_only_the_verified_udp_lease() {
++        use std::io::{BufRead, BufReader, Write};
++        use std::net::TcpListener;
++
++        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
++        let control = format!("http://{}/control", listener.local_addr().unwrap())
++            .parse()
++            .unwrap();
++        listener.set_nonblocking(true).unwrap();
++        let server = std::thread::spawn(move || {
++            let limit = std::time::Instant::now() + Duration::from_secs(8);
++            let vacant = "<errorCode>714</errorCode>";
++            let ours = "<NewInternalClient>192.0.2.7</NewInternalClient><NewInternalPort>51671</NewInternalPort>\
++                        <NewEnabled>1</NewEnabled><NewLeaseDuration>180</NewLeaseDuration>\
++                        <NewPortMappingDescription>fixture</NewPortMappingDescription>";
++            let theirs = ours.replace("fixture", "other");
++            for (action, proto, reply) in [
++                ("GetSpecificPortMappingEntry", "UDP", vacant),
++                ("AddPortMapping", "UDP", "<AddPortMappingResponse/>"),
++                ("GetSpecificPortMappingEntry", "UDP", ours),
++                ("GetSpecificPortMappingEntry", "TCP", theirs.as_str()),
++                ("GetSpecificPortMappingEntry", "TCP", theirs.as_str()),
++                ("GetSpecificPortMappingEntry", "UDP", ours),
++                ("DeletePortMapping", "UDP", "<DeletePortMappingResponse/>"),
++            ] {
++                let mut stream = loop {
++                    assert!(std::time::Instant::now() < limit, "IGD request timeout");
++                    match listener.accept() {
++                        Ok((stream, _)) => break stream,
++                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
++                            std::thread::sleep(Duration::from_millis(2))
++                        }
++                        Err(e) => panic!("mock IGD accept: {e}"),
++                    }
++                };
++                stream.set_nonblocking(false).unwrap();
++                stream
++                    .set_read_timeout(Some(Duration::from_secs(2)))
++                    .unwrap();
++                let mut reader = BufReader::new(&stream);
++                let mut length = 0;
++                for line in reader.by_ref().lines() {
++                    let line = line.unwrap();
++                    if line.is_empty() {
++                        break;
++                    }
++                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
++                        length = value.trim().parse().unwrap();
++                    }
++                }
++                let mut bytes = vec![0; length];
++                reader.read_exact(&mut bytes).unwrap();
++                let xml = String::from_utf8(bytes).unwrap();
++                assert!(xml.contains(&format!("<u:{action} ")));
++                assert!(xml.contains(&key(proto, FIRST)));
++                if action == "AddPortMapping" {
++                    assert!(xml.contains("<NewLeaseDuration>180</NewLeaseDuration>"));
++                }
++                let body = format!("<response>{reply}</response>");
++                write!(
++                    stream,
++                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
++                    body.len()
++                )
++                .unwrap();
++            }
++        });
++        let lease = Lease {
++            gateway: Gateway {
++                control,
++                service: SERVICES[1],
++                local: Ipv4Addr::new(192, 0, 2, 7),
++            },
++            tag: "fixture".into(),
++            ports: Ports {
++                tcp: 51671,
++                udp: 51671,
++            },
++            endpoint: super::super::CampusEndpoint {
++                ip: Ipv4Addr::UNSPECIFIED,
++                port: FIRST,
++            },
++        };
++        lease.map("UDP", 51671).unwrap();
++        assert!(lease.map("TCP", 51671).is_err());
++        drop(lease);
++        server.join().unwrap();
++    }
++}
+diff --git a/crates/directlink-core/src/maintenance.rs b/crates/directlink-core/src/maintenance.rs
+index 55ef790..7e805c8 100644
+--- a/crates/directlink-core/src/maintenance.rs
++++ b/crates/directlink-core/src/maintenance.rs
+@@ -73,6 +73,7 @@ impl Maintenance {
+                 } else {
+                     "disabled"
+                 },
++                mapped_port: None,
+                 owned_connectors: 0,
+                 connectors: Vec::new(),
+                 metadata: "waiting_peer",

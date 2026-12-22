@@ -36,6 +36,7 @@ def licenses():
         "GPL-3.0.txt": ROOT / "vendor/easytier/COPYING",
         "THIRD_PARTY_NOTICES.md": ROOT / "THIRD_PARTY_NOTICES.md",
         "easytier-2.6.4-zero-npcap.patch": ROOT / "patches/easytier-2.6.4-zero-npcap.patch",
+        "easytier-2.6.4-linux-udp.patch": ROOT / "patches/easytier-2.6.4-linux-udp.patch",
         "sidecar-pins.json": ROOT / "vendor/easytier/pins.json",
     }
     for name in ("Flutter-BSD.txt", "WiX-MS-RL.txt", "AppImage-runtime-MIT.txt", "aom.txt",

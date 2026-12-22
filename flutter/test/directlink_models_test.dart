@@ -123,6 +123,11 @@ class FakeBackend extends DirectLinkBackend {
             'tun_enabled': true,
             'exclusions': ['192.0.2.0/24']
           },
+          'discovery': {
+            'gateway': options['upnp'] == true ? 'mapped' : 'disabled',
+            'mapped_port': options['upnp'] == true ? 41121 : null,
+            'metadata': 'verified',
+          },
           'pba': {
             'state': 'probing',
             'blocks': [
@@ -493,6 +498,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(api.options['bind_device'], true);
     expect(api.options['stun_servers'], ['stun.invalid']);
+    await tester.ensureVisible(find.text('校内 UPnP 加速'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('端口 41121'), findsNothing);
+    await tester.tap(find.text('校内 UPnP 加速'));
+    await tester.pumpAndSettle();
+    expect(api.options['upnp'], isTrue);
+    expect(find.textContaining('端口 41121'), findsOneWidget);
+    expect(find.textContaining('地址交换 · 已核实'), findsOneWidget);
     await tester.tap(find.text('网络诊断').first);
     await tester.pumpAndSettle();
     await tester.tap(find.text('开始体检'));

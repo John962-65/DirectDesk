@@ -24,11 +24,11 @@
     }
   },
   "linux-x64": {
-    "directory": "easytier-linux-x86_64",
-    "sha256": "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6",
+    "archive": "linux-x64-udp.zip",
+    "sha256": "5b03fa6aaed5474239844010999965a6543af406de435c156f63904ac73a7f60",
     "files": {
-      "easytier-core": "35b854e0c5853c02733870488c977200f6aa06d09c08d5dc7f9f9e150e7be8d5",
-      "easytier-cli": "8da66644ec50dcf618fccf76780991f52dfbe2939797abc0efe0ef4d4c4d3383"
+      "easytier-core": "86c8e0b8e3c41bf113f42c49a0e355a85e921033f3eee6a870375f649fa4b6a7",
+      "easytier-cli": "4737ee288bcdd4e14f07811349650de01d94d12194531f08fc2f639f984d50a4"
     }
   },
   "win32-x64": {
