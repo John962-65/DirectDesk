@@ -167,6 +167,10 @@ def private(binary, bins, accounts):
         key = client.call("device_key")
         gui.call("trust_device", peer=client.uuid, public_key=key)
         login("hold")
+        probes = client.call("fixture_idle")
+        assert probes >= 2
+        assert client.call("fixture_refresh")["rtt_ms"] >= 0
+        print(f"PASS trusted desktop idle for 34 s with {probes} heartbeats and a fresh frame", flush=True)
         gui.call("revoke_trust", peer=client.uuid)
         login("prompt")
         gui.call("trust_device", peer=client.uuid, public_key=key)

@@ -128,6 +128,9 @@ mod isolated {
                                     }
                                     _ => {}
                                 },
+                                Some(message::Union::TestDelay(t)) => {
+                                    crate::client::handle_test_delay(t, &mut stream).await;
+                                }
                                 Some(message::Union::VideoFrame(frame)) if authorized => {
                                     use video_frame::Union::*;
                                     if require_hwcodec() {
@@ -160,6 +163,27 @@ mod isolated {
             crate::flutter::sessions::remove_session_by_session_id(&id);
         }
         result?
+    }
+
+    // Model an idle viewer. Only reply to native heartbeats, with no input,
+    // frame refresh requests or other application traffic to hide a timeout.
+    async fn idle_viewer(stream: &mut hbb_common::Stream) -> ResultType<Value> {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(34);
+        let mut probes = 0;
+        loop {
+            let data = match tokio::time::timeout_at(until, stream.next()).await {
+                Ok(data) => data.context("idle desktop closed")??,
+                Err(_) => break,
+            };
+            if let Some(message::Union::TestDelay(t)) = Message::parse_from_bytes(&data)?.union {
+                if !t.from_client {
+                    crate::client::handle_test_delay(t, stream).await;
+                    probes += 1;
+                }
+            }
+        }
+        ensure!(probes >= 2, "server heartbeat stalled");
+        Ok(json!(probes))
     }
 
     // Prove both directions still work on the held stream after a route change.
@@ -280,6 +304,10 @@ mod isolated {
                     q["mode"].as_str().unwrap_or("challenge"),
                     &mut held,
                 ),
+                Some("fixture_idle") => {
+                    let (stream, _) = held.as_mut().context("no established session")?;
+                    executor.block_on(idle_viewer(stream))
+                }
                 Some("fixture_refresh") => {
                     let (stream, _) = held.as_mut().context("no established session")?;
                     executor.block_on(async {
