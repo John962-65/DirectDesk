@@ -13,6 +13,7 @@ import resource
 import secrets
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -230,7 +231,7 @@ class Screen:
         )
 
 
-def private(binary, bundle, managed):
+def private(binary, bundle, managed, id_mode):
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
@@ -272,7 +273,11 @@ def private(binary, bundle, managed):
         local_display = os.environ["DISPLAY"]
         os.environ["DISPLAY"] = remote_display
         try:
-            host = Instance(stack, root, "host", binary, bins)
+            if managed and id_mode:
+                host = Instance(stack, root, "host", binary, bins, "receiver-service")
+                display = Instance(stack, root, "display", binary, bins, "receiver-agent")
+            else:
+                host = display = Instance(stack, root, "host", binary, bins)
             run(["xsetroot", "-solid", "#cc269c"])
         finally:
             os.environ["DISPLAY"] = local_display
@@ -304,7 +309,18 @@ def private(binary, bundle, managed):
         for part in ["lib", "data"]:
             (app / part).symlink_to(bundle / part)
         (app / "sidecar").mkdir()
-        (app / "sidecar/easytier-cli").symlink_to(bins / "easytier-cli")
+        cli = app / "sidecar/easytier-cli"
+        if id_mode == "fallback":
+            # Refuse only the test client's new desktop forward, after discovery.
+            cli.write_text(
+                '#!/bin/sh\nset -eu\n'
+                'case " $* " in *" port-forward add tcp "*":21128 "*) '
+                ': > "$FIXTURE_PID_FILE.blocked"; exit 1;; esac\n'
+                'exec "$FIXTURE_CLI" "$@"\n'
+            )
+            cli.chmod(0o700)
+        else:
+            cli.symlink_to(bins / "easytier-cli")
         wrapper = app / "sidecar/easytier-core"
         wrapper.write_text(
             '#!/bin/sh\numask 077\nprintf "%s\\n" "$$" > "$FIXTURE_PID_FILE"\n'
@@ -313,12 +329,25 @@ def private(binary, bundle, managed):
         wrapper.chmod(0o700)
         client_config = root / "client-config"
         fake_mihomo(stack, client_config)
-        if not managed:
+        if not managed or id_mode:
             defaults = client_config / "directdesk" / "DirectDesk_default.toml"
             defaults.parent.mkdir(exist_ok=True)
             defaults.write_text('[options]\nshow_quality_monitor = "Y"\n')
             # No physical adapter exists in this namespace to generate an ID.
             (defaults.parent / "DirectDesk.toml").write_text('id = "321654987"\n')
+        if id_mode:
+            authority = display.call("fixture_id_service")
+            (client_config / "directdesk" / "DirectDesk2.toml").write_text(
+                f'[options]\ncustom-rendezvous-server = "127.0.0.1:{authority["port"]}"\n'
+                f'key = "{authority["authority"]}"\n'
+            )
+        if id_mode == "forced":
+            peers = client_config / "directdesk/peers"
+            peers.mkdir(exist_ok=True)
+            (peers / "123456789.toml").write_text(
+                '[info]\nplatform = "Linux"\nusername = "fixture"\nhostname = "test"\n'
+                '[options]\nforce-always-relay = "Y"\n'
+            )
         downloads = Path.home() / "Downloads"
         downloads.mkdir(exist_ok=True)
         (client_config / "user-dirs.dirs").write_text(
@@ -330,6 +359,7 @@ def private(binary, bundle, managed):
             XDG_DATA_HOME=str(root / "data"),
             FIXTURE_PID_FILE=str(root / "client.pid"),
             FIXTURE_CORE=str(bins / "easytier-core"),
+            FIXTURE_CLI=str(bins / "easytier-cli"),
             GDK_BACKEND="x11",
             XDG_SESSION_TYPE="x11",
             LIBGL_ALWAYS_SOFTWARE="1",
@@ -342,7 +372,8 @@ def private(binary, bundle, managed):
         if managed:
             stale = client_config / "directdesk" / "DirectDesk2.toml"
             stale.parent.mkdir(exist_ok=True)
-            stale.write_text('[options]\ndirect-server = "Y"\ndirect-access-port = "21118"\n')
+            if not id_mode:
+                stale.write_text('[options]\ndirect-server = "Y"\ndirect-access-port = "21118"\n')
             service = background(stack, [app / "rustdesk", "--service"], env)
             wait("protected service listener", lambda: Path("/tmp/DirectDesk-service/ipc_service").is_socket())
             # The sandbox has no logind seat to launch the display agent.
@@ -401,6 +432,44 @@ def private(binary, bundle, managed):
             assert agent.poll() is None
             reserve_rustdesk_ports(stack)
             print("PASS installed agent leaves both standalone RustDesk ports free", flush=True)
+        def relay_active():
+            return bool(run(["ss", "-Hnt", "state", "established", "sport", "=", f':{authority["relay"]}']).strip())
+
+        def connect_id():
+            if id_mode == "forced":
+                assert 'force-always-relay = "Y"' in (peers / "123456789.toml").read_text()
+            screen.click("输入对方 ID")
+            run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
+            run(["xdotool", "type", "--clearmodifiers", "--delay", "35", "123 456 789"])
+            screen.wait("synthetic device ID entered", lambda:
+                        screen.find("输入对方 ID").queryText().getText(0, -1) == "123 456 789", timeout=8)
+            run(["xdotool", "key", "--clearmodifiers", "Return"])
+
+        def password_login():
+            screen.see("Password")
+            screen.see("Remember password", exact=True)
+            run(["xdotool", "windowactivate", "--sync", win])
+            x, y = screen.wait("painted password editor", lambda: password_field_point(screen.screenshot()), timeout=20)
+            run(["xdotool", "mousemove", str(x), str(y), "click", "1"])
+            # Wait for the animated dialog to take focus even on a busy
+            # software-rendering runner. The password only crosses stdin.
+            run(["xdotool", "sleep", "0.25", "key", "--clearmodifiers", "ctrl+a"])
+            run(["xdotool", "type", "--clearmodifiers", "--delay", "80", "--file", "-"],
+                input=display.call("fixture_password").encode())
+            run(["xdotool", "sleep", "0.2", "key", "--clearmodifiers", "Return"])
+            screen.wait("password dialog closed", lambda: screen.find("Remember password", exact=True) is None, timeout=30)
+
+        if id_mode == "guest":
+            connect_id()
+            password_login()
+            screen.wait("guest desktop", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[0]) > 250, timeout=90)
+            assert windows() == [win] and not (root / "client.pid").exists()
+            assert relay_active() and not screen.find("隧道延迟")
+            screen.see("中继")
+            print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
+            host.exit()
+            release_check(hostfd)
+            return
         screen.click("前往配对")
         run(["xdotool", "windowactivate", "--sync", win])
         screen.click("粘贴配对码")
@@ -426,7 +495,7 @@ def private(binary, bundle, managed):
         screen.wait("GUI sidecar", pidfile.is_file)
         clientfd = os.pidfd_open(int(pidfile.read_text()))
         stack.callback(os.close, clientfd)
-        if managed:
+        if managed and not id_mode:
             pid = int(pidfile.read_text())
             run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
             assert client.wait(timeout=20) == 0
@@ -466,11 +535,17 @@ def private(binary, bundle, managed):
         print("PASS unpaired release UI, join, QR and sensitive clipboard", flush=True)
 
         hardware = "DIRECTDESK_LAB_REQUIRE_HW" in os.environ
+        rpc = (root / "client.pid.rpc").read_text().strip()
+        assert rpc.startswith("127.0.0.1:")
+        node_id = re.search(r'^node_id = "([a-f0-9-]+)"', profile.read_text(), re.M)[1]
+
+        def desktop_ports():
+            rules = json.loads(run([bins / "easytier-cli", "-p", rpc, "-i", node_id,
+                                    "-o", "json", "port-forward", "list"]))["cfgs"]
+            assert any(r["bind_addr"]["port"] == 0 and r["bind_addr"] == r["dst_addr"] for r in rules)
+            return {r["bind_addr"]["port"] for r in rules if r["dst_addr"]["port"] == 21128}
+
         if hardware:
-            # The GUI's sidecar only accepts RPC on its own loopback endpoint.
-            rpc = (root / "client.pid.rpc").read_text().strip()
-            assert rpc.startswith("127.0.0.1:")
-            node_id = re.search(r'^node_id = "([a-f0-9-]+)"', profile.read_text(), re.M)[1]
             endpoint = wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))
             run([bins / "easytier-cli", "-p", rpc, "-i", node_id, "connector", "add", endpoint])
             wait("UDP P2P before login", lambda: host.udp_p2p(bins))
@@ -481,23 +556,41 @@ def private(binary, bundle, managed):
         expected_carrier = "udp" if hardware else "tcp"
         path_label = "局域网 · " + expected_carrier.upper()
         screen.see(path_label)
-        screen.click("FixtureReceiver")
-        # RustDesk keeps its first-use Direct IP warning before native password authentication.
-        screen.see("Insecure connection")
-        screen.click("Continue")
-        screen.see("Password")
-        screen.see("Remember password", exact=True)
-        run(["xdotool", "windowactivate", "--sync", win])
-        x, y = screen.wait("painted password editor", lambda: password_field_point(screen.screenshot()), timeout=20)
-        run(["xdotool", "mousemove", str(x), str(y), "click", "1"])
-        run(
-            ["xdotool", "type", "--clearmodifiers", "--delay", "40", "--file", "-"],
-            input=host.call("fixture_password").encode(),
-        )
-        run(["xdotool", "key", "--clearmodifiers", "Return"])
-        screen.wait("password dialog closed", lambda: screen.find("Remember password", exact=True) is None, timeout=30)
+        if id_mode in ("paired", "trusted"):
+            screen.click("同网设备信任")
+            screen.click("查看本机设备公钥")
+            screen.click("复制公钥")
+            key = clipboard().strip().decode()
+            assert re.fullmatch(r"[A-Za-z0-9_-]{43}", key)
+            host.call("set_trust_mode", enabled=True)
+            host.call("trust_device", peer=node_id, public_key=key)
+            if id_mode == "paired":
+                host.call("revoke_trust", peer=node_id)
+        if id_mode:
+            connect_id()
+        else:
+            screen.click("FixtureReceiver")
+            # Legacy card sessions keep the native first-use warning.
+            screen.see("Insecure connection")
+            screen.click("Continue")
+        if managed and id_mode == "paired":
+            screen.see("Remember password", exact=True)
+            assert not relay_active()
+            previous_ports = desktop_ports()
+            assert len(previous_ports) == 1
+            screen.click("Cancel", exact=True)
+            screen.wait("cancelled login releases its desktop", lambda: not desktop_ports(), timeout=10)
+            screen.see("输入对方 ID")
+            connect_id()
+            screen.see("Remember password", exact=True)
+            assert desktop_ports() == previous_ports
+            print("PASS cancelled login releases the private socket and reconnects on the same port", flush=True)
+        if id_mode != "trusted":
+            password_login()
 
         def frame(color):
+            if screen.find("Wrong password"):
+                raise RuntimeError("fixture password rejected")
             _, colors = screen.sample()
             return frame_hits(colors, color) > 250
 
@@ -519,7 +612,17 @@ def private(binary, bundle, managed):
 
         screen.wait("second remote frame on client", second_frame, timeout=90)
         assert windows() == [win], "native session opened an extra window"
-        if not managed:
+        if id_mode in ("fallback", "forced"):
+            if id_mode == "fallback":
+                assert (root / "client.pid.blocked").is_file()
+            assert relay_active() and not screen.find("隧道延迟")
+            assert not desktop_ports()
+            screen.see("中继")
+            print(f"PASS {id_mode} retains signed native relay and password login", flush=True)
+        elif id_mode:
+            screen.wait("ID relay retired before desktop frames", lambda: not relay_active(), timeout=5)
+            print("PASS signed ID relay replaced with authenticated private direct connection", flush=True)
+        if not managed and id_mode not in ("fallback", "forced"):
             for label in ("FPS", "Codec", "隧道延迟", "隧道丢包", path_label):
                 screen.see(label)
             if hardware:
@@ -532,11 +635,41 @@ def private(binary, bundle, managed):
                 print("PASS release client displayed UDP P2P frames using", codec, flush=True)
             print("PASS native quality monitor and live DirectLink metrics", flush=True)
         print(
-            "PASS native password and two distinct captured frames in the original window",
+            f"PASS {id_mode or 'card'} authentication and two captured frames in the original window",
             flush=True,
         )
 
         screen.click("DirectLink", exact=True)
+        if id_mode in ("paired", "trusted"):
+            ports = desktop_ports()
+            assert len(ports) == 1
+            for reopen in (connect_id, lambda: screen.click("FixtureReceiver")):
+                reopen()
+                screen.wait("same desktop from ID or card", lambda: frame(FRAME_COLORS[1]), timeout=15)
+                assert not screen.find("Insecure connection") and windows() == [win]
+                assert not relay_active() and desktop_ports() == ports
+                screen.click("DirectLink", exact=True)
+            print("PASS repeated ID and card share one private desktop and stable forward", flush=True)
+        if managed:
+            assert agent.poll() is None and service.poll() is None
+            if id_mode == "paired":
+                # Kill only the private child we just launched. No GUI cleanup
+                # hook should be needed for the IPC lease to expire.
+                client.kill()
+                assert client.wait(timeout=20) == -signal.SIGKILL
+            else:
+                run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
+                assert client.wait(timeout=20) == 0
+            wait("desktop forward released after GUI exit", lambda: not desktop_ports(), timeout=10)
+            assert service.poll() is None and not select.select([clientfd], [], [], 0)[0]
+            service.terminate()
+            assert service.wait(timeout=30) == 0
+            release_check(clientfd)
+            display.exit()
+            host.exit()
+            release_check(hostfd)
+            print("PASS signed ID across two service owners, GUI exit releases the desktop forward and keeps the tunnel", flush=True)
+            return
         screen.click("代理与加速")
         screen.see("控制器 · HTTP")
         screen.click("本机信令模式")
@@ -623,14 +756,17 @@ def main():
     p.add_argument("bundle", type=Path)
     p.add_argument("--isolated", action="store_true")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--id-mode", choices=["guest", "paired", "trusted", "fallback", "forced"], help="use a signed loopback ID service")
     mode.add_argument("--nvidia", action="store_true", help="verify rendered H.264/H.265 over UDP P2P on an NVIDIA workstation")
-    mode.add_argument("--service", action="store_true", help="launch the release service and reopen the attached window")
+    p.add_argument("--service", action="store_true", help="use a service-owned tunnel and an attached desktop")
     args = p.parse_args()
+    if args.service and (args.nvidia or args.id_mode not in (None, "paired", "trusted")):
+        p.error("--service supports standalone attachment or the paired and trusted ID modes")
     binary, bundle = args.test_binary.resolve(strict=True), args.bundle.resolve(
         strict=True
     )
     if args.isolated:
-        private(binary, bundle, args.service)
+        private(binary, bundle, args.service, args.id_mode)
         return
     cmd = [
         "bwrap",
@@ -688,7 +824,7 @@ def main():
             str(binary),
             str(bundle),
             "--isolated",
-        ] + (["--service"] if args.service else []),
+        ] + (["--service"] if args.service else []) + (["--id-mode", args.id_mode] if args.id_mode else []),
         check=True,
     )
 

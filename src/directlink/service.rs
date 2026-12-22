@@ -16,6 +16,7 @@ use std::{
 pub(crate) enum Wire {
     Command(Command),
     Native(Native),
+    Desktop(Uuid),
     Accept,
     Probe,
     Ready,
@@ -30,6 +31,10 @@ impl fmt::Debug for Wire {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Native {
+    DisplayDevice,
+    DirectPeer {
+        hint: Vec<u8>,
+    },
     Forward {
         peer: Uuid,
         service: String,
@@ -106,7 +111,9 @@ impl Wire {
         matches!(
             self,
             Self::Accept
-                | Self::Native(Native::Challenge { .. } | Native::Redeem { .. })
+                | Self::Native(
+                    Native::DisplayDevice | Native::Challenge { .. } | Native::Redeem { .. }
+                )
                 | Self::Native(Native::ProxyTargets)
         )
     }
@@ -206,6 +213,23 @@ pub(crate) async fn handle(wire: Wire, mut stream: ipc::Connection, peer: Peer) 
         let _ = stream.send(&Data::DirectDesk(Wire::Ready)).await;
         return;
     }
+    if let Wire::Desktop(device) = wire {
+        let Ok((address, _lease)) = worker::desktop(device, Some(peer)).await else {
+            let _ = stream.send(&Data::DirectDesk(Wire::Unavailable)).await;
+            return;
+        };
+        if stream
+            .send(&Data::DirectDesk(Wire::Answer(json!(address))))
+            .await
+            .is_ok()
+        {
+            // The authenticated caller keeps this socket open for its lease.
+            // Reading one byte detects exit without accepting another command.
+            use tokio::io::AsyncReadExt;
+            let _ = stream.into_directdesk_transport().read_u8().await;
+        }
+        return;
+    }
     let accept = matches!(wire, Wire::Accept);
     let display = accept.then(|| peer.clone());
     let result = worker::service_request(peer, wire).await;
@@ -283,6 +307,20 @@ async fn agent_loop() {
 impl Backend {
     pub(super) async fn native(&mut self, op: Native) -> ResultType<Value> {
         let request = match op {
+            Native::DisplayDevice => {
+                ensure!(
+                    self.listener
+                        .as_ref()
+                        .is_some_and(listener::Listener::enabled),
+                    "control unavailable"
+                );
+                return Ok(json!(Profile::load(&self.home)?.node_id));
+            }
+            Native::DirectPeer { hint } => {
+                let status = self.net.subscribe();
+                let peer = route::candidate(&status.borrow(), &hint);
+                return Ok(json!(peer));
+            }
             Native::Forward { peer, service } => {
                 ensure!(
                     matches!(service.as_str(), SERVICE | "ssh"),
@@ -336,7 +374,7 @@ impl Backend {
 
 /// Checked on the same serialized owner worker that performs the operation. Claim before
 /// persisting any network material. An interrupted enrollment can only be resumed by its owner.
-fn authorize(home: &Path, peer: &Peer, wire: &Wire) -> ResultType<bool> {
+pub(super) fn authorize(home: &Path, peer: &Peer, wire: &Wire) -> ResultType<bool> {
     let path = home.join("service-owner");
     let owner = match directlink_platform::read_private(&path) {
         Ok(bytes) => Some(String::from_utf8(bytes)?),
@@ -350,7 +388,8 @@ fn authorize(home: &Path, peer: &Peer, wire: &Wire) -> ResultType<bool> {
     };
     let owned = owner.as_deref() == Some(&peer.account);
     match wire {
-        Wire::Accept | Wire::Native(Native::Challenge { .. } | Native::Redeem { .. }) => {
+        Wire::Accept
+        | Wire::Native(Native::DisplayDevice | Native::Challenge { .. } | Native::Redeem { .. }) => {
             ensure!(
                 peer.display && (peer.system_display || owned),
                 "display unavailable"
@@ -371,7 +410,9 @@ fn authorize(home: &Path, peer: &Peer, wire: &Wire) -> ResultType<bool> {
                 return Ok(true);
             }
         }
-        Wire::Command(_) | Wire::Native(_) => ensure!(owned, "different service profile owner"),
+        Wire::Command(_) | Wire::Native(_) | Wire::Desktop(_) => {
+            ensure!(owned, "different service profile owner")
+        }
         _ => bail!("invalid service operation"),
     }
     Ok(false)
@@ -441,10 +482,16 @@ mod tests {
             &trust,
             &pair,
             &Wire::Native(Native::Report { markdown: false }),
+            &Wire::Desktop(Uuid::new_v4()),
+            &Wire::Native(Native::DirectPeer { hint: vec![] }),
         ] {
             assert!(authorize(&dir, &other, op).is_err());
             assert!(authorize(&dir, &greeter, op).is_err());
         }
+        let identity = Wire::Native(Native::DisplayDevice);
+        assert!(authorize(&dir, &owner, &identity).is_err());
+        assert!(authorize(&dir, &peer("second", true, false), &identity).is_err());
+        assert!(!authorize(&dir, &peer("first", true, false), &identity)?);
         assert!(authorize(&dir, &owner, &Wire::Accept).is_err());
         assert!(authorize(&dir, &peer("second", true, false), &Wire::Accept).is_err());
         assert!(!authorize(

@@ -2,7 +2,13 @@
 
 ## Access and credentials
 
-The ID field on the Devices tab uses the same RustDesk ID service and access policy as Home. Sharing an ID allows a connection request. The host's normal approval and password checks still apply. This path is independent of DirectLink membership, its incoming-control switch and trusted-device grants. Manage access by ID in the native security settings.
+The Devices tab starts ID requests through the configured RustDesk ID service. A reachable ID permits a login request. The host controls access through native approval and password settings. The private incoming-control switch only governs DirectLink access. Disabling it still permits native ID requests under the host’s native policy.
+
+For automatic desktop login, a secure host with private control enabled may include a fresh salted digest of its private device UUID in the encrypted challenge. A controller requires the verified ID signing key, a unique online LAN or P2P match and a second signed RustDesk handshake over the loopback forward. It checks the encrypted response against the same live device before switching. Display names play no part in authentication. The match is scoped to this login. It creates no permanent ID mapping or trust entry.
+
+Until the switch succeeds, the original ID stream stays available. Private setup has a three-second budget. A mismatch, a timeout, an older peer or a forced relay leaves authentication on the original stream. Only a verified private session can request a Mode B grant for that ID. An explicit approval request or a session carrying server control restrictions stays on its original path. To use only the private network, start from a device card. The community P2P-only policy applies to the overlay. Native ID connections have separate relay settings.
+
+Each private desktop socket holds an independent lease on the stable loopback port. In service mode the protected IPC connection owns that lease. Cancelling login, closing the last session or exiting the controller releases its claim. The daemon reclaims unused forwards during its health check. The background tunnel and other active clients keep their own leases.
 
 DirectDesk's private-network path starts with TCP and UDP exposure disabled. The controlled-desktop switch binds the RustDesk direct-IP listener to loopback and adds its internal port to the overlay whitelist. Revoking exposure denies new connections. Use **force disconnect** to tear down existing tunnel sessions. Other RustDesk access methods have their own access settings.
 

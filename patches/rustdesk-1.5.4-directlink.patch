@@ -19,9 +19,10 @@ index 17dc0fc..83c6cc1 100644
        await windowManager.setPreventClose(false);
        await windowManager.close();
 diff --git a/flutter/lib/common/widgets/overlay.dart b/flutter/lib/common/widgets/overlay.dart
+index fc21ef8..a570e5e 100644
 --- a/flutter/lib/common/widgets/overlay.dart
 +++ b/flutter/lib/common/widgets/overlay.dart
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,7 @@ import 'package:get/get.dart';
  import 'package:provider/provider.dart';
  
  import '../../consts.dart';
@@ -29,12 +30,12 @@ diff --git a/flutter/lib/common/widgets/overlay.dart b/flutter/lib/common/widget
  import '../../desktop/widgets/tabbar_widget.dart';
  import '../../models/chat_model.dart';
  import '../../models/model.dart';
-@@ -594,6 +595,8 @@
+@@ -594,6 +595,8 @@ class QualityMonitor extends StatelessWidget {
                    child: Column(
                      crossAxisAlignment: CrossAxisAlignment.start,
                      children: [
-+                      if (qualityMonitorModel.parent.target?.id.startsWith('directlink-') == true)
-+                        SessionMetrics(qualityMonitorModel.parent.target!.id, _row),
++                      if (qualityMonitorModel.parent.target?.ffiModel.directLinkAlias case final alias?)
++                        SessionMetrics(alias, _row),
                        _row("Speed", qualityMonitorModel.data.speed ?? '-'),
                        _row("FPS", qualityMonitorModel.data.fps ?? '-'),
                        // let delay be 0 if fps is 0
@@ -57,9 +58,10 @@ diff --git a/flutter/lib/desktop/pages/desktop_setting_page.dart b/flutter/lib/d
        idWhitelist(),
        ...autoDisconnect(context),
 diff --git a/flutter/lib/desktop/pages/desktop_tab_page.dart b/flutter/lib/desktop/pages/desktop_tab_page.dart
+index 6440e55..f56c1a4 100644
 --- a/flutter/lib/desktop/pages/desktop_tab_page.dart
 +++ b/flutter/lib/desktop/pages/desktop_tab_page.dart
-@@ -11,6 +11,7 @@
+@@ -11,6 +11,7 @@ import 'package:window_manager/window_manager.dart';
  // import 'package:flutter/services.dart';
  
  import '../../common/shared_state.dart';
@@ -67,7 +69,7 @@ diff --git a/flutter/lib/desktop/pages/desktop_tab_page.dart b/flutter/lib/deskt
  
  class DesktopTabPage extends StatefulWidget {
    const DesktopTabPage({Key? key}) : super(key: key);
-@@ -63,6 +64,7 @@
+@@ -63,6 +64,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
          }
        };
      }
@@ -75,7 +77,7 @@ diff --git a/flutter/lib/desktop/pages/desktop_tab_page.dart b/flutter/lib/deskt
    }
  
    @override
-@@ -91,7 +93,7 @@
+@@ -91,11 +93,12 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
  
    @override
    Widget build(BuildContext context) {
@@ -84,7 +86,12 @@ diff --git a/flutter/lib/desktop/pages/desktop_tab_page.dart b/flutter/lib/deskt
          child: Scaffold(
              backgroundColor: Theme.of(context).colorScheme.background,
              body: DesktopTab(
-@@ -105,7 +107,7 @@
+               controller: tabController,
++              tabBuilder: directLinkTabLabel,
+               tail: Offstage(
+                 offstage: bind.isIncomingOnly() || bind.isDisableSettings(),
+                 child: ActionIcon(
+@@ -105,7 +108,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
                    isClose: false,
                  ),
                ),
@@ -174,7 +181,7 @@ index 4ac6b99..ce3d03d 100644
    return EXIT_SUCCESS;
  }
 diff --git a/libs/base/protos/message.proto b/libs/base/protos/message.proto
-index 5f920bc..751254e 100644
+index 5f920bc..bffd969 100644
 --- a/libs/base/protos/message.proto
 +++ b/libs/base/protos/message.proto
 @@ -86,6 +86,7 @@ message LoginRequest {
@@ -185,15 +192,16 @@ index 5f920bc..751254e 100644
  }
  
  message Terminal {
-@@ -333,6 +334,7 @@ message CursorPosition {
+@@ -333,6 +334,8 @@ message CursorPosition {
  message Hash {
    string salt = 1;
    string challenge = 2;
 +  bytes directdesk_session_challenge = 3;
++  bytes directdesk_route = 4;
  }
  
  enum ClipboardFormat {
-@@ -1003,6 +1005,7 @@ message PortForwardChannel {
+@@ -1003,6 +1006,7 @@ message PortForwardChannel {
  }
  
  message Message {
@@ -221,23 +229,56 @@ index 1b3feb1..ade872e 100644
  User=root
  LimitNOFILE=100000
 diff --git a/src/client.rs b/src/client.rs
-index 1558f4d..c0662e2 100644
+index 1558f4d..7e39736 100644
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -437,6 +437,12 @@ impl Client {
+@@ -437,6 +437,11 @@ impl Client {
              bail!("Incoming only mode");
          }
          // to-do: remember the port for each peer, so that we can retry easier
 +        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-+        let directlink_endpoint = crate::directlink::endpoint(peer).await?;
-+        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-+        let directlink_addr = directlink_endpoint.map(|addr| addr.to_string());
-+        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-+        let peer = directlink_addr.as_deref().unwrap_or(peer);
++        if let Some(mut conn) = crate::directlink::endpoint(peer).await? {
++            conn.send(&Message::new()).await?;
++            return Ok(((conn, true, None, None, "TCP"), (0, String::new()), false));
++        }
          if hbb_common::is_ip_str(peer) {
              return Ok((
                  (
-@@ -3792,6 +3798,8 @@ impl LoginConfigHandler {
+@@ -1671,7 +1676,6 @@ impl Client {
+         // Without a trusted identity (absent, or unverifiable under our configured root) no
+         // binding is possible at all; WebRTC then proceeds like TCP's non-secure fallback —
+         // DTLS-encrypted but reported unsecured. TCP/UDP/relay keep their existing behavior.
+-        let is_webrtc = conn.is_webrtc();
+         let mut sign_pk = None;
+         let mut option_pk = None;
+         if !signed_id_pk.is_empty() {
+@@ -1699,6 +1703,16 @@ impl Client {
+                 return Ok(option_pk);
+             }
+         };
++        Self::authenticate_peer(peer_id, sign_pk, conn).await?;
++        Ok(option_pk)
++    }
++
++    pub(crate) async fn authenticate_peer(
++        peer_id: &str,
++        sign_pk: sign::PublicKey,
++        conn: &mut Stream,
++    ) -> ResultType<()> {
++        let is_webrtc = conn.is_webrtc();
+         match timeout(READ_TIMEOUT, conn.next()).await? {
+             Some(res) => {
+                 let bytes = res?;
+@@ -1783,7 +1797,7 @@ impl Client {
+                 bail!("Reset by the peer");
+             }
+         }
+-        Ok(option_pk)
++        Ok(())
+     }
+ 
+     /// Request a relay connection to the server.
+@@ -3792,6 +3806,8 @@ impl LoginConfigHandler {
          } else {
              (my_id, self.id.clone())
          };
@@ -246,7 +287,7 @@ index 1558f4d..c0662e2 100644
          let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
          if avatar.is_empty() {
              avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
-@@ -4697,6 +4705,23 @@ pub async fn handle_hash(
+@@ -4697,6 +4713,23 @@ pub async fn handle_hash(
              return false;
          }
      }
@@ -306,7 +347,7 @@ index b919b52..90bf8ea 100644
                      .arg("-f")
                      .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
 diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
-index dd48213..a6f639b 100644
+index dd48213..2899384 100644
 --- a/src/flutter_ffi.rs
 +++ b/src/flutter_ffi.rs
 @@ -90,6 +90,10 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
@@ -320,16 +361,7 @@ index dd48213..a6f639b 100644
      super::flutter::start_global_event_stream(s, app_type)
  }
  
-@@ -314,6 +318,8 @@ pub fn session_close(session_id: SessionID) {
-         crate::keyboard::release_remote_keys("map");
-         session.close_event_stream(session_id);
-         session.close();
-+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-+        crate::directlink::session_closed(session.lc.read().unwrap().get_id());
-     }
- }
- 
-@@ -1869,6 +1875,20 @@ pub fn main_init(app_dir: String, custom_client_config: String) {
+@@ -1869,6 +1873,20 @@ pub fn main_init(app_dir: String, custom_client_config: String) {
      crate::keyboard::shortcuts::reload_from_config();
  }
  
@@ -661,19 +693,23 @@ diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
              std::thread::spawn(move || {
                  allow_err!(super::lan::start_listening());
 diff --git a/src/server/connection.rs b/src/server/connection.rs
-index f830852..a671cea 100644
+index f830852..744bea1 100644
 --- a/src/server/connection.rs
 +++ b/src/server/connection.rs
-@@ -587,6 +587,8 @@ impl Connection<'_> {
+@@ -587,6 +587,12 @@ impl Connection<'_> {
          let hash = Hash {
              salt,
              challenge: Config::get_auto_password(6),
 +            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
 +            directdesk_session_challenge: crate::directlink::channel::challenge().await.into(),
++            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++            directdesk_route: crate::directlink::route::advertise(
++                stream.is_secured() && control_permissions.is_none() && controlled_context.is_none(),
++            ).await.into(),
              ..Default::default()
          };
          let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
-@@ -716,34 +718,7 @@ impl Connection<'_> {
+@@ -716,34 +722,7 @@ impl Connection<'_> {
          }
          #[cfg(target_os = "android")]
          start_channel(rx_to_cm, tx_from_cm);
@@ -709,7 +745,7 @@ index f830852..a671cea 100644
          let mut test_delay_timer =
              crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
          let mut last_recv_time = Instant::now();
-@@ -1476,6 +1451,37 @@ impl Connection<'_> {
+@@ -1476,6 +1455,37 @@ impl Connection<'_> {
          Ok(())
      }
  
@@ -747,7 +783,7 @@ index f830852..a671cea 100644
      async fn send_permission(&mut self, permission: Permission, enabled: bool) {
          let mut misc = Misc::new();
          misc.set_permission_info(PermissionInfo {
-@@ -3034,7 +3040,9 @@ impl Connection<'_> {
+@@ -3034,7 +3044,9 @@ impl Connection<'_> {
              }
          }
          // After handling CloseReason messages, proceed to process other message types
@@ -758,7 +794,7 @@ index f830852..a671cea 100644
              if !self.check_login_scope(&lr).await {
                  return false;
              }
-@@ -3170,6 +3178,18 @@ impl Connection<'_> {
+@@ -3170,6 +3182,18 @@ impl Connection<'_> {
                  crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                      && is_logon();
  
@@ -808,3 +844,133 @@ diff --git a/src/server/dbus.rs b/src/server/dbus.rs
 +/// `dbus-send --session --print-reply --dest=org.directdesk.directdesk /dbus org.directdesk.directdesk.NewConnection string:'PEER_ID'`
  pub fn invoke_new_connection(uni_links: String) -> Result<(), Box<dyn Error>> {
      log::info!("Starting dbus service for uni");
+diff --git a/src/server.rs b/src/server.rs
+index a25c9cb..878337a 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -263,6 +263,8 @@ pub async fn create_tcp_connection(
+ /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
+ /// Separate so it can be raced against the connection's eviction.
+ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()> {
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    let secure = secure || crate::directlink::route::requested(stream).await?;
+     let (sk, pk) = Config::get_key_pair();
+     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
+         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
+@@ -333,6 +335,10 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
+                                 },
+                             )?;
+                         } else if pk.asymmetric_value.is_empty() {
++                            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++                            if crate::directlink::channel::on_overlay() {
++                                bail!("DirectLink identity mismatch");
++                            }
+                             Config::set_key_confirmed(false);
+                             log::info!("Force to update pk");
+                         } else {
+@@ -351,6 +357,10 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
+         }
+     }
+ 
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    if secure && crate::directlink::channel::on_overlay() && !stream.is_secured() {
++        bail!("DirectLink identity required");
++    }
+     Ok(())
+ }
+ 
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index 5fb8699..b4963cc 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -205,6 +205,8 @@ impl<T: InvokeUiSession> Remote<T> {
+         .await
+         {
+             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
++                #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++                let (mut kcp, mut route, mut direct) = (kcp, None, direct);
+                 self.handler
+                     .connection_round_state
+                     .lock()
+@@ -251,7 +253,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                 self.handler.update_direct(Some(direct));
+                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
+                     self.handler
+-                        .set_fingerprint(crate::common::pk_to_fingerprint(pk.unwrap_or_default()));
++                        .set_fingerprint(crate::common::pk_to_fingerprint(pk.clone().unwrap_or_default()));
+                 }
+ 
+                 // just build for now
+@@ -293,20 +295,37 @@ impl<T: InvokeUiSession> Remote<T> {
+                 loop {
+                     tokio::select! {
+                         res = peer.next() => {
+-                            if let Some(res) = res {
++                            if let Some(mut res) = res {
+                                 match res {
+                                     Err(err) => {
+                                         self.handler.on_establish_connection_error(err.to_string());
+                                         break;
+                                     }
+-                                    Ok(ref bytes) => {
++                                    Ok(ref mut bytes) => {
+                                         last_recv_time = Instant::now();
++                                        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++                                        if !received {
++                                            if let Some((active, private, challenge)) = crate::directlink::route::upgrade(
++                                                &self.handler, pk.as_deref(), &peer, bytes,
++                                            ).await {
++                                                crate::directlink::route::retire(&mut peer, kcp.take()).await;
++                                                peer = private;
++                                                *bytes = challenge;
++                                                direct = true;
++                                                self.handler.update_direct(Some(direct));
++                                                self.handler.set_connection_type(true, direct, &format!("DirectLink:{}", active.peer));
++                                                route = Some(active);
++                                            }
++                                        }
+                                         if !received {
+                                             received = true;
+                                             self.handler.update_received(true);
+                                         }
+                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
+-                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
++                                        let handling = self.handle_msg_from_peer(bytes, &mut peer);
++                                        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++                                        let handling = crate::directlink::route::dispatch(route.as_mut(), handling);
++                                        if !handling.await {
+                                             break
+                                         }
+                                     }
+diff --git a/flutter/lib/models/model.dart b/flutter/lib/models/model.dart
+index a4527db..2e22bb6 100644
+--- a/flutter/lib/models/model.dart
++++ b/flutter/lib/models/model.dart
+@@ -105,6 +105,7 @@ class CachedPeerData {
+ }
+ 
+ class FfiModel with ChangeNotifier {
++  String? directLinkAlias;
+   CachedPeerData cachedPeerData = CachedPeerData();
+   PeerInfo _pi = PeerInfo();
+   int? lastUserDisplay;
+@@ -253,6 +254,7 @@ class FfiModel with ChangeNotifier {
+     _cancelPendingMonitorRestore();
+     _secure = null;
+     _direct = null;
++    directLinkAlias = null;
+     _inputBlocked = false;
+     _timer?.cancel();
+     _timer = null;
+@@ -266,6 +268,11 @@ class FfiModel with ChangeNotifier {
+ 
+   setConnectionType(
+       String peerId, bool secure, bool direct, String streamType) {
++    directLinkAlias = peerId.startsWith('directlink-') ? peerId : null;
++    if (streamType.startsWith('DirectLink:')) {
++      directLinkAlias = 'directlink-${streamType.substring('DirectLink:'.length)}';
++      streamType = 'DirectLink';
++    }
+     cachedPeerData.secure = secure;
+     cachedPeerData.direct = direct;
+     cachedPeerData.streamType = streamType;

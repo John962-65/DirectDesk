@@ -10,6 +10,11 @@ use std::{fs::OpenOptions, sync::Mutex, thread};
 enum Work {
     Execute(Command, std::sync::mpsc::Sender<ResultType<Value>>),
     Native(service::Native, oneshot::Sender<ResultType<Value>>),
+    Desktop(
+        Uuid,
+        Option<service::Peer>,
+        oneshot::Sender<ResultType<(SocketAddrV4, desktop::Lease)>>,
+    ),
     ServiceRequest(
         service::Peer,
         service::Wire,
@@ -154,18 +159,23 @@ pub(crate) fn events(s: StreamSink<String>) -> ResultType<()> {
         .try_send(Work::Subscribe(s))
         .map_err(|_| unavailable())
 }
-pub(super) fn release_session(peer: Uuid) -> ResultType<()> {
-    let (tx, _rx) = std::sync::mpsc::channel();
-    sender()?
-        .try_send(Work::Execute(
-            Command::Release {
-                peer,
-                service: SERVICE.into(),
-            },
-            tx,
-        ))
-        .map_err(|_| unavailable())
+pub(super) fn running() -> bool {
+    sender().is_ok()
 }
+
+pub(super) async fn desktop(
+    device: Uuid,
+    caller: Option<service::Peer>,
+) -> ResultType<(SocketAddrV4, desktop::Lease)> {
+    let (tx, rx) = oneshot::channel();
+    sender()?
+        .send(Work::Desktop(device, caller, tx))
+        .await
+        .map_err(|_| unavailable())?;
+    rx.await.map_err(|_| unavailable())?
+}
+
+#[cfg(test)]
 pub(super) async fn forward(peer: Uuid) -> ResultType<SocketAddrV4> {
     Ok(serde_json::from_value(
         native(service::Native::Forward {
@@ -210,6 +220,13 @@ async fn run_attached(home: PathBuf, mut rx: mpsc::Receiver<Work>) {
                     let _=reply.send(result);
                     if done {return}
                 }
+                Some(Work::Desktop(device,None,mut reply))=>{
+                    tokio::select! {
+                        result=desktop::attached(device)=>{let _=reply.send(result);}
+                        _=reply.closed()=>{}
+                    }
+                }
+                Some(Work::Desktop(_,Some(_),reply))=>{let _=reply.send(Err(unavailable()));}
                 Some(Work::Native(op,reply))=>{let _=reply.send(service::rpc(service::Wire::Native(op)).await);}
                 Some(Work::Subscribe(next))=>{if let Some(old)=sink.replace(next){old.close();}}
                 Some(Work::ServiceRequest(_,_,reply))=>{let _=reply.send(Err(unavailable()));}
@@ -245,6 +262,11 @@ async fn run(mut backend: Backend, mut rx: mpsc::Receiver<Work>) {
                     if shutdown {
                         // The main window awaits this reply before destroying its Flutter engine.
                         return;
+                    }
+                }
+                Some(Work::Desktop(device,caller,reply)) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(backend.desktop(device,caller).await);
                     }
                 }
                 Some(Work::ServiceRequest(peer,wire,reply)) => { let _=reply.send(backend.execute_service(&peer, wire).await); }

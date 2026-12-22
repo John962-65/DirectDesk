@@ -32,7 +32,11 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 在被控端复制「本机 ID」，在主控端的「设备」页输入对方 ID，按回车或点「连接」。按被控端的安全设置等待对方确认或输入访问密码。两端需使用同一套 RustDesk ID 服务。「主页」也提供 ID 连接入口，启用临时密码时可在那里查看。
 
-按 ID 连接会使用内置 RustDesk 的打洞和中继服务。双方无需交换配对码。网络允许时可以直连，打洞受阻时可能经中继。需要使用 DirectLink 的校园网加速或已登记的免密信任时，请直接点击私有网设备卡片。
+「设备」页会在同一窗口打开远控标签。访客可以直接用 ID 请求连接，无需交换配对码。两端都升级后，若已在同一私有网、对端开启受控且存在局域网或 P2P 直连，客户端会在登录前复核 ID 与公钥并切换到私网。已登记的设备可按被控端的信任设置免密登录。在会话中再次输入相同 ID，或点击已切到私网的对应设备卡片，可回到现有标签。
+
+登录时最多用 3 秒尝试私网连接。取消登录或关闭最后一个会话后，后台自动回收这条临时转发，下次连接可复用原端口。
+
+标签页显示当前路径。私网显示「局域网」「P2P」或「中继」，悬停可查看协议和延迟。原生 ID 连接显示「直连」或「中继」。若私网验证失败、转发不可用、对端版本较旧或已设置强制中继，应用继续使用原生 ID 连接和认证流程。ID 服务无法连接时，可以直接点击已配对的设备卡片。需要限制远控只能走私网时，请使用设备卡片，并在原生安全设置中管理 ID 访问权限。
 
 ### 配对常用设备
 
@@ -72,7 +76,9 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Campus connections.** In the desktop application, enable campus UPnP on both upgraded devices behind separate routers. Each IGD must allow temporary mappings. DirectDesk chooses one available TCP and UDP port in 41112–41127 for EasyTier. It exchanges signed endpoint information over the existing overlay. A self-hosted relay can bootstrap this exchange. Community P2P-only mode requires an existing direct path. Check the selected path on the peer card. A local lease alone cannot guarantee peer reachability. On Linux x64 the outbound device setting also applies to IPv4 UDP STUN and hole punching.
 
-**Connect by ID.** Copy the remote device's ID from the Devices tab, enter it on your computer and press Enter. The host can approve the request or require a password. Both devices need the same RustDesk ID service. The Home tab also provides ID access and shows the temporary password when enabled. The native client attempts a direct connection and can fall back to a relay. Pairing is optional. Choose a device card for the DirectLink route, campus optimizations and trusted-device access.
+**Connect by ID.** Copy the remote device's ID from the Devices tab, enter it on your computer and press Enter. The host can approve the request or require a password. Both devices need the same RustDesk ID service. The Home tab also provides ID access and shows the temporary password when enabled. Pairing is optional. The Devices tab opens a session in the same window. When both updated devices share a private network and the host allows incoming control, DirectDesk can switch to a direct LAN or P2P route before login. It checks the same ID and signing key on both connections. Previously pinned controllers may then use trusted access. Entering the same ID or selecting its matched card returns to the open session.
+
+Private setup has a three-second budget. Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
 
 **Pair and connect.** On the first device, open the DirectLink pairing page and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control on the destination, then select its card on the controller. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
 

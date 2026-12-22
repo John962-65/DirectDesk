@@ -2,8 +2,10 @@
 mod attached;
 pub(crate) mod channel;
 mod clipboard;
+mod desktop;
 pub(crate) mod listener;
 pub(crate) mod proxy;
+pub(crate) mod route;
 pub(crate) mod service;
 mod worker;
 use directlink_bridge::{
@@ -377,21 +379,12 @@ fn peer_alias(id: &str) -> Option<Uuid> {
 }
 
 /// A reserved session ID stays visible in native history and titles. Resolve it again on reconnect.
-pub(crate) async fn endpoint(id: &str) -> ResultType<Option<SocketAddrV4>> {
-    match id.strip_prefix("directlink-") {
-        Some(_) => Ok(Some(
-            worker::forward(peer_alias(id).context("invalid DirectLink device")?).await?,
-        )),
-        None => Ok(None),
+pub(crate) async fn endpoint(id: &str) -> ResultType<Option<hbb_common::Stream>> {
+    if !id.starts_with("directlink-") {
+        return Ok(None);
     }
-}
-
-pub(crate) fn session_closed(id: &str) {
-    if let Some(peer) = peer_alias(id) {
-        if worker::release_session(peer).is_err() {
-            hbb_common::log::warn!("DirectLink forward release deferred to runtime cleanup");
-        }
-    }
+    let device = peer_alias(id).context("invalid DirectLink device")?;
+    Ok(Some(desktop::connect(device).await?))
 }
 
 pub(crate) fn login_target(id: String) -> String {

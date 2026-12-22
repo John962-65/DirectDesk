@@ -52,6 +52,12 @@ class DirectLinkPath {
 
   bool get direct => link == 'lan' || link == 'p2p';
   bool get usable => direct || link == 'relay';
+  String get shortLabel => switch (link) {
+        'lan' => '局域网',
+        'p2p' => 'P2P',
+        'relay' => '中继',
+        _ => '待确认',
+      };
   String get label {
     final text = const {
           'local': '本机',

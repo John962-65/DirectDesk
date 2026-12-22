@@ -31,7 +31,10 @@ pub(super) async fn scope<T>(managed: bool, f: impl Future<Output = T>) -> T {
         )
         .await
 }
-async fn display_request(op: Native) -> Option<serde_json::Value> {
+pub(crate) fn on_overlay() -> bool {
+    DISPLAY.try_with(|_| ()).is_ok()
+}
+pub(super) async fn display_request(op: Native) -> Option<serde_json::Value> {
     if DISPLAY.try_with(|s| s.managed).ok()? {
         service::rpc(Wire::Native(op)).await.ok()
     } else {
@@ -140,7 +143,7 @@ impl Channel {
     }
 }
 pub(crate) async fn offer(id: &str, challenge: &[u8]) -> Option<(Vec<u8>, Channel)> {
-    let peer = peer_alias(id)?;
+    let peer = peer_alias(id).or_else(|| super::route::login_peer(id))?;
     if challenge.len() != 48 {
         return None;
     }

@@ -260,6 +260,99 @@ mod isolated {
         Ok(())
     }
 
+    // Exercise the real signed-ID exchange inside the private desktop fixture.
+    // Offer only a relay so the test can observe the original socket closing.
+    fn id_service() -> ResultType<Value> {
+        use hbb_common::{
+            config::Config,
+            rendezvous_proto::{IdPk, RelayResponse, RendezvousMessage},
+            sodiumoxide::crypto::sign,
+        };
+        const TEST_ID: &str = "123456789";
+        Config::set_id(TEST_ID);
+        let (pk, sk) = sign::gen_keypair();
+        let identity = IdPk {
+            id: TEST_ID.into(),
+            pk: Config::get_key_pair().1.into(),
+            ..Default::default()
+        };
+        let directory = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let relay = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let endpoint = relay.local_addr()?;
+        let port = directory.local_addr()?.port();
+        directory.set_nonblocking(true)?;
+        relay.set_nonblocking(true)?;
+        let mut response = RelayResponse {
+            relay_server: endpoint.to_string(),
+            uuid: Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        response.set_pk(sign::sign(&identity.write_to_bytes()?, &sk).into());
+        let mut reply = RendezvousMessage::new();
+        reply.set_relay_response(response);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(serve_ids(directory, relay, reply))
+        });
+        Ok(json!({"port":port, "relay":endpoint.port(), "authority":crate::encode64(pk.0)}))
+    }
+
+    async fn serve_ids(
+        directory: std::net::TcpListener,
+        relay: std::net::TcpListener,
+        reply: hbb_common::rendezvous_proto::RendezvousMessage,
+    ) -> ResultType<()> {
+        use hbb_common::{
+            rendezvous_proto::{rendezvous_message, RendezvousMessage},
+            Stream,
+        };
+        let directory = tokio::net::TcpListener::from_std(directory)?;
+        let relay = tokio::net::TcpListener::from_std(relay)?;
+        let server = crate::server::new();
+        loop {
+            let (accepted, request_id) = tokio::select! {
+                conn = directory.accept() => (conn?, true),
+                conn = relay.accept() => (conn?, false),
+            };
+            let (socket, addr) = accepted;
+            let server = server.clone();
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let mut conn = Stream::from(socket, addr);
+                let Some(Ok(bytes)) = conn.next_timeout(5000).await else {
+                    return;
+                };
+                let Ok(msg) = RendezvousMessage::parse_from_bytes(&bytes) else {
+                    return;
+                };
+                match msg.union {
+                    Some(rendezvous_message::Union::PunchHoleRequest(req))
+                        if request_id && req.id == "123456789" =>
+                    {
+                        let _ = conn.send(&reply).await;
+                    }
+                    Some(rendezvous_message::Union::RequestRelay(req))
+                        if !request_id
+                            && req.id == "123456789"
+                            && req.uuid == reply.relay_response().uuid =>
+                    {
+                        let _ = crate::server::create_tcp_connection(
+                            server,
+                            conn,
+                            addr,
+                            true,
+                            Default::default(),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    }
+
     fn require_hwcodec() -> bool {
         std::env::var_os("DIRECTDESK_LAB_REQUIRE_HW").is_some()
     }
@@ -277,7 +370,14 @@ mod isolated {
         }
         let profile = dir.join("profile");
         let role = std::env::var("DIRECTDESK_LAB_ROLE").unwrap_or_default();
-        match role.as_str() {
+        // A second machine in the same Xvfb namespace needs its own service socket.
+        let role = if let Some(host) = role.strip_prefix("receiver-") {
+            *hbb_common::config::APP_NAME.write().unwrap() = "DirectDeskFixture".into();
+            host
+        } else {
+            &role
+        };
+        match role {
             "service" => {
                 worker::own(&profile, dir.join("sidecar"), true)?;
                 std::thread::spawn(|| {
@@ -349,6 +449,7 @@ mod isolated {
                 Some("fixture_port") => Ok(json!(executor
                     .block_on(worker::forward(serde_json::from_value(q["peer"].clone())?))?
                     .port())),
+                Some("fixture_id_service") => id_service(),
                 Some("fixture_password") => {
                     Ok(json!(hbb_common::password_security::temporary_password()))
                 }

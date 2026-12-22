@@ -399,6 +399,22 @@ void main() {
     expect(find.text('中继'), findsNothing);
   });
 
+  test('session tab badges distinguish direct, relay and unavailable routes',
+      () {
+    for (final entry in const {
+      'lan': '局域网',
+      'p2p': 'P2P',
+      'relay': '中继',
+      'pending': '待确认',
+      'unknown': '待确认',
+      'local': '待确认',
+    }.entries) {
+      final path =
+          DirectLinkPath.fromJson({'link': entry.key, 'carrier': 'udp'});
+      expect(path.shortLabel, entry.value);
+    }
+  });
+
   test(
       'route estimates and inactive transports cannot masquerade as direct metrics',
       () {

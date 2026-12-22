@@ -1,0 +1,305 @@
+//! Upgrade a verified native ID connection before its first login, while the
+//! original stream is still available as a fallback.
+use super::{
+    channel, desktop,
+    service::{self, Native, Wire},
+    worker,
+};
+use crate::{
+    client::{Client, Interface},
+    kcp_stream::KcpStream,
+};
+use base::message_proto::{message, Message, Misc};
+use bytes::BytesMut;
+use directlink_bridge::{Phase, RuntimeStatus};
+use hbb_common::{
+    anyhow::{ensure, Context},
+    protobuf::Message as _,
+    rendezvous_proto::ConnType,
+    sha2::{Digest, Sha256},
+    sodiumoxide::crypto::sign,
+    tokio, ResultType, Stream,
+};
+use std::{future::Future, time::Duration};
+use uuid::Uuid;
+
+const HELLO: &[u8] = b"DirectDesk ID v1";
+const HINT_SIZE: usize = 48;
+
+// The registered ID key, not this locator, authenticates the target. Use a
+// fresh nonce so unrelated callers cannot correlate private network profiles.
+fn hint(device: Uuid, nonce: &[u8]) -> Vec<u8> {
+    let mut digest = Sha256::new();
+    digest.update(HELLO);
+    digest.update(nonce);
+    digest.update(device.as_bytes());
+    [nonce, &digest.finalize()[..]].concat()
+}
+
+pub(crate) async fn advertise(eligible: bool) -> Vec<u8> {
+    if !eligible {
+        return Vec::new();
+    }
+    let lookup = async {
+        if channel::on_overlay() {
+            channel::display_request(Native::DisplayDevice).await
+        } else if worker::running() {
+            worker::native(Native::DisplayDevice).await.ok()
+        } else {
+            service::rpc(Wire::Native(Native::DisplayDevice)).await.ok()
+        }
+    };
+    let device = tokio::time::timeout(Duration::from_millis(350), lookup)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value::<Uuid>(v).ok());
+    device
+        .filter(|d| !d.is_nil())
+        .map(|d| hint(d, Uuid::new_v4().as_bytes()))
+        .unwrap_or_default()
+}
+
+pub(super) fn candidate(status: &RuntimeStatus, tag: &[u8]) -> Option<Uuid> {
+    if status.phase != Phase::Online || tag.len() != HINT_SIZE {
+        return None;
+    }
+    let mut matches = status
+        .peers
+        .iter()
+        .filter(|p| !p.device.is_nil() && hint(p.device, &tag[..16]) == tag);
+    let peer = matches.next()?;
+    (matches.next().is_none() && peer.link.direct()).then_some(peer.device)
+}
+
+// Existing private clients wait for Hash. Only an ID upgrade starts with a
+// framed preface asking the listener for RustDesk's signed identity exchange.
+pub(crate) async fn requested(stream: &mut Stream) -> ResultType<bool> {
+    if !channel::on_overlay() {
+        return Ok(false);
+    }
+    match tokio::time::timeout(Duration::from_millis(150), stream.next()).await {
+        Err(_) => Ok(false),
+        Ok(data) => {
+            let data = data.context("desktop socket closed")??;
+            if data.is_empty() {
+                return Ok(false);
+            }
+            ensure!(data.as_ref() == HELLO, "invalid desktop preface");
+            Ok(true)
+        }
+    }
+}
+
+fn route_tag(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() > 4096 {
+        return None;
+    }
+    let Some(message::Union::Hash(hash)) = Message::parse_from_bytes(data).ok()?.union else {
+        return None;
+    };
+    (hash.directdesk_route.len() == HINT_SIZE
+        && !hash.challenge.is_empty()
+        && !hash.salt.is_empty())
+    .then(|| hash.directdesk_route.to_vec())
+}
+
+tokio::task_local! { static LOGIN: (String, Uuid); }
+
+pub(super) fn login_peer(id: &str) -> Option<Uuid> {
+    LOGIN
+        .try_with(|(target, peer)| (id == target).then_some(*peer))
+        .ok()
+        .flatten()
+}
+
+pub(crate) struct Route {
+    pub peer: Uuid,
+    target: Option<String>,
+}
+pub(crate) async fn dispatch<T>(route: Option<&mut Route>, handling: impl Future<Output = T>) -> T {
+    match route.and_then(|r| r.target.take().map(|id| (id, r.peer))) {
+        Some(login) => LOGIN.scope(login, handling).await,
+        None => handling.await,
+    }
+}
+
+pub(crate) async fn retire(stream: &mut Stream, kcp: Option<KcpStream>) {
+    stream.close_webrtc();
+    if kcp.is_some() {
+        let mut misc = Misc::new();
+        misc.set_close_reason("kcp".to_owned());
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        let _ = tokio::time::timeout(Duration::from_millis(150), stream.send(&msg)).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+async fn resolve(tag: Vec<u8>) -> Option<Uuid> {
+    let value = worker::native(Native::DirectPeer { hint: tag })
+        .await
+        .ok()?;
+    serde_json::from_value(value).ok()
+}
+
+async fn verify_target(id: &str, key: sign::PublicKey, stream: &mut Stream) -> ResultType<()> {
+    Client::authenticate_peer(id, key, stream).await?;
+    // The native client can continue in plaintext after a signature mismatch.
+    // An ID upgrade always requires a fresh encrypted host proof.
+    ensure!(stream.is_secured(), "unverified private endpoint");
+    Ok(())
+}
+
+async fn connect(
+    id: &str,
+    key: sign::PublicKey,
+    tag: Vec<u8>,
+) -> Option<(Route, Stream, BytesMut)> {
+    let peer = resolve(tag).await?;
+    let mut stream = desktop::connect(peer).await.ok()?;
+    stream.set_max_packet_length(65536);
+    stream.send_bytes(HELLO.into()).await.ok()?;
+    verify_target(id, key, &mut stream).await.ok()?;
+    let first = stream.next().await?.ok()?;
+    let proof = route_tag(&first)?;
+    if resolve(proof).await? != peer {
+        return None;
+    }
+    stream.set_max_packet_length(usize::MAX);
+    let route = Route {
+        peer,
+        target: Some(id.into()),
+    };
+    Some((route, stream, first))
+}
+
+pub(crate) async fn upgrade(
+    client: &impl Interface,
+    pk: Option<&[u8]>,
+    stream: &Stream,
+    first: &[u8],
+) -> Option<(Route, Stream, BytesMut)> {
+    if !stream.is_secured() || client.is_force_relay() || !client.get_switch_code().is_empty() {
+        return None;
+    }
+    let key = sign::PublicKey::from_slice(pk?)?;
+    let tag = route_tag(first)?;
+    let id = {
+        let config = client.get_lch();
+        let lc = config.read().ok()?;
+        if lc.conn_type != ConnType::DEFAULT_CONN
+            || lc.skips_saved_password()
+            || lc.other_server.is_some()
+            || lc.get_id().starts_with("directlink-")
+        {
+            return None;
+        }
+        lc.get_id().to_owned()
+    };
+    tokio::time::timeout(Duration::from_secs(3), connect(&id, key, tag))
+        .await
+        .ok()?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base::message_proto::{Hash, SignedId};
+    use directlink_bridge::{Link, PeerStatus};
+    use hbb_common::rendezvous_proto::IdPk;
+
+    #[test]
+    fn only_one_online_direct_peer_can_match_a_fresh_hint() -> ResultType<()> {
+        let device = Uuid::new_v4();
+        let tag = hint(device, Uuid::new_v4().as_bytes());
+        assert_ne!(tag, hint(device, Uuid::new_v4().as_bytes()));
+        let peer = PeerStatus {
+            device,
+            link: Link::P2p,
+            carrier: None,
+            latency_ms: None,
+            loss_percent: None,
+        };
+        let mut status = RuntimeStatus {
+            phase: Phase::Online,
+            peers: vec![peer.clone()],
+            proxy: None,
+        };
+        assert_eq!(candidate(&status, &tag), Some(device));
+        assert!(candidate(&status, &tag[1..]).is_none());
+        assert!(candidate(&status, &hint(Uuid::new_v4(), &tag[..16])).is_none());
+        status.peers.push(peer);
+        assert!(candidate(&status, &tag).is_none());
+        status.peers.pop();
+        for link in [Link::Local, Link::Relay, Link::Pending, Link::Unknown] {
+            status.peers[0].link = link;
+            assert!(candidate(&status, &tag).is_none());
+        }
+        status.peers[0].link = Link::Lan;
+        assert_eq!(candidate(&status, &tag), Some(device));
+        status.phase = Phase::Unavailable;
+        assert!(candidate(&status, &tag).is_none());
+        let mut legacy = Message::new();
+        legacy.set_hash(Hash {
+            salt: "salt".into(),
+            challenge: "challenge".into(),
+            ..Default::default()
+        });
+        assert!(route_tag(&legacy.write_to_bytes()?).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_handshake_rejects_both_id_and_signing_key_substitution() -> ResultType<()> {
+        let (expected, correct) = sign::gen_keypair();
+        let (_, wrong) = sign::gen_keypair();
+        for (id, signer) in [("123456789", wrong), ("987654321", correct)] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let addr = listener.local_addr()?;
+            let socket = tokio::net::TcpStream::connect(addr).await?;
+            let mut client = Stream::from(socket, addr);
+            let mut impostor = Stream::from(listener.accept().await?.0, addr);
+            let identity = IdPk {
+                id: id.into(),
+                pk: hbb_common::sodiumoxide::crypto::box_::gen_keypair()
+                    .0
+                     .0
+                    .to_vec()
+                    .into(),
+                ..Default::default()
+            };
+            let mut packet = Message::new();
+            packet.set_signed_id(SignedId {
+                id: sign::sign(&identity.write_to_bytes()?, &signer).into(),
+                ..Default::default()
+            });
+            impostor.send(&packet).await?;
+            assert!(verify_target("123456789", expected, &mut client)
+                .await
+                .is_err());
+            assert!(!client.is_secured());
+            assert!(login_peer("123456789").is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn login_authority_is_local_to_one_verified_id_and_task() {
+        let device = Uuid::new_v4();
+        LOGIN
+            .scope(("123456789".into(), device), async {
+                assert_eq!(login_peer("123456789"), Some(device));
+                assert_eq!(login_peer("987654321"), None);
+                assert_eq!(
+                    tokio::spawn(async { login_peer("123456789") })
+                        .await
+                        .unwrap(),
+                    None
+                );
+            })
+            .await;
+        assert_eq!(login_peer("123456789"), None);
+        assert!(advertise(false).await.is_empty());
+    }
+}
