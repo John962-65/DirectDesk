@@ -2,6 +2,8 @@
 
 ## Access and credentials
 
+The ID field on the Devices tab uses the same RustDesk ID service and access policy as Home. Sharing an ID allows a connection request. The host's normal approval and password checks still apply. This path is independent of DirectLink membership, its incoming-control switch and trusted-device grants. Manage access by ID in the native security settings.
+
 DirectDesk's private-network path starts with TCP and UDP exposure disabled. The controlled-desktop switch binds the RustDesk direct-IP listener to loopback and adds its internal port to the overlay whitelist. Revoking exposure denies new connections. Use **force disconnect** to tear down existing tunnel sessions. Other RustDesk access methods have their own access settings.
 
 - **Mode A (default)** uses native local approval or a RustDesk password. Sharing a network invite grants network membership. The controlled device still applies its service ACL and session authentication.

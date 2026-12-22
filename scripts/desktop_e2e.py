@@ -317,6 +317,8 @@ def private(binary, bundle, managed):
             defaults = client_config / "directdesk" / "DirectDesk_default.toml"
             defaults.parent.mkdir(exist_ok=True)
             defaults.write_text('[options]\nshow_quality_monitor = "Y"\n')
+            # No physical adapter exists in this namespace to generate an ID.
+            (defaults.parent / "DirectDesk.toml").write_text('id = "321654987"\n')
         downloads = Path.home() / "Downloads"
         downloads.mkdir(exist_ok=True)
         (client_config / "user-dirs.dirs").write_text(
@@ -370,6 +372,30 @@ def private(binary, bundle, managed):
         )
         screen.see("尚未加入私有网络")
         check_activation_bus(client)
+        screen.see("输入对方 ID")
+        if not managed:
+            # SelectableText exposes the number through AT-SPI Text, not its name.
+            def displays_fixture_id():
+                return any(node.getRoleName() == "text" and
+                           node.queryText().getText(0, -1) == "321 654 987"
+                           for node in screen.nodes())
+
+            screen.wait("local device ID displayed", displays_fixture_id, timeout=15)
+            screen.click("复制本机 ID")
+            assert run(["xclip", "-selection", "clipboard", "-o"]).strip() == b"321654987"
+            run(["xdotool", "windowactivate", "--sync", win])
+            screen.click("输入对方 ID")
+            run(["xdotool", "key", "--clearmodifiers", "ctrl+v"])
+
+            def id_pasted():
+                field = screen.find("输入对方 ID")
+                return field and field.queryText().getText(0, -1) == "321654987"
+
+            screen.wait("ID pasted", id_pasted, timeout=10)
+            run(["xdotool", "key", "--clearmodifiers", "Return"])
+            screen.see("这是本机 ID")
+            assert not (root / "client.pid").exists()
+            print("PASS unpaired ID display, copy, keyboard submit and local self-connection guard", flush=True)
         if managed:
             screen.see("后台服务托管")
             assert agent.poll() is None

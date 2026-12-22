@@ -1,6 +1,6 @@
 # DirectDesk
 
-DirectDesk 将 RustDesk 的原生远程桌面和 DirectLink 私有网络放在同一个窗口。两台设备完成配对后，点击设备即可发起远控，也可以单独使用 SSH。桌面安装包已包含 EasyTier 2.6.4 和 RustDesk 1.5.4。项目以 AGPL-3.0 发布。[下载](https://github.com/John962-65/DirectDesk/releases) · [安全模型](SECURITY.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+DirectDesk 将 RustDesk 的原生远程桌面和 DirectLink 私有网络放在同一个窗口。输入对方的设备 ID 即可请求远控。常用设备还可以配对，点击设备卡片发起私网远控或 SSH。桌面安装包已包含 EasyTier 2.6.4 和 RustDesk 1.5.4。项目以 AGPL-3.0 发布。[下载](https://github.com/John962-65/DirectDesk/releases) · [安全模型](SECURITY.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
 ## 中文
 
@@ -28,7 +28,13 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 从使用 21118 的旧版升级时，请同时更新主控端和被控端。首次启动会自动迁移默认端口，保留配对关系、受控开关和已分配的本地转发端口。使用自定义端口的设备需保持两端配置一致。
 
-### 第一次连接
+### 通过设备 ID 连接
+
+在被控端复制「本机 ID」，在主控端的「设备」页输入对方 ID，按回车或点「连接」。按被控端的安全设置等待对方确认或输入访问密码。两端需使用同一套 RustDesk ID 服务。「主页」也提供 ID 连接入口，启用临时密码时可在那里查看。
+
+按 ID 连接会使用内置 RustDesk 的打洞和中继服务。双方无需交换配对码。网络允许时可以直连，打洞受阻时可能经中继。需要使用 DirectLink 的校园网加速或已登记的免密信任时，请直接点击私有网设备卡片。
+
+### 配对常用设备
 
 1. 打开「DirectLink → 配对与网络」，在第一台设备创建网络。仅局域网模式使用本地发现。社区模式填写运营者开放的共享种子。自建模式填写自己管理的同网中继。
 2. 将配对码私下传给第二台设备，在同一页面粘贴加入。二维码会在 60 秒后隐藏，剪贴板仍为原配对码时会在约 30 秒后清除。
@@ -53,7 +59,7 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 ## English
 
-DirectDesk combines the native RustDesk desktop session with a paired DirectLink private network. Select an online device to open a session in the same window. Each desktop installer contains the application and both EasyTier processes. [Releases](https://github.com/John962-65/DirectDesk/releases)
+DirectDesk combines the native RustDesk desktop session with a paired DirectLink private network. Connect by device ID or select a paired device to open a private session in the same window. Each desktop installer contains the application and both EasyTier processes. [Releases](https://github.com/John962-65/DirectDesk/releases)
 
 **Install.** Compare the downloaded file's SHA-256 with its entry in the same release's `SHA256SUMS.txt`.
 
@@ -65,6 +71,8 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 **Running alongside RustDesk.** Each application has its own service, password and settings. Standalone RustDesk can keep TCP 21118 and UDP 21119. DirectDesk uses loopback port 21128 by default when incoming control is enabled, and DirectLink uses UDP 41109 for LAN discovery. Upgrade both ends together when moving from a build that used 21118. DirectDesk migrates the default port on startup and retains pairing, the control setting and stable local forwards. Keep custom ports consistent on both ends.
 
 **Campus connections.** In the desktop application, enable campus UPnP on both upgraded devices behind separate routers. Each IGD must allow temporary mappings. DirectDesk chooses one available TCP and UDP port in 41112–41127 for EasyTier. It exchanges signed endpoint information over the existing overlay. A self-hosted relay can bootstrap this exchange. Community P2P-only mode requires an existing direct path. Check the selected path on the peer card. A local lease alone cannot guarantee peer reachability. On Linux x64 the outbound device setting also applies to IPv4 UDP STUN and hole punching.
+
+**Connect by ID.** Copy the remote device's ID from the Devices tab, enter it on your computer and press Enter. The host can approve the request or require a password. Both devices need the same RustDesk ID service. The Home tab also provides ID access and shows the temporary password when enabled. The native client attempts a direct connection and can fall back to a relay. Pairing is optional. Choose a device card for the DirectLink route, campus optimizations and trusted-device access.
 
 **Pair and connect.** On the first device, open the DirectLink pairing page and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control on the destination, then select its card on the controller. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
 

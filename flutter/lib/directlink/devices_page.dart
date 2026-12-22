@@ -6,9 +6,13 @@ import 'trust_panel.dart';
 
 class DevicesPage extends StatelessWidget {
   final DirectLinkController controller;
+  final Widget? idConnect;
   final void Function(String alias, String name) openSession;
   const DevicesPage(
-      {super.key, required this.controller, required this.openSession});
+      {super.key,
+      required this.controller,
+      required this.openSession,
+      this.idConnect});
 
   Future<bool> confirm(BuildContext context, String title, String message,
           String action) async =>
@@ -59,6 +63,7 @@ class DevicesPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final ready = controller.status.online && !controller.busy;
     return ListView(padding: const EdgeInsets.all(20), children: [
+      if (idConnect != null) ...[idConnect!, const SizedBox(height: 12)],
       Row(children: [
         Expanded(
             child: Text('私有网设备',
@@ -68,42 +73,48 @@ class DevicesPage extends StatelessWidget {
             onPressed: controller.busy ? null : controller.refresh,
             icon: const Icon(Icons.refresh)),
       ]),
-      Card(
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        SwitchListTile(
-            title: const Text('允许被 DirectLink 同网控制'),
-            subtitle: Text(controller.status.managed
-                ? '后台服务托管 · 关闭窗口后仍可接受连接。'
-                : '开启后，同网设备可请求 RustDesk 连接。'),
-            value: controller.status.controlled,
-            onChanged: ready
-                ? (enabled) async {
-                    if (enabled ||
-                        await confirm(
-                            context, '撤销本机受控？', '仅拒绝新连接。现有会话会持续到断开。', '撤销受控')) {
-                      await controller.setControlled(enabled);
-                    }
-                  }
-                : null),
-        Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: TextButton(
-                onPressed: ready
-                    ? () async {
-                        if (await confirm(context, '强制断开现有会话？',
-                            '重启隧道将断开本机所有 DirectLink 会话。', '重启隧道')) {
-                          await controller.forceDisconnect();
-                        }
+      if (controller.status.paired)
+        Card(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          SwitchListTile(
+              title: const Text('允许被 DirectLink 同网控制'),
+              subtitle: Text(controller.status.managed
+                  ? '后台服务托管 · 关闭窗口后仍可接受连接。'
+                  : '开启后，同网设备可请求 RustDesk 连接。'),
+              value: controller.status.controlled,
+              onChanged: ready
+                  ? (enabled) async {
+                      if (enabled ||
+                          await confirm(context, '撤销本机受控？',
+                              '仅拒绝新连接。现有会话会持续到断开。', '撤销受控')) {
+                        await controller.setControlled(enabled);
                       }
-                    : null,
-                child: const Text('强制断开现有会话'))),
-      ])),
+                    }
+                  : null),
+          Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: TextButton(
+                  onPressed: ready
+                      ? () async {
+                          if (await confirm(context, '强制断开现有会话？',
+                              '重启隧道将断开本机所有 DirectLink 会话。', '重启隧道')) {
+                            await controller.forceDisconnect();
+                          }
+                        }
+                      : null,
+                  child: const Text('强制断开现有会话'))),
+        ])),
       const SizedBox(height: 12),
-      if (controller.devices.isEmpty)
+      if (controller.status.phase == 'loading' && controller.error == null)
+        const LinearProgressIndicator()
+      else if (controller.devices.isEmpty)
         ListTile(
             leading: const Icon(Icons.devices_other),
             title: Text(controller.status.paired ? '还没有在线设备' : '尚未加入私有网络'),
+            subtitle: controller.status.managed && !controller.status.paired
+                ? const Text('后台服务托管')
+                : null,
             trailing: TextButton(
                 onPressed: () => controller.select(DirectLinkSection.pairing),
                 child: const Text('前往配对'))),

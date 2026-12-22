@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
+import '../common.dart' show connect, gFFI;
 import '../common/shared_state.dart';
 import '../common/widgets/dialog.dart';
 import '../desktop/pages/remote_page.dart';
@@ -11,10 +12,32 @@ import '../models/model.dart';
 import '../models/platform_model.dart';
 import '../models/state_model.dart';
 import 'controller.dart';
+import 'id_connect.dart';
 import 'page.dart';
 
 Widget directLinkScope(Widget child) =>
     ChangeNotifierProvider(create: (_) => DirectLinkController(), child: child);
+
+// Read the same native ID and registration state as Home. An ID session
+// must never join a private network or reuse a trusted-device grant.
+Widget _idConnect() {
+  final model = gFFI.serverModel;
+  return ListenableBuilder(
+    listenable: model,
+    builder: (context, _) {
+      final stopped = Get.find<RxBool>(tag: 'stop-service');
+      return Obx(() => IdConnect(
+            localId: bind.isOutgoingOnly() ? null : model.serverId.text,
+            ready: !stopped.value && model.connectStatus == 1,
+            onConnect: bind.isIncomingOnly()
+                ? null
+                : (id) async {
+                    await connect(context, id);
+                  },
+          ));
+    },
+  );
+}
 
 void installDirectLinkTab(DesktopTabController tabs) {
   const home = 'DirectLink';
@@ -42,6 +65,7 @@ void installDirectLinkTab(DesktopTabController tabs) {
       closable: false,
       page: DirectLinkPage(
           key: const ValueKey(home),
+          idConnect: _idConnect(),
           openSession: (alias, name) {
             if (tabs.jumpToByKey(alias)) return;
             ConnectionTypeState.init(alias);

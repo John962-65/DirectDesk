@@ -11,6 +11,7 @@ import 'pairing_page.dart';
 
 class DirectLinkPage extends StatefulWidget {
   final DirectLinkController? controller;
+  final Widget? idConnect;
 
   final void Function(String alias, String name) openSession;
   final VoidCallback onLeave;
@@ -18,6 +19,7 @@ class DirectLinkPage extends StatefulWidget {
   const DirectLinkPage(
       {super.key,
       this.controller,
+      this.idConnect,
       required this.openSession,
       required this.onLeave});
 
@@ -68,12 +70,11 @@ class _DirectLinkPageState extends State<DirectLinkPage>
   }
 
   Widget _content(BuildContext context) {
-    if (controller.status.phase == 'loading' && controller.error == null) {
-      return const Center(child: CircularProgressIndicator());
-    }
     final page = switch (controller.section) {
-      DirectLinkSection.devices =>
-        DevicesPage(controller: controller, openSession: widget.openSession),
+      DirectLinkSection.devices => DevicesPage(
+          controller: controller,
+          openSession: widget.openSession,
+          idConnect: widget.idConnect),
       DirectLinkSection.pairing =>
         PairingPage(controller: controller, onLeave: widget.onLeave),
       DirectLinkSection.acceleration =>
@@ -117,11 +118,14 @@ class _Navigation extends StatelessWidget {
             child: Row(
               children: [
                 Icon(Icons.hub, color: Theme.of(context).colorScheme.primary),
-                const SizedBox(width: 10),
+                const SizedBox(width: 6),
                 const Expanded(
-                  child: Text(
-                    'DirectLink',
-                    style: TextStyle(fontWeight: FontWeight.w700),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      'DirectLink',
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    ),
                   ),
                 ),
               ],

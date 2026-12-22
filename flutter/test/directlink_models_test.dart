@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/directlink/backend.dart';
 import 'package:flutter_hbb/directlink/controller.dart';
+import 'package:flutter_hbb/directlink/id_connect.dart';
 import 'package:flutter_hbb/directlink/models.dart';
 import 'package:flutter_hbb/directlink/page.dart';
 import 'package:flutter_hbb/directlink/session_metrics.dart';
@@ -192,6 +193,100 @@ class EventBackend extends FakeBackend {
 }
 
 void main() {
+  test('quick connect accepts only native device IDs', () {
+    expect(deviceId(' 123\u00a0456 789\t'), '123456789');
+    expect(deviceId(' Demo_PC-2 '), 'Demo_PC-2');
+    for (final text in [
+      '',
+      '127.0.0.1',
+      'demo:22',
+      'peer@server',
+      '123456/r',
+      '123456\\r',
+      'directlink-abcd',
+      'directlink://invite',
+      '12345678901234567',
+    ]) {
+      expect(deviceId(text), isNull);
+    }
+  });
+
+  testWidgets(
+      'unpaired ID connect uses native login and keeps pairing optional',
+      (tester) async {
+    final api = FakeBackend();
+    final controller = DirectLinkController(api: api);
+    final opened = <String>[];
+    final pending = Completer<void>();
+    await tester.pumpWidget(MaterialApp(
+        home: DirectLinkPage(
+      controller: controller,
+      idConnect: IdConnect(
+        localId: '321 654 987',
+        ready: true,
+        onConnect: (id) async {
+          opened.add(id);
+          await pending.future;
+        },
+      ),
+      openSession: (_, __) => fail('used overlay instead of native ID'),
+      onLeave: () {},
+    )));
+    await tester.pumpAndSettle();
+    expect(find.text('321 654 987'), findsOneWidget);
+    expect(find.text('前往配对'), findsOneWidget);
+    expect(find.byType(Switch), findsNothing);
+    final field = find.byType(TextField);
+    await tester.enterText(field, '321654987');
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('这是本机 ID'), findsOneWidget);
+    await tester.enterText(field, 'directlink://fixture');
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('有效的设备 ID'), findsOneWidget);
+    expect(opened, isEmpty);
+    await tester.enterText(field, '123 456 789');
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pump();
+    await tester.tap(find.text('连接中…'));
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(opened, ['123456789']);
+    expect(api.calls, isEmpty);
+    expect(api.paired, isFalse);
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets('ID controls follow direction restrictions and recover on errors',
+      (tester) async {
+    Widget card(String? local, Future<void> Function(String)? open) =>
+        MaterialApp(
+            home: Scaffold(
+                body: SizedBox(
+          width: 340,
+          child: IdConnect(localId: local, ready: false, onConnect: open),
+        )));
+    await tester.pumpWidget(card('654321', null));
+    expect(find.text('本机 ID 服务未就绪'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    final opened = <String>[];
+    await tester.pumpWidget(card(null, (id) async {
+      opened.add(id);
+      if (opened.length == 1) throw Exception('private details');
+    }));
+    expect(find.text('本机 ID'), findsNothing);
+    await tester.enterText(find.byType(TextField), 'Test-PC');
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('无法打开远程桌面'), findsOneWidget);
+    expect(find.textContaining('private details'), findsNothing);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(opened, ['Test-PC', 'Test-PC']);
+  });
+
   testWidgets(
       'one native event updates cards, SSH and session metrics without reloading names',
       (tester) async {
