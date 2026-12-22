@@ -29,7 +29,7 @@ def main():
     # Keep the accepted core-v0.2.0 base immutable and apply the protocol extension locally.
     core = ROOT / "build/directlink"
     checkout(ROOT / "upstream/directlink", core, "be56eb8113f421365843c9314fe7324ab55dc128")
-    core_patches = [ROOT / f"patches/directlink-core-v0.2.0-{name}.patch" for name in ("m4", "routes", "campus")]
+    core_patches = [ROOT / f"patches/directlink-core-v0.2.0-{name}.patch" for name in ("m4", "routes", "campus", "child-wait")]
     paths = sorted({line.split(" b/", 1)[1] for patch in core_patches
                     for line in patch.read_text(encoding="utf-8").splitlines()
                     if line.startswith("diff --git ")})

@@ -4,7 +4,7 @@ import argparse
 import base64
 import contextlib
 import http.server
-from itertools import islice
+from itertools import cycle, islice
 import json
 import os
 from pathlib import Path
@@ -476,8 +476,22 @@ def private(binary, bundle, managed):
             return frame_hits(colors, color) > 250
 
         screen.wait("first remote frame on client", lambda: frame(FRAME_COLORS[0]), timeout=90)
-        run(["xsetroot", "-display", remote_display, "-solid", "#26c888"])
-        screen.wait("second remote frame on client", lambda: frame(FRAME_COLORS[1]), timeout=90)
+        # A single change during the first keyframe can leave Xvfb idle before
+        # capture starts reporting damage. Keep the receiver changing while
+        # checking the same second color and coverage on the client.
+        shades = cycle(("#26c888", "#32c890", "#16ba88"))
+        next_update = 0.0
+
+        def second_frame():
+            nonlocal next_update
+            if frame(FRAME_COLORS[1]):
+                return True
+            if time.monotonic() >= next_update:
+                run(["xsetroot", "-display", remote_display, "-solid", next(shades)])
+                next_update = time.monotonic() + 0.5
+            return False
+
+        screen.wait("second remote frame on client", second_frame, timeout=90)
         assert windows() == [win], "native session opened an extra window"
         if not managed:
             for label in ("FPS", "Codec", "隧道延迟", "隧道丢包", path_label):
