@@ -21,7 +21,9 @@ import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
-from backend_e2e import Instance, enable_nvidia, release_check, reserve_rustdesk_ports, udp_link, wait
+from backend_e2e import (
+    MANUAL_ROUTES, Instance, enable_nvidia, relay_link, release_check, reserve_rustdesk_ports, udp_link, wait
+)
 
 HERE = Path(__file__).resolve()
 
@@ -233,7 +235,7 @@ class Screen:
         )
 
 
-def private(binary, bundle, managed, id_mode):
+def private(binary, bundle, managed, id_mode, outage, video):
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
@@ -264,7 +266,7 @@ def private(binary, bundle, managed, id_mode):
                 remote_display,
                 "-screen",
                 "0",
-                "640x480x24",
+                (video or "640x480") + "x24",
                 "-ac",
                 "-noreset",
                 "-nolisten",
@@ -279,7 +281,7 @@ def private(binary, bundle, managed, id_mode):
                 host = Instance(stack, root, "host", binary, bins, "receiver-service")
                 display = Instance(stack, root, "display", binary, bins, "receiver-agent")
             else:
-                host = display = Instance(stack, root, "host", binary, bins)
+                host = display = Instance(stack, root, "host", binary, bins, manual_routes=outage)
             run(["xsetroot", "-solid", "#cc269c"])
         finally:
             os.environ["DISPLAY"] = local_display
@@ -299,6 +301,20 @@ def private(binary, bundle, managed, id_mode):
         )
         config = (host.dir / "profile/config.toml").read_text()
         host.uuid = re.search(r'^node_id = "([a-f0-9-]+)"', config, re.M)[1]
+        if outage:
+            relay = Instance(stack, root, "relay", binary, bins, manual_routes=True)
+            relay.call("pair_join", code=invite, name="FixtureRelay")
+            wait("relay online", lambda: relay.call("status")["runtime"]["phase"] == "online")
+            relayfd = os.pidfd_open(relay.node()[0])
+            stack.callback(os.close, relayfd)
+            cfg = (relay.dir / "profile/config.toml").read_text()
+            relay_port = int(re.search(r'"tcp://0\.0\.0\.0:(\d+)"', cfg)[1])
+            standby = stack.enter_context(relay_link(relay_port, 25))
+            former = host.node()[0]
+            host.call("set_signaling", mode="self-hosted", relays=[f"tcp://127.0.0.1:{standby}"], transport="kcp")
+            wait("host switched to relay mode", lambda: host.node()[0] != former)
+            wait("host online", lambda: host.call("status")["runtime"]["phase"] == "online")
+            invite = host.call("pair_code")
         host.call("set_controlled", enabled=True)
         hostfd = os.pidfd_open(host.node()[0])
         stack.callback(os.close, hostfd)
@@ -326,7 +342,8 @@ def private(binary, bundle, managed, id_mode):
         wrapper = app / "sidecar/easytier-core"
         wrapper.write_text(
             '#!/bin/sh\numask 077\nprintf "%s\\n" "$$" > "$FIXTURE_PID_FILE"\n'
-            'printf "%s\\n" "$4" > "$FIXTURE_PID_FILE.rpc"\nexec "$FIXTURE_CORE" "$@"\n'
+            'printf "%s\\n" "$4" > "$FIXTURE_PID_FILE.rpc"\n'
+            + (MANUAL_ROUTES if outage else "") + 'exec "$FIXTURE_CORE" "$@"\n'
         )
         wrapper.chmod(0o700)
         client_config = root / "client-config"
@@ -334,7 +351,10 @@ def private(binary, bundle, managed, id_mode):
         if not managed or id_mode:
             defaults = client_config / "directdesk" / "DirectDesk_default.toml"
             defaults.parent.mkdir(exist_ok=True)
-            defaults.write_text('[options]\nshow_quality_monitor = "Y"\n')
+            settings = '[options]\nshow_quality_monitor = "Y"\n'
+            if video:
+                settings += 'view_style = "adaptive"\n'
+            defaults.write_text(settings)
             # No physical adapter exists in this namespace to generate an ID.
             (defaults.parent / "DirectDesk.toml").write_text('id = "321654987"\n')
         if id_mode:
@@ -565,18 +585,28 @@ def private(binary, bundle, managed, id_mode):
 
         late = id_mode in ("late", "slow", "congested", "interrupted")
         slow = threading.Event()
-        use_udp = hardware or late
+        use_udp = hardware or late or outage
+        blocked = threading.Event()
 
         def add_private_path():
             if use_udp:
                 endpoint = wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))
+                if outage:
+                    endpoint = stack.enter_context(udp_link(
+                        endpoint, delay_seconds=lambda: None if blocked.is_set() else 0.035
+                    ))
                 if id_mode in ("slow", "congested"):
                     if id_mode == "slow":
                         slow.set()
                     delay = 0.060 if id_mode == "slow" else 0.55
                     endpoint = stack.enter_context(udp_link(endpoint, delay_seconds=lambda: delay if slow.is_set() else 0))
                 run([bins / "easytier-cli", "-p", rpc, "-i", node_id, "connector", "add", endpoint])
-                wait("private UDP path established", lambda: host.udp_p2p(bins))
+                if outage:
+                    wait("private UDP path established", lambda: any(
+                        peer["id"] == node_id and peer.get("carrier") == "udp" for peer in host.peers()
+                    ))
+                else:
+                    wait("private UDP path established", lambda: host.udp_p2p(bins))
             else:
                 tcp = re.search(r'"tcp://0\.0\.0\.0:(\d+)"', profile.read_text())[1]
                 host.cli(bins, "connector", "add", f"tcp://127.0.0.1:{tcp}")
@@ -585,6 +615,10 @@ def private(binary, bundle, managed, id_mode):
         expected_carrier = "udp" if use_udp else "tcp"
         path_label = "局域网 · " + expected_carrier.upper()
         if not late:
+            if outage:
+                wait("standby relay path", lambda: any(
+                    peer["id"] == node_id and peer["link"] == "relay" for peer in host.peers()
+                ))
             add_private_path()
             screen.see(path_label)
         if id_mode in ("paired", "trusted"):
@@ -721,7 +755,24 @@ def private(binary, bundle, managed, id_mode):
                 next_update = time.monotonic() + 0.5
             return False
 
-        screen.wait("second remote frame on client", second_frame, timeout=90)
+        if outage:
+            previous_ports = desktop_ports()
+            assert len(previous_ports) == 1
+            assert not frame(FRAME_COLORS[1])
+            started = time.monotonic()
+            blocked.set()
+        screen.wait("second remote frame on client", second_frame, timeout=8 if outage else 90)
+        if outage:
+            elapsed = round((time.monotonic() - started) * 1000)
+            print(f"MEASURE unmodified release window recovered after UDP loss in {elapsed} ms", flush=True)
+            assert elapsed <= 2000, "no new pixels in the original desktop within 2s"
+            assert desktop_ports() == previous_ports
+            check_pointer()
+            assert not screen.find("Remember password")
+            blocked.clear()
+            run(["xsetroot", "-display", remote_display, "-solid", "#4168e2"])
+            screen.wait("third desktop frame", lambda: frame((65, 104, 226)), timeout=10)
+            print("PASS original desktop kept video, pointer and port during UDP loss", flush=True)
         assert windows() == [win], "native session opened an extra window"
         if id_mode in ("fallback", "forced"):
             if id_mode == "fallback":
@@ -748,6 +799,10 @@ def private(binary, bundle, managed, id_mode):
                 )
                 assert host.udp_p2p(bins), "UDP P2P route lost during rendering"
                 print("PASS release client displayed UDP P2P frames using", codec, flush=True)
+                if video:
+                    from video_bench import window_rates
+                    window_rates(screen, remote_display, video)
+                    assert host.udp_p2p(bins) and windows() == [win]
             if late:
                 assert not any(screen.find(label) for label in ("等待私网直连", "直连延迟较高", "画面传输较慢", "验证直连画面", "稍后重试直连"))
             print("PASS native quality monitor and live DirectLink metrics", flush=True)
@@ -861,6 +916,9 @@ def private(binary, bundle, managed, id_mode):
         assert not (profile.parent / "control.json").exists()
         host.exit()
         release_check(hostfd)
+        if outage:
+            relay.exit()
+            release_check(relayfd)
         print(
             "PASS confirmed leave, second network, normal GUI exit and all owned sidecars reaped",
             flush=True,
@@ -875,7 +933,16 @@ def main():
     p.add_argument("--id-mode", choices=["guest", "native", "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed loopback ID service")
     p.add_argument("--nvidia", action="store_true", help="verify rendered H.264/H.265 over UDP P2P on an NVIDIA workstation")
     p.add_argument("--service", action="store_true", help="use a service-owned tunnel and an attached desktop")
+    p.add_argument("--outage", action="store_true", help="cut paired UDP and verify visible relay recovery")
+    p.add_argument("--video", choices=["1920x1080", "2560x1440", "3840x2160"],
+                   help="measure NVIDIA session FPS and visible changes on the release desktop")
     args = p.parse_args()
+    if args.video:
+        if args.id_mode:
+            p.error("--video runs the private device-card session")
+        args.nvidia = True
+    if args.outage and (args.id_mode or args.service or args.nvidia):
+        p.error("--outage runs a standalone three-node scenario")
     if args.nvidia and args.id_mode not in (None, "late"):
         p.error("--nvidia supports device card and late ID handoff tests")
     if args.service and (args.nvidia or args.id_mode not in (None, "paired", "trusted", "late")):
@@ -884,7 +951,7 @@ def main():
         strict=True
     )
     if args.isolated:
-        private(binary, bundle, args.service, args.id_mode)
+        private(binary, bundle, args.service, args.id_mode, args.outage, args.video)
         return
     cmd = [
         "bwrap",
@@ -942,7 +1009,9 @@ def main():
             str(binary),
             str(bundle),
             "--isolated",
-        ] + (["--service"] if args.service else []) + (["--id-mode", args.id_mode] if args.id_mode else []),
+        ] + (["--service"] if args.service else []) + (["--outage"] if args.outage else [])
+        + (["--id-mode", args.id_mode] if args.id_mode else [])
+        + (["--video", args.video] if args.video else []),
         check=True,
     )
 

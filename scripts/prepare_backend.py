@@ -92,7 +92,10 @@ def main():
     manifest = manifest.replace(windows, windows + '\nsocket2 = "0.6"')
     manifest = manifest.replace('winapi = { version = "0.3", features = [\n', 'winapi = { version = "0.3", features = [\n    "winsock2",\n', 1)
     (DESKTOP / "Cargo.toml").write_text(manifest + "\n", encoding="utf-8")
-    shutil.copyfile(ROOT / "src/video_pipeline.rs", DESKTOP / "src/video_pipeline.rs")
+    for name in ("linux_texture.cc", "test_linux_texture.cc"):
+        shutil.copyfile(ROOT / "src" / name, DESKTOP / "flutter/linux" / name)
+    for name in ("video_pipeline.rs", "linux_texture.rs"):
+        shutil.copyfile(ROOT / "src" / name, DESKTOP / "src" / name)
     shutil.copyfile(ROOT / "src/video_locality.rs", DESKTOP / "libs/scrap/src/video_locality.rs")
     shutil.copyfile(ROOT / "src/x11_damage.rs", DESKTOP / "libs/scrap/src/x11/damage.rs")
     for layer in ("src/directlink", "flutter/lib/directlink"):

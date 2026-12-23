@@ -43,6 +43,7 @@ def check_desktop(tree, bundle):
     payload = tree / PAYLOAD
     check_payload(payload, "linux-x64")
     for installed, original in [("directdesk", "rustdesk"), ("lib/librustdesk.so", "lib/librustdesk.so"),
+                                ("lib/libtexture_rgba_renderer_plugin.so", "lib/libtexture_rgba_renderer_plugin.so"),
                                 ("data/flutter_assets/NOTICES.Z", "data/flutter_assets/NOTICES.Z")]:
         if digest(payload / installed) != digest(bundle / original):
             raise ValueError(f"Incorrect Linux package contents: {installed}")

@@ -6,24 +6,24 @@ import threading
 
 
 @contextlib.contextmanager
-def animation(width, height):
-    # Always called from backend_e2e inside its private Xvfb and network namespace.
+def animation(width, height, *, display=None):
+    # The caller has already isolated both the X server and network.
     x11 = ctypes.CDLL("libX11.so.6")
-    display = ctypes.c_void_p
+    display_type = ctypes.c_void_p
     window = ctypes.c_ulong
     gc = ctypes.c_void_p
     x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    x11.XOpenDisplay.restype = display
-    x11.XDefaultRootWindow.argtypes = [display]
+    x11.XOpenDisplay.restype = display_type
+    x11.XDefaultRootWindow.argtypes = [display_type]
     x11.XDefaultRootWindow.restype = window
-    x11.XCreateGC.argtypes = [display, window, ctypes.c_ulong, ctypes.c_void_p]
+    x11.XCreateGC.argtypes = [display_type, window, ctypes.c_ulong, ctypes.c_void_p]
     x11.XCreateGC.restype = gc
-    x11.XSetForeground.argtypes = [display, gc, ctypes.c_ulong]
-    x11.XFillRectangle.argtypes = [display, window, gc] + [ctypes.c_int] * 4
-    x11.XFlush.argtypes = [display]
-    x11.XFreeGC.argtypes = [display, gc]
-    x11.XCloseDisplay.argtypes = [display]
-    screen = x11.XOpenDisplay(None)
+    x11.XSetForeground.argtypes = [display_type, gc, ctypes.c_ulong]
+    x11.XFillRectangle.argtypes = [display_type, window, gc] + [ctypes.c_int] * 4
+    x11.XFlush.argtypes = [display_type]
+    x11.XFreeGC.argtypes = [display_type, gc]
+    x11.XCloseDisplay.argtypes = [display_type]
+    screen = x11.XOpenDisplay(display.encode() if display else None)
     assert screen
     root = x11.XDefaultRootWindow(screen)
     brush = x11.XCreateGC(screen, root, 0, None)
@@ -81,3 +81,63 @@ def measure(host, client, bins, wait, resolution, minimum):
     assert result["motion_frames"] >= sum(result["fps"]) * 0.90, "repeated stale RGB frames"
     assert min(result["fps"]) >= minimum, "decoded FPS below the requested floor"
     host.call("set_controlled", enabled=False)
+
+
+def window_rates(screen, display, resolution):
+    """Measure session throughput and visible changes separately on two private X servers."""
+    import os
+    import re
+    import time
+
+    width, height = map(int, resolution.split("x"))
+    assert display == ":70" and os.environ["DISPLAY"] != display
+    monitor = screen.see("FPS")
+    rates = []
+    updates = []
+
+    # A single scanline through the moving bands avoids transferring the
+    # entire Flutter surface on every poll. Only aggregate counts leave here.
+    x11 = ctypes.CDLL("libX11.so.6")
+    ptr = ctypes.c_void_p
+    win = ctypes.c_ulong
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ptr
+    x11.XDefaultRootWindow.argtypes = [ptr]
+    x11.XDefaultRootWindow.restype = win
+    x11.XGetImage.argtypes = [ptr, win, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+    x11.XGetImage.restype = ptr
+    x11.XGetPixel.argtypes = [ptr, ctypes.c_int, ctypes.c_int]
+    x11.XGetPixel.restype = ctypes.c_ulong
+    x11.XDestroyImage.argtypes = [ptr]
+    x11.XCloseDisplay.argtypes = [ptr]
+    window = x11.XOpenDisplay(None)
+    assert window
+    root = x11.XDefaultRootWindow(window)
+    try:
+        with animation(width, height, display=display):
+            time.sleep(9)
+            previous = None
+            started = time.monotonic()
+            for second in range(1, 21):
+                count = 0
+                while time.monotonic() < started + second:
+                    image = x11.XGetImage(window, root, 134, 530, 925, 1, -1, 2)
+                    assert image
+                    try:
+                        pixels = tuple(x11.XGetPixel(image, x, 0) for x in range(0, 925, 12))
+                    finally:
+                        x11.XDestroyImage(image)
+                    if previous is not None and previous != pixels:
+                        count += 1
+                    previous = pixels
+                    time.sleep(0.003)
+                match = re.search(r"\bFPS\s+(\d+)\b", monitor.name or "")
+                assert match, "missing FPS row in quality monitor"
+                rates.append(int(match[1]))
+                updates.append(count)
+    finally:
+        x11.XCloseDisplay(window)
+    print("WINDOW", json.dumps({"resolution": resolution, "monitor_fps": rates,
+                                "scanline_changes": updates}), flush=True)
+    assert min(rates) > 0 and min(updates) > 0, "desktop stopped updating"

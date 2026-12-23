@@ -187,7 +187,7 @@ index 02b4b5b..6635b87 100644
      throw UnimplementedError("mainOnMainWindowClose");
    }
 diff --git a/flutter/linux/CMakeLists.txt b/flutter/linux/CMakeLists.txt
-index 56a8dbb..53c3eb7 100644
+index 56a8dbb..a4711a8 100644
 --- a/flutter/linux/CMakeLists.txt
 +++ b/flutter/linux/CMakeLists.txt
 @@ -7,7 +7,7 @@ project(runner LANGUAGES C CXX)
@@ -199,6 +199,25 @@ index 56a8dbb..53c3eb7 100644
  
  # Explicitly opt into modern CMake behaviors to avoid warnings with recent
  # versions of CMake.
+@@ -152,6 +152,18 @@ set_target_properties(${BINARY_NAME}
+ # them to the application.
+ include(flutter/generated_plugins.cmake)
+ 
++# Compile the Linux pixel-buffer exchange against the locked plugin API.
++get_target_property(RGBA_DIR texture_rgba_renderer_plugin SOURCE_DIR)
++target_include_directories(texture_rgba_renderer_plugin PRIVATE "${RGBA_DIR}/include")
++set_property(TARGET texture_rgba_renderer_plugin PROPERTY SOURCES
++  "${CMAKE_CURRENT_SOURCE_DIR}/linux_texture.cc")
++
++add_executable(directdesk_texture_test EXCLUDE_FROM_ALL test_linux_texture.cc)
++apply_standard_settings(directdesk_texture_test)
++target_include_directories(directdesk_texture_test PRIVATE "${RGBA_DIR}/include")
++target_compile_options(directdesk_texture_test PRIVATE -UNDEBUG)
++target_link_libraries(directdesk_texture_test PRIVATE flutter PkgConfig::GTK pthread)
++
+ 
+ # === Installation ===
+ # By default, "installing" just makes a relocatable bundle in the build
 diff --git a/flutter/linux/my_application.cc b/flutter/linux/my_application.cc
 index 24ca43f..ab30fe7 100644
 --- a/flutter/linux/my_application.cc
@@ -2035,6 +2054,57 @@ index 370ce78..5593bf6 100644
  
      pub fn xcb_connection_has_error(c: *mut xcb_connection_t) -> i32;
  
+diff --git a/src/flutter.rs b/src/flutter.rs
+index 31e6582..f4573fa 100644
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -280,6 +280,10 @@ struct RgbaData {
+     valid: bool,
+ }
+ 
++#[cfg(target_os = "linux")]
++#[path = "linux_texture.rs"]
++mod linux_texture;
++
+ pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
+     texture_rgba: *mut c_void,
+     buffer: *const u8,
+@@ -477,7 +481,7 @@ impl VideoRenderer {
+     }
+ 
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-    pub fn on_rgba(&self, display: usize, rgba: &scrap::ImageRgb) -> bool {
++    pub fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb, _single: bool) -> bool {
+         let mut write_lock = self.map_display_sessions.write().unwrap();
+         let opt_info = if !self.is_support_multi_ui_session {
+             write_lock.values_mut().next()
+@@ -505,7 +509,11 @@ impl VideoRenderer {
+                 return false;
+             }
+         }
+-        if let Some(func) = &self.on_rgba_func {
++        #[cfg(target_os = "linux")]
++        let swapped = _single && linux_texture::present(info.texture_rgba_ptr, rgba);
++        #[cfg(not(target_os = "linux"))]
++        let swapped = false;
++        if let Some(func) = self.on_rgba_func.as_ref().filter(|_| !swapped) {
+             unsafe {
+                 func(
+                     info.texture_rgba_ptr as _,
+@@ -1267,9 +1275,11 @@ impl FlutterHandler {
+         display: usize,
+         rgba: &mut scrap::ImageRgb,
+     ) {
+-        for (_, session) in self.session_handlers.read().unwrap().iter() {
++        let sessions = self.session_handlers.read().unwrap();
++        let single = use_texture_render && sessions.len() == 1;
++        for session in sessions.values() {
+             if use_texture_render || session.displays.len() > 1 {
+-                if session.renderer.on_rgba(display, rgba) {
++                if session.renderer.on_rgba(display, rgba, single) {
+                     if let Some(stream) = &session.event_stream {
+                         stream.add(EventToUI::Texture(display, false));
+                     }
 diff --git a/src/server/video_qos.rs b/src/server/video_qos.rs
 index 96ffa63..9ca62cd 100644
 --- a/src/server/video_qos.rs

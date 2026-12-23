@@ -40,6 +40,9 @@ def wait(label, fn, timeout=45, on_timeout=None):
     raise RuntimeError(label)
 
 
+MANUAL_ROUTES = 'sed -i -e \'s/^need_p2p = true$/need_p2p = false/\' -e \'/^\\[flags\\]$/a disable_p2p = true\' "$2"\n'
+
+
 class Instance:
     def __init__(self, stack, root, label, binary, bins, role="standalone", uid=None, *, manual_routes=False, nat=False):
         self.prefix = ["ip", "netns", "exec", label] if nat else []
@@ -60,7 +63,7 @@ class Instance:
             cli.symlink_to(bins / "easytier-cli")
         wrapper = side / "easytier-core"
         # In the relay fixture, hold off automatic direct links until we explicitly add UDP.
-        manual = 'sed -i -e \'s/^need_p2p = true$/need_p2p = false/\' -e \'/^\\[flags\\]$/a disable_p2p = true\' "$2"\n' if manual_routes else ""
+        manual = MANUAL_ROUTES if manual_routes else ""
         if nat:
             # Only redirect the external STUN servers. Neither endpoint knows its peer address.
             manual = 'sed -i \'1i stun_servers = ["192.0.2.1:3478", "192.0.2.2:3478"]\\nstun_servers_v6 = []\' "$2"\n'

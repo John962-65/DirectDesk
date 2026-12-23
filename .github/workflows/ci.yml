@@ -187,10 +187,12 @@ jobs:
         shell: bash
         run: |
           features=$(python ../../scripts/build_backend.py --print-features)
-          cargo test --locked --release --lib --features "$features" -- directlink:: platform::gtk_sudo:: client::video_pipeline:: server::video_qos::
+          cargo test --locked --release --lib --features "$features" -- directlink:: platform::gtk_sudo:: client::video_pipeline:: server::video_qos:: flutter::linux_texture:: client::io_loop::tests::
           cargo test --locked --release --lib -p directlink-core -p directlink-bridge -p directlink-platform
           if [[ "$RUNNER_OS" == Linux ]]; then
             cargo test --locked --release -p scrap --features hwcodec --lib -- video_locality:: x11::capturer::changes::
+            cmake --build flutter/build/linux/x64/release --target directdesk_texture_test
+            G_DEBUG=fatal-criticals flutter/build/linux/x64/release/directdesk_texture_test
           fi
       - name: Check installed Windows sidecars and PE imports
         if: runner.os == 'Windows'
@@ -221,6 +223,7 @@ jobs:
           python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --wake
           python3 ../../scripts/service_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --accounts
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle
+          python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --outage
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service
           for mode in guest native paired trusted fallback forced late slow congested interrupted; do
             python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --id-mode "$mode"
