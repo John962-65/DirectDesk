@@ -15,7 +15,7 @@ DirectDesk is an independently packaged remote desktop application. Its integrat
 
 ## EasyTier Linux x64 source correspondence
 
-The Linux x64 desktop and service packages include EasyTier 2.6.4 at the commit above with the DirectDesk IPv4 UDP egress changes. The same release includes the patch, binary digest manifest, LGPL and GPL texts. Rebuild the two separate executables from the corresponding source, or replace the pair in the installed sidecar directory. [Source patch](patches/easytier-2.6.4-linux-udp.patch) · [Build recipe](vendor/easytier/README.md)
+The Linux x64 desktop and service packages include EasyTier 2.6.4 at the commit above with DirectDesk changes to IPv4 UDP egress, stalled UDP probing and gateway selection during direct-link loss. The same release includes the patch, binary digest manifest, LGPL and GPL texts. Rebuild the two separate executables from the corresponding source, or replace the pair in the installed sidecar directory. [Source patch](patches/easytier-2.6.4-linux-udp.patch) · [Build recipe](vendor/easytier/README.md)
 
 ## EasyTier Windows source correspondence
 

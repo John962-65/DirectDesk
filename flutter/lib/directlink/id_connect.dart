@@ -18,12 +18,14 @@ String? deviceId(String input) {
 
 class IdConnect extends StatefulWidget {
   final String? localId;
+  final Iterable<String> recentIds;
   final bool ready;
   final Future<void> Function(String)? onConnect;
 
   const IdConnect({
     super.key,
     required this.localId,
+    this.recentIds = const [],
     required this.ready,
     required this.onConnect,
   });
@@ -82,6 +84,37 @@ class _IdConnectState extends State<IdConnect> {
           content: Text(message), duration: const Duration(seconds: 2)));
   }
 
+  Widget? _history(String? local) {
+    // Read the existing local history. A private alias, address, or custom
+    // server target must never be reinterpreted as an ID by this shortcut.
+    final choices = <String, String>{};
+    for (final raw in widget.recentIds) {
+      final id = deviceId(raw);
+      if (id == null || id.toLowerCase() == local?.toLowerCase()) continue;
+      choices.putIfAbsent(id.toLowerCase(), () => id);
+      if (choices.length == 8) break;
+    }
+    if (choices.isEmpty) return null;
+    return PopupMenuButton<String>(
+      tooltip: '最近连接',
+      enabled: !_opening,
+      icon: const Icon(Icons.history, semanticLabel: '最近连接'),
+      itemBuilder: (context) => [
+        for (final id in choices.values)
+          PopupMenuItem(value: id, child: Text(formatID(id))),
+      ],
+      onSelected: (id) {
+        if (!mounted || _opening || widget.onConnect == null) return;
+        final text = formatID(id);
+        _remote.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+        _submit();
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final id = deviceId(widget.localId ?? '');
@@ -119,6 +152,7 @@ class _IdConnectState extends State<IdConnect> {
                   textInputAction: TextInputAction.go,
                   decoration: InputDecoration(
                     labelText: '输入对方 ID',
+                    suffixIcon: _history(id),
                     border: const OutlineInputBorder(),
                     errorText: _error,
                     errorMaxLines: 2,

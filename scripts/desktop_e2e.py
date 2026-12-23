@@ -347,12 +347,12 @@ def private(binary, bundle, managed, id_mode):
                 f'[options]\ncustom-rendezvous-server = "127.0.0.1:{authority["port"]}"\n'
                 f'key = "{authority["authority"]}"\n'
             )
-        if id_mode == "forced":
+        if id_mode in ("forced", "native"):
             peers = client_config / "directdesk/peers"
             peers.mkdir(exist_ok=True)
             (peers / "123456789.toml").write_text(
                 '[info]\nplatform = "Linux"\nusername = "fixture"\nhostname = "test"\n'
-                '[options]\nforce-always-relay = "Y"\n'
+                + ('[options]\nforce-always-relay = "Y"\n' if id_mode == "forced" else '')
             )
         downloads = Path.home() / "Downloads"
         downloads.mkdir(exist_ok=True)
@@ -466,7 +466,12 @@ def private(binary, bundle, managed, id_mode):
             screen.wait("password dialog closed", lambda: screen.find("Remember password", exact=True) is None, timeout=30)
 
         if id_mode in ("guest", "native"):
-            connect_id()
+            if id_mode == "native":
+                screen.click("最近连接")
+                screen.click("123 456 789")
+                print("PASS recent device selected without retyping its ID", flush=True)
+            else:
+                connect_id()
             password_login()
             screen.wait("guest desktop", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[0]) > 250, timeout=90)
             assert windows() == [win] and not (root / "client.pid").exists()

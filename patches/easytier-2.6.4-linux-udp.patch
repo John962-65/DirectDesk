@@ -562,3 +562,113 @@ index b527a50..d19324e 100644
                  remote_mapped_addr.into(),
              )
              .await
+diff --git a/easytier/src/peers/peer.rs b/easytier/src/peers/peer.rs
+index 63af93f..2b0b1cd 100644
+--- a/easytier/src/peers/peer.rs
++++ b/easytier/src/peers/peer.rs
+@@ -247,4 +247,12 @@ impl Peer {
+ 
+     pub fn has_live_conns(&self) -> bool {
++        // Check the selected connection first on the send path.
++        if self
++            .conns
++            .get(&self.default_conn_id.load())
++            .is_some_and(|conn| !conn.is_closed())
++        {
++            return true;
++        }
+         self.conns.iter().any(|entry| !entry.value().is_closed())
+     }
+diff --git a/easytier/src/peers/peer_conn.rs b/easytier/src/peers/peer_conn.rs
+index 5e2b6d5..505d797 100644
+--- a/easytier/src/peers/peer_conn.rs
++++ b/easytier/src/peers/peer_conn.rs
+@@ -1451,6 +1451,11 @@ impl PeerConn {
+         let close_event_notifier = self.close_event_notifier.clone();
+ 
++        let probe_stalled_udp = !self.global_ctx.p2p_only()
++            && self
++                .tunnel_info
++                .as_ref()
++                .is_some_and(|t| t.tunnel_type == "udp");
+         self.tasks.spawn(async move {
+-            pingpong.pingpong().await;
++            pingpong.pingpong(probe_stalled_udp).await;
+ 
+             tracing::warn!(?pingpong, "pingpong task exit");
+diff --git a/easytier/src/peers/peer_conn_ping.rs b/easytier/src/peers/peer_conn_ping.rs
+index 1a3cde3..2dca6c8 100644
+--- a/easytier/src/peers/peer_conn_ping.rs
++++ b/easytier/src/peers/peer_conn_ping.rs
+@@ -86,10 +86,15 @@ impl PingIntervalController {
+     }
+ 
+-    fn should_send_ping(&mut self) -> bool {
+-        if self.loss_counter.load(Ordering::Relaxed) > 0 {
+-            self.backoff_idx = 0;
+-        } else if self.tx_increase() && !self.rx_increase() {
+-            // if tx increase but rx not increase, we should do pingpong more frequently
++    fn should_send_ping(&mut self, probe_stalled_udp: bool) -> bool {
++        let silent = !self.rx_increase();
++        let stalled = self.tx_increase() && silent;
++        if self.loss_counter.load(Ordering::Relaxed) > 0 || stalled {
+             self.backoff_idx = 0;
++            // Only accelerate a silent UDP link when relay fallback is allowed.
++            // A healthy reply restores the usual one-second tick and backoff.
++            // Keep the two-second deadline and all five missed probes.
++            if probe_stalled_udp && silent {
++                self.interval.reset_after(Duration::from_millis(400));
++            }
+         }
+ 
+@@ -221,5 +226,5 @@ impl PeerConnPinger {
+     }
+ 
+-    pub async fn pingpong(&mut self) {
++    pub async fn pingpong(&mut self, probe_stalled_udp: bool) {
+         let sink = self.sink.clone();
+         let control_metrics = self.control_metrics.clone();
+@@ -257,5 +262,5 @@ impl PeerConnPinger {
+                     }
+ 
+-                    if !controller.should_send_ping() {
++                    if !controller.should_send_ping(probe_stalled_udp) {
+                         continue;
+                     }
+diff --git a/easytier/src/peers/peer_manager.rs b/easytier/src/peers/peer_manager.rs
+index d5502ac..45d42d8 100644
+--- a/easytier/src/peers/peer_manager.rs
++++ b/easytier/src/peers/peer_manager.rs
+@@ -1509,5 +1509,5 @@ impl PeerManager {
+         let packet_type = msg.peer_manager_header().unwrap().packet_type;
+         let msg_len = msg.buf_len() as u64;
+-        let send_result = if peers.has_peer(dst_peer_id) {
++        let send_result = if peers.use_direct_route(dst_peer_id) {
+             peers.send_msg_directly(msg, dst_peer_id).await
+         } else if foreign_network_client.has_next_hop(dst_peer_id) {
+diff --git a/easytier/src/peers/peer_map.rs b/easytier/src/peers/peer_map.rs
+index 46e55aa..3adc4a5 100644
+--- a/easytier/src/peers/peer_map.rs
++++ b/easytier/src/peers/peer_map.rs
+@@ -133,4 +133,14 @@ impl PeerMap {
+     }
+ 
++    // The membership record survives the last connection until periodic
++    // cleanup. Let self-hosted traffic use a live gateway in that interval.
++    // P2P-only networks retain their original direct-only send decision.
++    pub(crate) fn use_direct_route(&self, peer_id: PeerId) -> bool {
++        peer_id == self.my_peer_id
++            || self.peer_map.get(&peer_id).is_some_and(|peer| {
++                peer.has_live_conns() || self.global_ctx.p2p_only()
++            })
++    }
++
+     pub async fn send_msg_directly(&self, msg: ZCPacket, dst_peer_id: PeerId) -> Result<(), Error> {
+         if dst_peer_id == self.my_peer_id {
+@@ -173,5 +183,5 @@ impl PeerMap {
+         }
+ 
+-        if self.has_peer(dst_peer_id) && matches!(policy, NextHopPolicy::LeastHop) {
++        if matches!(policy, NextHopPolicy::LeastHop) && self.use_direct_route(dst_peer_id) {
+             return Some(dst_peer_id);
+         }

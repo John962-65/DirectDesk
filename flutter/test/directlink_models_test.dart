@@ -259,6 +259,43 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets(
+      'recent IDs reconnect through the normal action and exclude private targets',
+      (tester) async {
+    final opened = <String>[];
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SizedBox(
+      width: 340,
+      child: IdConnect(
+        localId: '321654987',
+        ready: true,
+        recentIds: const [
+          '321 654 987',
+          '123456789',
+          '123 456 789',
+          'Test-PC',
+          'test-pc',
+          'directlink-node',
+          '127.0.0.1:2222',
+          '123456789@other',
+        ],
+        onConnect: (id) async => opened.add(id),
+      ),
+    ))));
+    expect(find.text('123 456 789'), findsNothing);
+    await tester.tap(find.byTooltip('最近连接'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PopupMenuItem<String>), findsNWidgets(2));
+    expect(find.text('123 456 789'), findsOneWidget);
+    await tester.tap(find.text('123 456 789'));
+    await tester.pumpAndSettle();
+    expect(opened, ['123456789']);
+    expect(tester.widget<TextField>(find.byType(TextField)).controller?.text,
+        '123 456 789');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('ID controls follow direction restrictions and recover on errors',
       (tester) async {
     Widget card(String? local, Future<void> Function(String)? open) =>

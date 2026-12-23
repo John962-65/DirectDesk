@@ -24,11 +24,14 @@ Widget directLinkScope(Widget child) =>
 Widget _idConnect(void Function(String, String) open) {
   final model = gFFI.serverModel;
   return ListenableBuilder(
-    listenable: model,
+    listenable: Listenable.merge([model, gFFI.recentPeersModel]),
     builder: (context, _) {
       final stopped = Get.find<RxBool>(tag: 'stop-service');
       return Obx(() => IdConnect(
             localId: bind.isOutgoingOnly() ? null : model.serverId.text,
+            recentIds: gFFI.recentPeersModel.peers
+                .where((peer) => peer.sameServer != false)
+                .map((peer) => peer.id),
             ready: !stopped.value && model.connectStatus == 1,
             onConnect: bind.isIncomingOnly()
                 ? null
@@ -64,6 +67,9 @@ void installDirectLinkTab(DesktopTabController tabs) {
   final previousSelection = tabs.onSelected;
   tabs.onSelected = (id) {
     previousSelection?.call(id);
+    if (id == home && !bind.isIncomingOnly()) {
+      bind.mainLoadRecentPeers();
+    }
     if (tabs.widget(id) is RemotePage && Get.isRegistered<FFI>(tag: id)) {
       bind.setCurSessionId(sessionId: Get.find<FFI>(tag: id).sessionId);
       UnreadChatCountState.find(id).value = 0;

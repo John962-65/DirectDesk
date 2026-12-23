@@ -192,7 +192,9 @@ def udp_link(target, *, delay_seconds=lambda: 0.015):
                 if address not in (upstream, downstream) or downstream is None:
                     continue
                 destination = downstream if address == upstream else upstream
-                queue.append((time.monotonic() + delay_seconds(), data, destination))
+                latency = delay_seconds()
+                if latency is not None:
+                    queue.append((time.monotonic() + latency, data, destination))
 
         worker = threading.Thread(target=deliver)
         worker.start()
@@ -254,13 +256,38 @@ def path_changes(host, client, relay, bins):
     fresh_frame("authenticated relay frame")
 
     # The isolated namespace only has loopback, so the direct hop is on-link.
-    with udp_link(wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))) as endpoint:
+    resume_at = 0.0
+
+    def network_delay():
+        return None if time.monotonic() < resume_at else 0.015
+
+    def udp_connection(local, remote):
+        for item in json.loads(local.cli(bins, "-v", "peer")):
+            if (item.get("route") or {}).get("inst_id") != remote.uuid:
+                continue
+            for conn in (item.get("peer") or {}).get("conns", []):
+                if not conn.get("is_closed") and (conn.get("tunnel") or {}).get("tunnel_type") == "udp":
+                    return conn["conn_id"]
+        raise AssertionError("Expected a live UDP connection")
+
+    listener = wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))
+    with udp_link(listener, delay_seconds=network_delay) as endpoint:
         started = time.monotonic()
         client.cli(bins, "connector", "add", endpoint)
         expect_route("lan", "udp")
         assert client.call("fixture_port", peer=host.uuid) == port
         assert fresh_frame("UDP P2P upgrade")["rtt_ms"] >= 30, "probe skipped the delayed path"
         upgraded_ms = round((time.monotonic() - started) * 1000)
+        # Drop traffic for longer than a single heartbeat timeout. The
+        # original transport must survive, including both connection IDs.
+        before = udp_connection(client, host), udp_connection(host, client)
+        resume_at = time.monotonic() + 2.5
+        result = fresh_frame("temporary UDP outage")
+        assert result["rtt_ms"] >= 2450, "probe missed the simulated outage"
+        assert before == (udp_connection(client, host), udp_connection(host, client))
+        expect_route("lan", "udp")
+        print("PASS original UDP connection survives a 2.5s outage", flush=True)
+
         client.cli(bins, "connector", "remove", endpoint)
         started = time.monotonic()
     # Request a fresh frame immediately on loss. Waiting for both route
