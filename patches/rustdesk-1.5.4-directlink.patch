@@ -1,5 +1,5 @@
 diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
-index 17dc0fc..ece392a 100644
+index 17dc0fc..e9798bb 100644
 --- a/flutter/lib/common.dart
 +++ b/flutter/lib/common.dart
 @@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
@@ -10,7 +10,60 @@ index 17dc0fc..ece392a 100644
  import 'package:flutter_hbb/main.dart';
  import 'package:flutter_hbb/models/peer_model.dart';
  import 'package:flutter_hbb/models/peer_tab_model.dart';
-@@ -2883,6 +2884,7 @@ Future<void> onActiveWindowChanged() async {
+@@ -1468,52 +1469,6 @@ String readableFileSize(double size) {
+   }
+ }
+ 
+-/// Flutter can't not catch PointerMoveEvent when size is 1
+-/// This will happen in Android AccessibilityService Input
+-/// android can't init dispatching size yet ,see: https://stackoverflow.com/questions/59960451/android-accessibility-dispatchgesture-is-it-possible-to-specify-pressure-for-a
+-/// use this temporary solution until flutter or android fixes the bug
+-class AccessibilityListener extends StatelessWidget {
+-  final Widget? child;
+-  static final offset = 100;
+-
+-  AccessibilityListener({this.child});
+-
+-  @override
+-  Widget build(BuildContext context) {
+-    return Listener(
+-        onPointerDown: (evt) {
+-          if (evt.size == 1) {
+-            GestureBinding.instance.handlePointerEvent(PointerAddedEvent(
+-                pointer: evt.pointer + offset, position: evt.position));
+-            GestureBinding.instance.handlePointerEvent(PointerDownEvent(
+-                pointer: evt.pointer + offset,
+-                size: 0.1,
+-                position: evt.position));
+-          }
+-        },
+-        onPointerUp: (evt) {
+-          if (evt.size == 1) {
+-            GestureBinding.instance.handlePointerEvent(PointerUpEvent(
+-                pointer: evt.pointer + offset,
+-                size: 0.1,
+-                position: evt.position));
+-            GestureBinding.instance.handlePointerEvent(PointerRemovedEvent(
+-                pointer: evt.pointer + offset, position: evt.position));
+-          }
+-        },
+-        onPointerMove: (evt) {
+-          if (evt.size == 1) {
+-            GestureBinding.instance.handlePointerEvent(PointerMoveEvent(
+-                pointer: evt.pointer + offset,
+-                size: 0.1,
+-                delta: evt.delta,
+-                position: evt.position));
+-          }
+-        },
+-        child: child);
+-  }
+-}
+-
+ class AndroidPermissionManager {
+   static Completer<bool>? _completer;
+   static Timer? _timer;
+@@ -2883,6 +2838,7 @@ Future<void> onActiveWindowChanged() async {
      } catch (err) {
        debugPrintStack(label: "$err");
      } finally {
@@ -42,9 +95,10 @@ index fc21ef8..c001892 100644
                        _row("FPS", qualityMonitorModel.data.fps ?? '-'),
                        // let delay be 0 if fps is 0
 diff --git a/flutter/lib/desktop/pages/desktop_setting_page.dart b/flutter/lib/desktop/pages/desktop_setting_page.dart
+index 77d445f..819a588 100644
 --- a/flutter/lib/desktop/pages/desktop_setting_page.dart
 +++ b/flutter/lib/desktop/pages/desktop_setting_page.dart
-@@ -1463,9 +1463,11 @@
+@@ -1463,9 +1463,11 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
      bool enabled = !locked;
      return _Card(title: 'Security', children: [
        shareRdp(context, enabled),
@@ -103,9 +157,10 @@ index 6440e55..f56c1a4 100644
          ? tabWidget
          : Obx(
 diff --git a/flutter/lib/models/peer_tab_model.dart b/flutter/lib/models/peer_tab_model.dart
+index e5fa7fb..4cee840 100644
 --- a/flutter/lib/models/peer_tab_model.dart
 +++ b/flutter/lib/models/peer_tab_model.dart
-@@ -40,7 +40,7 @@
+@@ -40,7 +40,7 @@ class PeerTabModel with ChangeNotifier {
    List<bool> isEnabled = List.from([
      true,
      true,
@@ -132,19 +187,24 @@ index 02b4b5b..6635b87 100644
      throw UnimplementedError("mainOnMainWindowClose");
    }
 diff --git a/flutter/linux/CMakeLists.txt b/flutter/linux/CMakeLists.txt
+index 56a8dbb..53c3eb7 100644
 --- a/flutter/linux/CMakeLists.txt
 +++ b/flutter/linux/CMakeLists.txt
-@@ -8,5 +8,5 @@
+@@ -7,7 +7,7 @@ project(runner LANGUAGES C CXX)
+ set(BINARY_NAME "rustdesk")
  # The unique GTK application identifier for this application. See:
  # https://wiki.gnome.org/HowDoI/ChooseApplicationID
 -set(APPLICATION_ID "com.carriez.flutter_hbb")
 +set(APPLICATION_ID "org.directdesk.directdesk")
  
  # Explicitly opt into modern CMake behaviors to avoid warnings with recent
+ # versions of CMake.
 diff --git a/flutter/linux/my_application.cc b/flutter/linux/my_application.cc
+index 24ca43f..ab30fe7 100644
 --- a/flutter/linux/my_application.cc
 +++ b/flutter/linux/my_application.cc
-@@ -119,9 +119,9 @@
+@@ -118,11 +118,11 @@ static void my_application_activate(GApplication* application) {
+   GtkWindow* window =
        GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
    gtk_window_set_decorated(window, FALSE);
 -  // try setting icon for rustdesk, which uses the system cache
@@ -156,7 +216,9 @@ diff --git a/flutter/linux/my_application.cc b/flutter/linux/my_application.cc
 +    GdkPixbuf* icon = gtk_icon_theme_load_icon(theme, "directdesk", icons[i], GTK_ICON_LOOKUP_NO_SVG, NULL);
      if (icon != nullptr) {
        gtk_window_set_icon(window, icon);
-@@ -149,9 +149,9 @@
+     }
+@@ -148,11 +148,11 @@ static void my_application_activate(GApplication* application) {
+   if (use_header_bar) {
      GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
      gtk_widget_show(GTK_WIDGET(header_bar));
 -    gtk_header_bar_set_title(header_bar, "rustdesk");
@@ -168,6 +230,7 @@ diff --git a/flutter/linux/my_application.cc b/flutter/linux/my_application.cc
 +    gtk_window_set_title(window, "DirectDesk");
    }
  
+   // auto bdw = bitsdojo_window_from(window); // <--- add this line
 diff --git a/flutter/windows/runner/main.cpp b/flutter/windows/runner/main.cpp
 index 4ac6b99..ce3d03d 100644
 --- a/flutter/windows/runner/main.cpp
@@ -242,10 +305,29 @@ index 1b3feb1..ade872e 100644
  User=root
  LimitNOFILE=100000
 diff --git a/src/client.rs b/src/client.rs
-index 1558f4d..40ee6c0 100644
+index 1558f4d..e7a0ca2 100644
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -437,6 +437,11 @@ impl Client {
+@@ -7,7 +7,9 @@ use cpal::{
+     traits::{DeviceTrait, HostTrait, StreamTrait},
+     Device, Host, StreamConfig,
+ };
+-use crossbeam_queue::ArrayQueue;
++#[path = "video_pipeline.rs"]
++mod video_pipeline;
++use video_pipeline::{DecodeQueue, Dequeue};
+ use magnum_opus::{Channels::*, Decoder as AudioDecoder};
+ #[cfg(not(target_os = "linux"))]
+ use ringbuf::{ring_buffer::RbBase, Rb};
+@@ -111,7 +113,6 @@ pub const MILLI1: Duration = Duration::from_millis(1);
+ pub const SEC30: Duration = Duration::from_secs(30);
+ // Empirical restart reconnect grace window.
+ const RESTART_REMOTE_DEVICE_GRACE: Duration = Duration::from_secs(5 * 60);
+-pub const VIDEO_QUEUE_SIZE: usize = 120;
+ const MAX_DECODE_FAIL_COUNTER: usize = 3;
+ 
+ pub const LOGIN_MSG_PASSWORD_EMPTY: &str = "Empty Password";
+@@ -437,6 +438,11 @@ impl Client {
              bail!("Incoming only mode");
          }
          // to-do: remember the port for each peer, so that we can retry easier
@@ -257,7 +339,7 @@ index 1558f4d..40ee6c0 100644
          if hbb_common::is_ip_str(peer) {
              return Ok((
                  (
-@@ -593,10 +598,19 @@ impl Client {
+@@ -593,10 +599,19 @@ impl Client {
              .await;
          }
          let connect_futures = vec![preferred_fut, fallback_fut];
@@ -280,7 +362,7 @@ index 1558f4d..40ee6c0 100644
      }
  
      fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
-@@ -1671,7 +1685,6 @@ impl Client {
+@@ -1671,7 +1686,6 @@ impl Client {
          // Without a trusted identity (absent, or unverifiable under our configured root) no
          // binding is possible at all; WebRTC then proceeds like TCP's non-secure fallback —
          // DTLS-encrypted but reported unsecured. TCP/UDP/relay keep their existing behavior.
@@ -288,7 +370,7 @@ index 1558f4d..40ee6c0 100644
          let mut sign_pk = None;
          let mut option_pk = None;
          if !signed_id_pk.is_empty() {
-@@ -1699,6 +1712,16 @@ impl Client {
+@@ -1699,6 +1713,16 @@ impl Client {
                  return Ok(option_pk);
              }
          };
@@ -305,7 +387,7 @@ index 1558f4d..40ee6c0 100644
          match timeout(READ_TIMEOUT, conn.next()).await? {
              Some(res) => {
                  let bytes = res?;
-@@ -1783,7 +1806,7 @@ impl Client {
+@@ -1783,7 +1807,7 @@ impl Client {
                  bail!("Reset by the peer");
              }
          }
@@ -314,7 +396,35 @@ index 1558f4d..40ee6c0 100644
      }
  
      /// Request a relay connection to the server.
-@@ -3792,6 +3815,8 @@ impl LoginConfigHandler {
+@@ -2652,6 +2676,11 @@ pub struct VideoHandler {
+ }
+ 
+ impl VideoHandler {
++    #[cfg(all(test, target_os = "linux", feature = "hwcodec"))]
++    pub(crate) fn active_decoder(&self) -> Option<&scrap::hwcodec::HwRamDecoder> {
++        self.decoder.active_ram_decoder()
++    }
++
+     #[cfg(feature = "flutter")]
+     pub fn get_adapter_luid() -> Option<i64> {
+         crate::flutter::get_adapter_luid()
+@@ -3408,6 +3437,15 @@ impl LoginConfigHandler {
+                 *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
+             }
+         }
++        // Leave the user's custom quality/FPS and low-bandwidth settings intact.
++        #[cfg(feature = "flutter")]
++        if self.direct == Some(true)
++            && msg.custom_fps == 0
++            && matches!(q.as_str(), "" | "balanced" | "best")
++        {
++            msg.custom_fps = 60;
++            *self.custom_fps.lock().unwrap() = Some(60);
++        }
+         let view_only = self.get_toggle_option("view-only");
+         if view_only {
+             msg.disable_keyboard = BoolOption::Yes.into();
+@@ -3792,6 +3830,8 @@ impl LoginConfigHandler {
          } else {
              (my_id, self.id.clone())
          };
@@ -323,7 +433,72 @@ index 1558f4d..40ee6c0 100644
          let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
          if avatar.is_empty() {
              avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
-@@ -4697,6 +4722,23 @@ pub async fn handle_hash(
+@@ -3978,8 +4018,7 @@ impl LoginConfigHandler {
+ 
+ /// Media data.
+ pub enum MediaData {
+-    VideoQueue,
+-    VideoFrame(Box<VideoFrame>),
++    VideoQueue(u64),
+     AudioFrame(Box<AudioFrame>),
+     AudioFormat(AudioFormat),
+     Reset,
+@@ -3997,10 +4036,9 @@ pub fn start_video_thread<F, T>(
+     session: Session<T>,
+     display: usize,
+     video_receiver: mpsc::Receiver<MediaData>,
+-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
++    video_queue: Arc<RwLock<DecodeQueue>>,
+     fps: Arc<RwLock<Option<usize>>>,
+     chroma: Arc<RwLock<Option<Chroma>>>,
+-    discard_queue: Arc<RwLock<bool>>,
+     video_callback: F,
+ ) where
+     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
+@@ -4021,25 +4059,14 @@ pub fn start_video_thread<F, T>(
+         loop {
+             if let Ok(data) = video_receiver.recv() {
+                 match data {
+-                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
+-                        let vf = match data {
+-                            MediaData::VideoFrame(vf) => {
+-                                *discard_queue.write().unwrap() = false;
+-                                *vf
+-                            }
+-                            MediaData::VideoQueue => {
+-                                if let Some(vf) = video_queue.read().unwrap().pop() {
+-                                    if discard_queue.read().unwrap().clone() {
+-                                        continue;
+-                                    }
+-                                    vf
+-                                } else {
+-                                    continue;
+-                                }
+-                            }
+-                            _ => {
+-                                // unreachable!();
+-                                continue;
++                    MediaData::VideoQueue(batch) => loop {
++                        let outcome = video_queue.write().unwrap().take(batch, std::time::Instant::now());
++                        let vf = match outcome {
++                            Dequeue::Frame(frame) => frame,
++                            Dequeue::Done => break,
++                            Dequeue::Refresh => {
++                                session.refresh_video(display as _);
++                                break;
+                             }
+                         };
+                         let display = vf.display as usize;
+@@ -4123,7 +4150,7 @@ pub fn start_video_thread<F, T>(
+                                 session.lc.read().unwrap().update_supported_decodings(),
+                             ));
+                         }
+-                    }
++                    },
+                     MediaData::Reset => {
+                         if let Some(handler) = video_handler.as_mut() {
+                             handler.reset(None);
+@@ -4697,6 +4724,23 @@ pub async fn handle_hash(
              return false;
          }
      }
@@ -348,7 +523,7 @@ index 1558f4d..40ee6c0 100644
      let mut password = lc.read().unwrap().password.clone();
      // preset password
 diff --git a/src/core_main.rs b/src/core_main.rs
-index b919b52..90bf8ea 100644
+index b919b52..ad34275 100644
 --- a/src/core_main.rs
 +++ b/src/core_main.rs
 @@ -162,7 +162,7 @@ pub fn core_main() -> Option<CoreMainAction> {
@@ -503,9 +678,10 @@ index b98729c..5ec747a 100644
  #[path = "windows_tests.rs"]
  mod tests;
 diff --git a/src/lan.rs b/src/lan.rs
+index 2a648aa..ae51da7 100644
 --- a/src/lan.rs
 +++ b/src/lan.rs
-@@ -75,6 +75,9 @@
+@@ -75,6 +75,9 @@ pub(super) fn start_listening() -> ResultType<()> {
  
  #[tokio::main(flavor = "current_thread")]
  pub async fn discover() -> ResultType<()> {
@@ -515,6 +691,16 @@ diff --git a/src/lan.rs b/src/lan.rs
      let sockets = send_query()?;
      let rx = spawn_wait_responses(sockets);
      handle_received_peers(rx).await?;
+@@ -93,8 +96,7 @@ pub fn send_wol(id: String) {
+                         for ipv4 in &interface.ipv4 {
+                             // remove below mask check to avoid unexpected bug
+                             // if (u32::from(ipv4.addr) & u32::from(ipv4.netmask)) == (u32::from(peer_ip) & u32::from(ipv4.netmask))
+-                            log::info!("Send wol to {mac_addr} of {}", ipv4.addr);
+-                            allow_err!(wol::send_wol(mac_addr, None, Some(IpAddr::V4(ipv4.addr))));
++                            let _ = wol::send_wol(mac_addr, None, Some(IpAddr::V4(ipv4.addr)));
+                         }
+                     }
+                 }
 diff --git a/src/lib.rs b/src/lib.rs
 index f6e48a1..3fc2d4c 100644
 --- a/src/lib.rs
@@ -529,6 +715,7 @@ index f6e48a1..3fc2d4c 100644
  mod lan;
  #[cfg(not(any(target_os = "ios")))]
 diff --git a/src/platform/gtk_sudo.rs b/src/platform/gtk_sudo.rs
+index 2ef5f0b..aeca73c 100644
 --- a/src/platform/gtk_sudo.rs
 +++ b/src/platform/gtk_sudo.rs
 @@ -2,7 +2,7 @@
@@ -540,7 +727,7 @@ diff --git a/src/platform/gtk_sudo.rs b/src/platform/gtk_sudo.rs
  use gtk::{glib, prelude::*};
  use hbb_common::{
      anyhow::{bail, Error},
-@@ -476,17 +476,7 @@
+@@ -476,17 +476,7 @@ fn child(su_user: Option<String>, args: Vec<String>) -> ResultType<()> {
      params.push(CMD_SH.to_string());
      params.push("-c".to_string());
  
@@ -559,7 +746,7 @@ diff --git a/src/platform/gtk_sudo.rs b/src/platform/gtk_sudo.rs
      let mut command = if bsd {
          let lc = match std::env::var("LC_ALL") {
              Ok(lc_all) => {
-@@ -507,7 +497,7 @@
+@@ -507,7 +497,7 @@ fn child(su_user: Option<String>, args: Vec<String>) -> ResultType<()> {
          command.to_string()
      };
      if su_user.is_some() {
@@ -568,7 +755,7 @@ diff --git a/src/platform/gtk_sudo.rs b/src/platform/gtk_sudo.rs
      }
      params.push(command);
      std::env::set_var("LC_ALL", "C");
-@@ -760,17 +750,24 @@
+@@ -760,17 +750,24 @@ fn error_dialog_and_exit(err_msg: &str, exit_code: i32) {
      std::process::exit(exit_code);
  }
  
@@ -583,9 +770,6 @@ diff --git a/src/platform/gtk_sudo.rs b/src/platform/gtk_sudo.rs
 -        if add_splash_if_match {
 -            rv = format!("'{}'", rv);
 -        }
--    }
--    rv
--}
 +fn shell_command(args: &[String]) -> String {
 +    match args {
 +        // run_cmds_privileged passes one complete script with paths already quoted.
@@ -595,7 +779,8 @@ diff --git a/src/platform/gtk_sudo.rs b/src/platform/gtk_sudo.rs
 +            .map(|arg| shell_quote(arg))
 +            .collect::<Vec<_>>()
 +            .join(" "),
-+    }
+     }
+-    rv
 +}
 +
 +#[test]
@@ -606,7 +791,7 @@ diff --git a/src/platform/gtk_sudo.rs b/src/platform/gtk_sudo.rs
 +        shell_command(&["echo".into(), "desk's display".into(), "".into()]),
 +        r"'echo' 'desk'\''s display' ''"
 +    );
-+}
+ }
 diff --git a/src/platform/linux.rs b/src/platform/linux.rs
 index 0ac43fd..16ce6d2 100644
 --- a/src/platform/linux.rs
@@ -703,9 +888,10 @@ index ade1629..960c3f1 100644
      let get_info_result = WinGetTokenInformation(token, TokenUser, None, 0, &mut token_user_size);
      match get_info_result {
 diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 1b07201..a942e71 100644
 --- a/src/rendezvous_mediator.rs
 +++ b/src/rendezvous_mediator.rs
-@@ -329,14 +329,17 @@
+@@ -329,14 +329,17 @@ impl RendezvousMediator {
          if config::option2bool("stop-service", &Config::get_option("stop-service")) {
              crate::test_rendezvous_server();
          }
@@ -729,7 +915,7 @@ diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
              std::thread::spawn(move || {
                  allow_err!(super::lan::start_listening());
 diff --git a/src/server/connection.rs b/src/server/connection.rs
-index f830852..775ea7a 100644
+index f830852..9597d8f 100644
 --- a/src/server/connection.rs
 +++ b/src/server/connection.rs
 @@ -587,6 +587,15 @@ impl Connection<'_> {
@@ -817,7 +1003,7 @@ index f830852..775ea7a 100644
                                      if !conn.on_message(msg_in).await {
                                          break;
                                      }
-@@ -1140,6 +1141,8 @@ impl Connection<'_> {
+@@ -1140,10 +1141,15 @@ impl Connection<'_> {
                              video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                          }
                      }
@@ -826,7 +1012,14 @@ index f830852..775ea7a 100644
                      if let Err(err) = conn.stream.send(&value as &Message).await {
                          conn.on_close(&err.to_string(), false).await;
                          break;
-@@ -1258,12 +1261,16 @@ impl Connection<'_> {
+                     }
++                    if matches!(&value.union, Some(message::Union::VideoFrame(_))) {
++                        video_service::VIDEO_QOS.lock().unwrap().video_write_pressure(id, instant.elapsed());
++                    }
+                 },
+                 Some((instant, value)) = rx.recv() => {
+                     let latency = instant.elapsed().as_millis() as i64;
+@@ -1258,12 +1264,16 @@ impl Connection<'_> {
                      conn.update_supported_encoding();
                  }
                  _ = test_delay_timer.tick() => {
@@ -843,7 +1036,7 @@ index f830852..775ea7a 100644
                          conn.last_test_delay = Some(Instant::now());
                          let mut msg_out = Message::new();
                          msg_out.set_test_delay(TestDelay{
-@@ -1476,6 +1483,37 @@ impl Connection<'_> {
+@@ -1476,6 +1486,37 @@ impl Connection<'_> {
          Ok(())
      }
  
@@ -881,7 +1074,7 @@ index f830852..775ea7a 100644
      async fn send_permission(&mut self, permission: Permission, enabled: bool) {
          let mut misc = Misc::new();
          misc.set_permission_info(PermissionInfo {
-@@ -3034,7 +3072,9 @@ impl Connection<'_> {
+@@ -3034,7 +3075,9 @@ impl Connection<'_> {
              }
          }
          // After handling CloseReason messages, proceed to process other message types
@@ -892,7 +1085,7 @@ index f830852..775ea7a 100644
              if !self.check_login_scope(&lr).await {
                  return false;
              }
-@@ -3170,6 +3210,18 @@ impl Connection<'_> {
+@@ -3170,6 +3213,18 @@ impl Connection<'_> {
                  crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                      && is_logon();
  
@@ -912,36 +1105,45 @@ index f830852..775ea7a 100644
                  || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
              {
 diff --git a/src/server/dbus.rs b/src/server/dbus.rs
+index b96c5a2..d3d8ad6 100644
 --- a/src/server/dbus.rs
 +++ b/src/server/dbus.rs
-@@ -2,5 +2,5 @@
+@@ -1,7 +1,7 @@
+ /// Url handler based on dbus
  ///
  /// Note:
 -/// On linux, we use dbus to communicate between multiple rustdesk processes.
 +/// On linux, we use dbus to communicate between multiple DirectDesk processes.
  /// [Flutter]: handle uni links for linux
  use dbus::blocking::Connection;
-@@ -11,5 +11,5 @@
+ use dbus_crossroads::{Crossroads, IfaceBuilder};
+@@ -10,7 +10,7 @@ use hbb_common::log;
+ use std::collections::HashMap;
  use std::{error::Error, fmt, time::Duration};
  
 -const DBUS_NAME: &str = "org.rustdesk.rustdesk";
 +const DBUS_NAME: &str = "org.directdesk.directdesk";
  const DBUS_PREFIX: &str = "/dbus";
  const DBUS_METHOD_NEW_CONNECTION: &str = "NewConnection";
-@@ -24,5 +24,5 @@
+ const DBUS_METHOD_NEW_CONNECTION_ID: &str = "id";
+@@ -23,7 +23,7 @@ struct DbusError(String);
+ 
  impl fmt::Display for DbusError {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 -        write!(f, "RustDesk DBus Error: {}", self.0)
 +        write!(f, "DirectDesk DBus Error: {}", self.0)
      }
  }
-@@ -35,5 +35,5 @@
+ 
+@@ -34,7 +34,7 @@ impl Error for DbusError {}
+ /// [Tips]:
  /// How to test by CLI:
  /// - use dbus-send command:
 -/// `dbus-send --session --print-reply --dest=org.rustdesk.rustdesk /dbus org.rustdesk.rustdesk.NewConnection string:'PEER_ID'`
 +/// `dbus-send --session --print-reply --dest=org.directdesk.directdesk /dbus org.directdesk.directdesk.NewConnection string:'PEER_ID'`
  pub fn invoke_new_connection(uni_links: String) -> Result<(), Box<dyn Error>> {
      log::info!("Starting dbus service for uni");
+     let conn = Connection::new_session()?;
 diff --git a/src/server.rs b/src/server.rs
 index a25c9cb..b576a32 100644
 --- a/src/server.rs
@@ -995,9 +1197,18 @@ index a25c9cb..b576a32 100644
  }
  
 diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
-index 5fb8699..d378188 100644
+index 5fb8699..18d6f51 100644
 --- a/src/client/io_loop.rs
 +++ b/src/client/io_loop.rs
+@@ -40,7 +40,7 @@ use base::{
+     all(target_os = "macos", feature = "unix-file-copy-paste")
+ ))]
+ use clipboard::ContextSend;
+-use crossbeam_queue::ArrayQueue;
++use super::video_pipeline::{DecodeQueue, Enqueue};
+ #[cfg(not(target_os = "ios"))]
+ use hbb_common::tokio::sync::mpsc::error::TryRecvError;
+ use hbb_common::{
 @@ -205,6 +205,10 @@ impl<T: InvokeUiSession> Remote<T> {
          .await
          {
@@ -1098,6 +1309,187 @@ index 5fb8699..d378188 100644
                          _ = status_timer.tick() => {
                              if self.handler.is_restarting_remote_device()
                                  && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
+@@ -855,12 +908,12 @@ impl<T: InvokeUiSession> Remote<T> {
+                         }
+                         Some(misc::Union::RefreshVideo(_)) => {
+                             self.video_threads.iter().for_each(|(_, v)| {
+-                                *v.discard_queue.write().unwrap() = true;
++                                v.video_queue.write().unwrap().invalidate(std::time::Instant::now());
+                             });
+                         }
+                         Some(misc::Union::RefreshVideoDisplay(display)) => {
+                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
+-                                *v.discard_queue.write().unwrap() = true;
++                                v.video_queue.write().unwrap().invalidate(std::time::Instant::now());
+                             }
+                         }
+                         _ => {}
+@@ -1382,12 +1435,12 @@ impl<T: InvokeUiSession> Remote<T> {
+             Data::ResetDecoder(display) => match display {
+                 Some(display) => {
+                     if let Some(v) = self.video_threads.get_mut(&display) {
+-                        v.video_sender.send(MediaData::Reset).ok();
++                        v.send_command(MediaData::Reset);
+                     }
+                 }
+                 None => {
+                     for (_, v) in self.video_threads.iter_mut() {
+-                        v.video_sender.send(MediaData::Reset).ok();
++                        v.send_command(MediaData::Reset);
+                     }
+                 }
+             },
+@@ -1657,23 +1710,6 @@ impl<T: InvokeUiSession> Remote<T> {
+                 self.last_auto_fps = Some(auto_fps);
+             }
+         }
+-        // send refresh
+-        for (display, thread) in self.video_threads.iter_mut() {
+-            let ctl = &mut thread.fps_control;
+-            let video_queue = thread.video_queue.read().unwrap();
+-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
+-            if ctl.refresh_times < 20 // enough
+-                    && (video_queue.len() > tolerable
+-                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
+-            {
+-                // Refresh causes client set_display, left frames cause flickering.
+-                drop(video_queue);
+-                self.handler.refresh_video(*display as _);
+-                log::info!("Refresh display {} to reduce delay", display);
+-                ctl.refresh_times += 1;
+-                ctl.last_refresh_instant = Some(Instant::now());
+-            }
+-        }
+     }
+ 
+     fn check_view_camera_support(&self, peer_version: &str, peer_platform: &str) -> bool {
+@@ -1734,19 +1770,20 @@ impl<T: InvokeUiSession> Remote<T> {
+                     let Some(thread) = self.video_threads.get_mut(&display) else {
+                         return true;
+                     };
+-                    if Self::contains_key_frame(&vf) {
+-                        thread
+-                            .video_sender
+-                            .send(MediaData::VideoFrame(Box::new(vf)))
+-                            .ok();
+-                    } else {
+-                        let video_queue = thread.video_queue.read().unwrap();
+-                        if video_queue.force_push(vf).is_some() {
+-                            drop(video_queue);
+-                            self.handler.refresh_video(display as _);
+-                        } else {
+-                            thread.video_sender.send(MediaData::VideoQueue).ok();
++                    let key = Self::contains_key_frame(&vf);
++                    let recording = self.last_record_state;
++                    let outcome = thread.video_queue.write().unwrap().push(
++                        vf,
++                        key,
++                        recording,
++                        std::time::Instant::now(),
++                    );
++                    match outcome {
++                        Enqueue::Notify(batch) => {
++                            thread.video_sender.send(MediaData::VideoQueue(batch)).ok();
+                         }
++                        Enqueue::Refresh => self.handler.refresh_video(display as _),
++                        Enqueue::Quiet => {}
+                     }
+                 }
+                 Some(message::Union::Hash(hash)) => {
+@@ -2353,7 +2390,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                     Some(misc::Union::SwitchDisplay(s)) => {
+                         self.handler.handle_peer_switch_display(&s);
+                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
+-                            thread.video_sender.send(MediaData::Reset).ok();
++                            thread.send_command(MediaData::Reset);
+                         }
+ 
+                         let mut scale = 1.0;
+@@ -2909,18 +2946,16 @@ impl<T: InvokeUiSession> Remote<T> {
+     }
+ 
+     fn new_video_thread(&mut self, display: usize) {
+-        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
++        let video_queue = Arc::new(RwLock::new(DecodeQueue::default()));
+         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
+         let decode_fps = Arc::new(RwLock::new(None));
+         let frame_count = Arc::new(RwLock::new(0));
+-        let discard_queue = Arc::new(RwLock::new(false));
+         let video_thread = VideoThread {
+             video_queue: video_queue.clone(),
+             video_sender,
+             decode_fps: decode_fps.clone(),
+             frame_count: frame_count.clone(),
+             fps_control: Default::default(),
+-            discard_queue: discard_queue.clone(),
+         };
+         let handler = self.handler.ui_handler.clone();
+         crate::client::start_video_thread(
+@@ -2930,7 +2965,6 @@ impl<T: InvokeUiSession> Remote<T> {
+             video_queue,
+             decode_fps,
+             self.chroma.clone(),
+-            discard_queue,
+             move |display: usize,
+                   data: &mut scrap::ImageRgb,
+                   _texture: *mut c_void,
+@@ -2967,7 +3001,7 @@ impl<T: InvokeUiSession> Remote<T> {
+         log::info!("record screen start: {start}");
+         // update local
+         for (_, v) in self.video_threads.iter_mut() {
+-            v.video_sender.send(MediaData::RecordScreen(start)).ok();
++            v.send_command(MediaData::RecordScreen(start));
+         }
+         self.handler.update_record_status(start);
+         // update remote
+@@ -3158,25 +3192,29 @@ impl RemoveJob {
+ 
+ #[derive(Debug, Default)]
+ struct FpsControl {
+-    refresh_times: usize,
+-    last_refresh_instant: Option<Instant>,
+     idle_counter: usize,
+     inactive_counter: usize,
+ }
+ 
+ struct VideoThread {
+-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
++    video_queue: Arc<RwLock<DecodeQueue>>,
+     video_sender: MediaSender,
+     decode_fps: Arc<RwLock<Option<usize>>>,
+     frame_count: Arc<RwLock<usize>>,
+-    discard_queue: Arc<RwLock<bool>>,
+     fps_control: FpsControl,
+ }
+ 
++impl VideoThread {
++    fn send_command(&self, command: MediaData) {
++        self.video_queue.write().unwrap().seal();
++        self.video_sender.send(command).ok();
++    }
++}
++
+ impl Drop for VideoThread {
+     fn drop(&mut self) {
+         // since channels are buffered, messages sent before the disconnect will still be properly received.
+-        *self.discard_queue.write().unwrap() = true;
++        self.video_queue.write().unwrap().invalidate(std::time::Instant::now());
+     }
+ }
+ 
+@@ -3255,11 +3293,10 @@ mod tests {
+         remote.video_threads.insert(
+             0,
+             VideoThread {
+-                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
++                video_queue: Arc::new(RwLock::new(DecodeQueue::default())),
+                 video_sender,
+                 decode_fps: Arc::new(RwLock::new(Some(23))),
+                 frame_count: Default::default(),
+-                discard_queue: Default::default(),
+                 fps_control: Default::default(),
+             },
+         );
 diff --git a/flutter/lib/models/model.dart b/flutter/lib/models/model.dart
 index a4527db..6777838 100644
 --- a/flutter/lib/models/model.dart
@@ -1151,3 +1543,930 @@ index a4527db..6777838 100644
          parent.target?.qualityMonitorModel.updateQualityStatus(evt);
        } else if (name == 'update_block_input_state') {
          updateBlockInputState(evt, peerId);
+diff --git a/flutter/android/app/build.gradle b/flutter/android/app/build.gradle
+index 07f029c..ae3eb0f 100644
+--- a/flutter/android/app/build.gradle
++++ b/flutter/android/app/build.gradle
+@@ -36,7 +36,7 @@ if (flutterVersionName == null) {
+ String findRustlsPlatformVerifierMavenDir() {
+     def dependencyText = providers.exec {
+         it.workingDir = new File("../..")
+-        commandLine("cargo", "metadata", "--format-version", "1")
++        commandLine("cargo", "metadata", "--locked", "--filter-platform", "aarch64-linux-android", "--format-version", "1")
+     }.standardOutput.asText.get()
+ 
+     def dependencyJson = new JsonSlurper().parseText(dependencyText)
+@@ -84,6 +84,7 @@ protobuf {
+ android {
+     namespace "com.carriez.flutter_hbb"
+     compileSdkVersion 36
++    ndkVersion "28.2.13676358"
+     sourceSets {
+         main.java.srcDirs += 'src/main/kotlin'
+ 
+@@ -98,8 +99,7 @@ android {
+     }
+ 
+     defaultConfig {
+-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
+-        applicationId "com.carriez.flutter_hbb"
++        applicationId "org.directdesk.client"
+         minSdkVersion 22
+         targetSdkVersion 36
+         versionCode flutterVersionCode.toInteger()
+@@ -117,9 +117,7 @@ android {
+ 
+     buildTypes {
+         release {
+-            // TODO: Add your own signing config for the release build.
+-            // Signing with the debug keys for now, so `flutter run --release` works.
+-            signingConfig signingConfigs.release
++            signingConfig project.hasProperty("directdeskTestSigning") ? signingConfigs.debug : signingConfigs.release
+             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules'
+         }
+     }
+diff --git a/flutter/android/app/src/main/AndroidManifest.xml b/flutter/android/app/src/main/AndroidManifest.xml
+index e078818..0a38f0a 100644
+--- a/flutter/android/app/src/main/AndroidManifest.xml
++++ b/flutter/android/app/src/main/AndroidManifest.xml
+@@ -29,7 +29,7 @@
+     <application
+         android:name=".MainApplication"
+         android:icon="@mipmap/ic_launcher"
+-        android:label="RustDesk"
++        android:label="DirectDesk"
+         android:roundIcon="@mipmap/ic_launcher"
+         android:supportsRtl="true">
+ 
+@@ -41,7 +41,7 @@
+                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                 <!--ACTION_BOOT_COMPLETED for debug test on no root device-->
+-                <action android:name="com.carriez.flutter_hbb.DEBUG_BOOT_COMPLETED" />
++                <action android:name="org.directdesk.client.DEBUG_BOOT_COMPLETED" />
+             </intent-filter>
+         </receiver>
+ 
+@@ -49,7 +49,7 @@
+             android:name=".InputService"
+             android:enabled="true"
+             android:exported="false"
+-            android:label="RustDesk Input"
++            android:label="DirectDesk Input"
+             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+             <intent-filter>
+                 <action android:name="android.accessibilityservice.AccessibilityService" />
+@@ -79,7 +79,7 @@
+                 <action android:name="android.intent.action.VIEW" />
+                 <category android:name="android.intent.category.DEFAULT" />
+                 <category android:name="android.intent.category.BROWSABLE" />
+-                <data android:scheme="rustdesk" />
++                <data android:scheme="directdesk" />
+             </intent-filter>
+         </activity>
+ 
+diff --git a/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt b/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt
+index 71bbba7..5f85768 100644
+--- a/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt
++++ b/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt
+@@ -11,7 +11,7 @@ import android.widget.Toast
+ import com.hjq.permissions.XXPermissions
+ import io.flutter.embedding.android.FlutterActivity
+ 
+-const val DEBUG_BOOT_COMPLETED = "com.carriez.flutter_hbb.DEBUG_BOOT_COMPLETED"
++const val DEBUG_BOOT_COMPLETED = "org.directdesk.client.DEBUG_BOOT_COMPLETED"
+ 
+ class BootReceiver : BroadcastReceiver() {
+     private val logTag = "tagBootReceiver"
+diff --git a/flutter/android/build.gradle b/flutter/android/build.gradle
+index 5733740..403eccd 100644
+--- a/flutter/android/build.gradle
++++ b/flutter/android/build.gradle
+@@ -35,6 +35,12 @@ allprojects {
+ rootProject.buildDir = '../build'
+ subprojects {
+     project.buildDir = "${rootProject.buildDir}/${project.name}"
++    project.plugins.withId('com.android.library') {
++        project.androidComponents.finalizeDsl { dsl ->
++            dsl.compileSdk = project.name == 'package_info_plus' ? 33 : 36
++            dsl.ndkVersion = '28.2.13676358'
++        }
++    }
+     def legacyNamespace = legacyPluginNamespaces[project.name]
+     if (legacyNamespace != null) {
+         project.plugins.withId('com.android.library') {
+diff --git a/flutter/lib/main.dart b/flutter/lib/main.dart
+index 09250a8..9fdcd48 100644
+--- a/flutter/lib/main.dart
++++ b/flutter/lib/main.dart
+@@ -517,13 +517,13 @@ class _AppState extends State<App> with WidgetsBindingObserver {
+             BotToastNavigatorObserver(),
+           ],
+           builder: isAndroid
+-              ? (context, child) => AccessibilityListener(
+-                    child: MediaQuery(
+-                      data: MediaQuery.of(context).copyWith(
+-                        textScaler: TextScaler.linear(1.0),
+-                      ),
+-                      child: child ?? Container(),
++              // The pinned Flutter engine already dispatches size-1 Android
++              // touches. Replaying them turns a single tap into a two-finger tap.
++              ? (context, child) => MediaQuery(
++                    data: MediaQuery.of(context).copyWith(
++                      textScaler: TextScaler.linear(1.0),
+                     ),
++                    child: child ?? Container(),
+                   )
+               : (context, child) {
+                   child = _keepScaleBuilder(context, child);
+diff --git a/flutter/lib/mobile/pages/connection_page.dart b/flutter/lib/mobile/pages/connection_page.dart
+index ff5dc82..251ebc6 100644
+--- a/flutter/lib/mobile/pages/connection_page.dart
++++ b/flutter/lib/mobile/pages/connection_page.dart
+@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
+ import 'package:flutter_hbb/models/peer_model.dart';
+ 
+ import '../../common.dart';
++import '../../directlink/id_connect.dart';
+ import '../../common/widgets/peer_tab_page.dart';
+ import '../../common/widgets/autocomplete.dart';
+ import '../../consts.dart';
+@@ -67,7 +68,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
+     if (_idController.text.isEmpty) {
+       WidgetsBinding.instance.addPostFrameCallback((_) async {
+         final lastRemoteId = await bind.mainGetLastRemoteId();
+-        if (lastRemoteId != _idController.id) {
++        if (mounted && _idController.text.isEmpty && lastRemoteId != _idController.id) {
+           setState(() {
+             _idController.id = lastRemoteId;
+           });
+@@ -84,9 +85,33 @@ class _ConnectionPageState extends State<ConnectionPage> {
+       slivers: [
+         SliverList(
+             delegate: SliverChildListDelegate([
+-          if (!bind.isCustomClient() && !isIOS)
+-            Obx(() => _buildUpdateUI(stateGlobal.updateUrl.value)),
+-          _buildRemoteIDTextField(),
++          if (isAndroid || isIOS)
++            ListenableBuilder(
++              listenable: Listenable.merge(
++                  [gFFI.serverModel, gFFI.recentPeersModel]),
++              builder: (_, __) => IdConnect(
++                mobile: true,
++                localId: bind.isOutgoingOnly()
++                    ? null
++                    : deviceId(gFFI.serverModel.serverId.text),
++                ready: gFFI.serverModel.connectStatus == 1,
++                recentIds: gFFI.recentPeersModel.peers
++                    .where((p) => p.sameServer != false)
++                    .map((p) => p.id),
++                onConnect: bind.isIncomingOnly()
++                    ? null
++                    : (id) async {
++                        _idController.id = id;
++                        FocusScope.of(context).unfocus();
++                        onConnect();
++                      },
++              ),
++            )
++          else ...[
++            if (!bind.isCustomClient())
++              Obx(() => _buildUpdateUI(stateGlobal.updateUrl.value)),
++            _buildRemoteIDTextField(),
++          ],
+         ])),
+         SliverFillRemaining(
+           hasScrollBody: true,
+diff --git a/libs/scrap/Cargo.toml b/libs/scrap/Cargo.toml
+index bfb0929..d3bd9f3 100644
+--- a/libs/scrap/Cargo.toml
++++ b/libs/scrap/Cargo.toml
+@@ -64,6 +64,8 @@ bindgen = "0.72.1"
+ pkg-config = { version = "0.3.27", optional = true }
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
++rayon = "1.10"
++x11rb = { version = "0.13", features = ["damage", "xfixes"] }
+ dbus = { version = "0.9", optional = true }
+ tracing = { version = "0.1", optional = true }
+ gstreamer = { version = "0.16", optional = true }
+@@ -72,7 +74,7 @@ gstreamer-video = { version = "0.16", optional = true }
+ zbus = { version = "3.15", optional = true }
+ 
+ [dependencies.hwcodec]
+-git = "https://github.com/rustdesk-org/hwcodec"
++path = "../../../hwcodec"
+ optional = true
+ 
+ [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
+diff --git a/libs/scrap/src/common/codec.rs b/libs/scrap/src/common/codec.rs
+index 606a4be..1831c15 100644
+--- a/libs/scrap/src/common/codec.rs
++++ b/libs/scrap/src/common/codec.rs
+@@ -421,6 +421,11 @@ impl Encoder {
+ }
+ 
+ impl Decoder {
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    pub fn active_ram_decoder(&self) -> Option<&HwRamDecoder> {
++        self.h264_ram.as_ref().or(self.h265_ram.as_ref())
++    }
++
+     pub fn supported_decodings(
+         id_for_perfer: Option<&str>,
+         _use_texture_render: bool,
+@@ -772,6 +777,11 @@ impl Decoder {
+     ) -> ResultType<bool> {
+         let mut ret = false;
+         for h264 in frames.frames.iter() {
++            #[cfg(target_os = "linux")]
++            {
++                ret |= decoder.decode_rgb(&h264.data, rgb, i420)?;
++            }
++            #[cfg(not(target_os = "linux"))]
+             for image in decoder.decode(&h264.data)? {
+                 // TODO: just process the last frame
+                 if image.to_fmt(rgb, i420).is_ok() {
+diff --git a/libs/scrap/src/common/convert.rs b/libs/scrap/src/common/convert.rs
+index 40c17e5..3205382 100644
+--- a/libs/scrap/src/common/convert.rs
++++ b/libs/scrap/src/common/convert.rs
+@@ -123,6 +123,46 @@ pub fn convert_to_yuv(
+                 crate::Pixfmt::RGB565LE => ARGBToNV12,
+                 _ => bail!(unsupported),
+             };
++            #[cfg(target_os = "linux")]
++            if src_pixfmt == crate::Pixfmt::BGRA
++                && src_width >= 1920
++                && src_height % 2 == 0
++                && dst_fmt.u >= dst_stride_y * src_height
++                && dst.len() - dst_fmt.u >= dst_stride_uv * (src_height / 2)
++                && src_height >= 1080
++                && dst_stride_y >= src_width
++                && dst_stride_uv >= src_width.next_multiple_of(2)
++            {
++                if let Some(pool) = conversion_pool() {
++                    use rayon::prelude::*;
++                    let (ys, uvs) = dst.split_at_mut(dst_fmt.u);
++                    let rows = src_height
++                        .div_ceil(pool.current_num_threads())
++                        .next_multiple_of(2);
++                    let converted = pool.install(|| {
++                        src[..input_stride * src_height]
++                            .par_chunks(rows * input_stride)
++                            .zip(ys.par_chunks_mut(rows * dst_stride_y))
++                            .zip(uvs.par_chunks_mut(rows / 2 * dst_stride_uv))
++                            .all(|((bgra, y), uv)| unsafe {
++                                ARGBToNV12(
++                                    bgra.as_ptr(),
++                                    input_stride as _,
++                                    y.as_mut_ptr(),
++                                    dst_stride_y as _,
++                                    uv.as_mut_ptr(),
++                                    dst_stride_uv as _,
++                                    src_width as _,
++                                    (bgra.len() / input_stride) as _,
++                                ) == 0
++                            })
++                    });
++                    if !converted {
++                        bail!("BGRA conversion failed");
++                    }
++                    return Ok(());
++                }
++            }
+             call_yuv!(f(
+                 input,
+                 input_stride as _,
+@@ -234,3 +274,22 @@ pub fn convert(captured: &PixelBuffer, pixfmt: crate::Pixfmt, dst: &mut Vec<u8>)
+     }
+     Ok(())
+ }
++
++#[cfg(target_os = "linux")]
++pub(crate) fn conversion_pool() -> Option<&'static rayon::ThreadPool> {
++    use std::sync::OnceLock;
++    static WORKERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
++    WORKERS
++        .get_or_init(|| {
++            let cpus = std::thread::available_parallelism().ok()?.get();
++            if cpus < 4 {
++                return None;
++            }
++            rayon::ThreadPoolBuilder::new()
++                .num_threads((cpus / 2).min(6))
++                .thread_name(|id| format!("video-yuv-{id}"))
++                .build()
++                .ok()
++        })
++        .as_ref()
++}
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+index 806fd10..bbedf87 100644
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -82,7 +82,19 @@ impl EncoderApi for HwRamEncoder {
+                     kbs: bitrate as i32,
+                     fps: DEFAULT_FPS,
+                     gop,
+-                    quality: DEFAULT_HW_QUALITY,
++                    // On large Linux desktops NVENC p1 reduces the time spent
++                    // holding the capture thread. Keep explicit high quality
++                    // and recording sessions on the default preset.
++                    quality: if cfg!(target_os = "linux")
++                        && config.name.ends_with("_nvenc")
++                        && config.width >= 2560
++                        && config.keyframe_interval.is_none()
++                        && config.quality <= 1.0
++                    {
++                        Quality_Low
++                    } else {
++                        DEFAULT_HW_QUALITY
++                    },
+                     rc,
+                     q: -1,
+                     thread_count: codec_thread_num(16) as _, // ffmpeg's thread_count is used for cpu
+@@ -367,6 +379,104 @@ impl HwRamDecoder {
+             }
+         }
+     }
++    #[cfg(target_os = "linux")]
++    pub(crate) fn decode_rgb(
++        &mut self,
++        data: &[u8],
++        rgb: &mut ImageRgb,
++        i420: &mut Vec<u8>,
++    ) -> ResultType<bool> {
++        let _locality =
++            if self.info.hwdevice == hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA {
++                crate::video_locality::near_nvidia()
++            } else {
++                None
++            };
++        let mut converted = false;
++        let mut on_frame = |width: i32, height: i32, y: &[u8], sy: i32, uv: &[u8], suv: i32| {
++            if width < 1
++                || height < 1
++                || width > 16384
++                || height > 16384
++                || sy < width
++                || suv < ((width + 1) & !1)
++            {
++                return;
++            }
++            let f = match rgb.fmt() {
++                ImageFormat::ARGB => NV12ToARGB,
++                ImageFormat::ABGR => NV12ToABGR,
++                _ => return,
++            };
++            let align = rgb.align();
++            if !align.is_power_of_two() || align > 65536 {
++                return;
++            }
++            let stride = (width as usize * 4).next_multiple_of(align);
++            let len = height as usize * stride;
++            if rgb
++                .raw
++                .try_reserve(len.saturating_sub(rgb.raw.len()))
++                .is_err()
++            {
++                return;
++            }
++            rgb.raw.resize(len, 0);
++            rgb.w = width as _;
++            rgb.h = height as _;
++            // The codec keeps both input planes alive until this callback
++            // returns. Each worker owns complete pairs of rows of the output.
++            if width >= 1920 && height >= 1080 && height % 2 == 0 {
++                if let Some(pool) = conversion_pool() {
++                    use rayon::prelude::*;
++                    let rows = (height as usize)
++                        .div_ceil(pool.current_num_threads())
++                        .next_multiple_of(2);
++                    converted = pool.install(|| {
++                        rgb.raw
++                            .par_chunks_mut(rows * stride)
++                            .zip(y.par_chunks(rows * sy as usize))
++                            .zip(uv.par_chunks(rows / 2 * suv as usize))
++                            .all(|((dst, luma), chroma)| unsafe {
++                                f(
++                                    luma.as_ptr(),
++                                    sy,
++                                    chroma.as_ptr(),
++                                    suv,
++                                    dst.as_mut_ptr(),
++                                    stride as _,
++                                    width,
++                                    (dst.len() / stride) as _,
++                                ) == 0
++                            })
++                    });
++                    return;
++                }
++            }
++            converted = unsafe {
++                f(
++                    y.as_ptr(),
++                    sy,
++                    uv.as_ptr(),
++                    suv,
++                    rgb.raw.as_mut_ptr(),
++                    stride as _,
++                    width,
++                    height,
++                ) == 0
++            };
++        };
++        let owned = self
++            .decoder
++            .decode_with_nv12(data, Some(&mut on_frame))
++            .map_err(|e| anyhow!("decode failed: {e}"))?;
++        for frame in owned.iter() {
++            HwRamDecoderImage { frame }.to_fmt(rgb, i420)?;
++            converted = true;
++        }
++        Ok(converted)
++    }
++
+     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
+         match self.decoder.decode(data) {
+             Ok(v) => Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect()),
+diff --git a/libs/scrap/src/common/x11.rs b/libs/scrap/src/common/x11.rs
+index 2a7c19c..0f4b759 100644
+--- a/libs/scrap/src/common/x11.rs
++++ b/libs/scrap/src/common/x11.rs
+@@ -20,12 +20,12 @@ impl Capturer {
+ }
+ 
+ impl TraitCapturer for Capturer {
+-    fn frame<'a>(&'a mut self, _timeout: Duration) -> io::Result<Frame<'a>> {
++    fn frame<'a>(&'a mut self, interval: Duration) -> io::Result<Frame<'a>> {
+         let width = self.width();
+         let height = self.height();
+         let pixfmt = self.0.display().pixfmt();
+         Ok(Frame::PixelBuffer(PixelBuffer::new(
+-            self.0.frame()?,
++            self.0.frame(interval)?,
+             pixfmt,
+             width,
+             height,
+diff --git a/libs/scrap/src/lib.rs b/libs/scrap/src/lib.rs
+index 77070d1..91a52af 100644
+--- a/libs/scrap/src/lib.rs
++++ b/libs/scrap/src/lib.rs
+@@ -3,6 +3,8 @@ extern crate block;
+ #[macro_use]
+ extern crate cfg_if;
+ pub use hbb_common::libc;
++#[cfg(target_os = "linux")]
++pub mod video_locality;
+ #[cfg(dxgi)]
+ extern crate winapi;
+ 
+diff --git a/libs/scrap/src/x11/ffi.rs b/libs/scrap/src/x11/ffi.rs
+index 370ce78..5593bf6 100644
+--- a/libs/scrap/src/x11/ffi.rs
++++ b/libs/scrap/src/x11/ffi.rs
+@@ -9,6 +9,7 @@ extern "C" {
+     pub fn xcb_connect(displayname: *const i8, screenp: *mut i32) -> *mut xcb_connection_t;
+ 
+     pub fn xcb_disconnect(c: *mut xcb_connection_t);
++    pub fn xcb_flush(c: *mut xcb_connection_t) -> i32;
+ 
+     pub fn xcb_connection_has_error(c: *mut xcb_connection_t) -> i32;
+ 
+diff --git a/src/server/video_qos.rs b/src/server/video_qos.rs
+index 96ffa63..9ca62cd 100644
+--- a/src/server/video_qos.rs
++++ b/src/server/video_qos.rs
+@@ -265,6 +265,8 @@ struct UserData {
+     quality: Option<(i64, Quality)>, // (time, quality)
+     delay: UserDelay,
+     record: bool,
++    slow_send: Option<Instant>,
++    send_brake: Option<Instant>,
+     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
+ }
+ 
+@@ -597,6 +599,43 @@ impl VideoQoS {
+         }
+     }
+ 
++    // A backed-up writer is visible before the next round-trip probe.
++    // Keep this signal separate from the base RTT and its recovery history.
++    pub fn video_write_pressure(&mut self, id: i32, elapsed: Duration) {
++        let now = self.now();
++        let Some(user) = self.users.get_mut(&id) else { return };
++        if elapsed < Duration::from_millis(80) {
++            user.slow_send = None;
++            return;
++        }
++        let previous = user.slow_send.replace(now);
++        let repeated = previous.is_some_and(|at| now.duration_since(at) <= Duration::from_millis(750));
++        if (!repeated && elapsed < Duration::from_millis(350))
++            || user.send_brake.is_some_and(|at| now.duration_since(at) < Duration::from_millis(1500))
++        {
++            return;
++        }
++        user.send_brake = Some(now);
++        user.slow_send = None;
++        if self.can_reduce_bitrate() {
++            // One stream can have multiple blocked viewers. Apply at most one
++            // quality step per window, and keep the current motion cadence.
++            if self.since(self.adjust_ratio_instant) >= Duration::from_millis(1500) {
++                self.ratio = (self.ratio * 0.75).max(self.min_ratio());
++                self.adjust_ratio_instant = now;
++                self.reset_send_counters();
++            }
++        } else if let Some(user) = self.users.get_mut(&id) {
++            let current = user.delay.fps.unwrap_or(INIT_FPS).min(user.fps_cap());
++            let target = (current * 3 / 4).max(MIN_AUTO_FPS);
++            if target < current {
++                user.delay.on_reduction(current);
++                user.delay.fps = Some(target);
++                self.adjust_fps();
++            }
++        }
++    }
++
+     pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
+         let Some(user) = self.users.get_mut(&id) else {
+             return;
+@@ -897,6 +936,42 @@ mod tests {
+         qos
+     }
+ 
++    #[test]
++    fn write_pressure_reduces_bitrate_before_motion_and_debounces_viewers() {
++        let mut qos = stable_qos();
++        qos.new_display("primary".into());
++        qos.set_support_changing_quality("primary", true);
++        qos.abr_config = true;
++        qos.advance_ms(2000);
++        let original = qos.ratio();
++        let blocked = Duration::from_millis(90);
++        qos.video_write_pressure(1, blocked);
++        qos.video_write_pressure(1, Duration::from_millis(5));
++        qos.video_write_pressure(1, blocked);
++        assert_eq!(qos.ratio(), original);
++        qos.video_write_pressure(1, blocked);
++        assert_eq!(qos.ratio(), original * 0.75);
++        assert_eq!(qos.fps(), FPS);
++        qos.users.insert(2, UserData::default());
++        qos.video_write_pressure(2, Duration::from_secs(1));
++        assert_eq!(qos.ratio(), original * 0.75);
++    }
++
++    #[test]
++    fn fixed_bitrate_backpressure_lowers_motion_and_recovers_after_good_probes() {
++        let mut qos = stable_qos();
++        qos.abr_config = false;
++        qos.video_write_pressure(1, Duration::from_millis(400));
++        assert_eq!(qos.fps(), FPS * 3 / 4);
++        qos.video_write_pressure(1, Duration::from_millis(400));
++        assert_eq!(qos.fps(), FPS * 3 / 4);
++        for _ in 0..6 {
++            qos.advance_ms(1000);
++            qos.user_network_delay(1, 10);
++        }
++        assert_eq!(qos.fps(), FPS);
++    }
++
+     #[test]
+     fn occasional_spikes_do_not_accumulate_congestion() {
+         let mut qos = stable_qos();
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+index a13aebb..41642d4 100644
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -594,6 +594,28 @@ fn get_capturer(
+     }
+ }
+ 
++// The isolated benchmark records the actual encoder and completed stages.
++// Store durations only. No screen contents or device identifiers are retained.
++#[cfg(all(test, target_os = "linux", feature = "flutter"))]
++static ENCODER_TIMES: Mutex<(String, std::collections::VecDeque<[u64; 3]>)> =
++    Mutex::new((String::new(), std::collections::VecDeque::new()));
++
++#[cfg(all(test, target_os = "linux", feature = "flutter"))]
++pub(crate) fn encoder_sample() -> hbb_common::serde_json::Value {
++    let (name, frames) = &*ENCODER_TIMES.lock().unwrap();
++    let mut stages = Vec::new();
++    if !frames.is_empty() {
++        for stage in 0..3 {
++            let mut values: Vec<_> = frames.iter().map(|f| f[stage]).collect();
++            values.sort_unstable();
++            stages.push([values[values.len() / 2], values[(values.len() - 1) * 95 / 100]]);
++        }
++    }
++    hbb_common::serde_json::json!({
++        "encoder": name, "capture_convert_encode_us": stages,
++    })
++}
++
+ fn run(vs: VideoService) -> ResultType<()> {
+     let mut _raii = Raii::new(vs.idx, vs.sp.name());
+     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
+@@ -690,6 +712,12 @@ fn run(vs: VideoService) -> ResultType<()> {
+             )?
+         }
+     };
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    let _locality = match &encoder_cfg {
++        EncoderCfg::HWRAM(hw) if hw.width >= 1920 && hw.name.ends_with("_nvenc") =>
++            scrap::video_locality::near_nvidia(),
++        _ => None,
++    };
+     #[cfg(feature = "vram")]
+     c.set_output_texture(encoder.input_texture());
+     #[cfg(target_os = "android")]
+@@ -744,6 +772,13 @@ fn run(vs: VideoService) -> ResultType<()> {
+         capture_height,
+     );
+     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
++    let mut deadline = Instant::now();
++    #[cfg(all(test, target_os = "linux", feature = "flutter", feature = "hwcodec"))]
++    if let EncoderCfg::HWRAM(hw) = &encoder_cfg {
++        let mut sample = ENCODER_TIMES.lock().unwrap();
++        sample.0 = hw.name.clone();
++        sample.1.clear();
++    }
+ 
+     while sp.ok() {
+         #[cfg(windows)]
+@@ -866,8 +901,12 @@ fn run(vs: VideoService) -> ResultType<()> {
+                         }
+                     }
+ 
++                    #[cfg(all(test, target_os = "linux", feature = "flutter"))]
++                    let captured = now.elapsed();
+                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                     static_refresh.on_frame(&frame);
++                    #[cfg(all(test, target_os = "linux", feature = "flutter"))]
++                    let converted = now.elapsed();
+                     let result = handle_one_frame(
+                         display_idx,
+                         &sp,
+@@ -881,6 +920,19 @@ fn run(vs: VideoService) -> ResultType<()> {
+                         capture_width,
+                         capture_height,
+                     )?;
++                    #[cfg(all(test, target_os = "linux", feature = "flutter"))]
++                    {
++                        let encoded = now.elapsed();
++                        let mut sample = ENCODER_TIMES.lock().unwrap();
++                        if sample.1.len() >= 1200 {
++                            sample.1.pop_front();
++                        }
++                        sample.1.push_back([
++                            captured.as_micros() as u64,
++                            (converted - captured).as_micros() as u64,
++                            (encoded - converted).as_micros() as u64,
++                        ]);
++                    }
+                     static_refresh.on_frame_encoded(&result);
+                     frame_controller.set_send(now, result.send_conn_ids);
+                     send_counter += 1;
+@@ -1024,8 +1076,14 @@ fn run(vs: VideoService) -> ResultType<()> {
+         let elapsed = now.elapsed();
+         // may need to enable frame(timeout)
+         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
+-        if elapsed < spf {
+-            std::thread::sleep(spf - elapsed);
++        // Include scheduling and QoS overhead in the frame budget. A long
++        // stall starts a new cadence instead of bursting through missed slots.
++        deadline += spf;
++        let finished = Instant::now();
++        if deadline > finished {
++            std::thread::sleep(deadline - finished);
++        } else if finished.duration_since(deadline) >= spf / 2 {
++            deadline = finished;
+         }
+     }
+ 
+diff --git a/libs/scrap/src/x11/capturer.rs b/libs/scrap/src/x11/capturer.rs
+index 550bfb3..43040b0 100644
+--- a/libs/scrap/src/x11/capturer.rs
++++ b/libs/scrap/src/x11/capturer.rs
+@@ -1,5 +1,8 @@
+ use super::ffi::*;
+-use super::Display;
++use super::{Display, Rect};
++#[cfg(target_os = "linux")]
++#[path = "damage.rs"]
++mod changes;
+ use hbb_common::libc;
+ use std::{io, ptr, slice};
+ 
+@@ -7,10 +10,14 @@ pub struct Capturer {
+     display: Display,
+     shmid: i32,
+     xcbid: u32,
+-    buffer: *const u8,
++    buffer: *mut u8,
++    #[cfg(target_os = "linux")]
++    changes: Option<changes::Changes>,
+ 
+     size: usize,
+-    saved_raw_data: Vec<u8>, // for faster compare and copy
++    offset: usize,
++    have_previous: bool,
++    pending: Option<(xcb_shm_get_image_cookie_t, Rect, std::time::Instant)>,
+ }
+ 
+ impl Capturer {
+@@ -19,18 +26,17 @@ impl Capturer {
+ 
+         let pixel_width = display.pixfmt().bytes_per_pixel();
+         let rect = display.rect();
+-        let size = (rect.w as usize) * (rect.h as usize) * pixel_width;
+-
+-        // Create a shared memory segment.
+-
+-        let shmid = unsafe {
+-            libc::shmget(
+-                libc::IPC_PRIVATE,
+-                size,
+-                // Everyone can do anything.
+-                libc::IPC_CREAT | 0o777,
+-            )
+-        };
++        // X11 scanlines are padded to four-byte boundaries, including 16-bit displays.
++        let stride = (rect.w as usize * pixel_width).next_multiple_of(4);
++        let size = stride
++            .checked_mul(rect.h as usize)
++            .ok_or(io::ErrorKind::InvalidInput)?;
++        if size == 0 || size > (u32::MAX as usize) / 2 || size > isize::MAX as usize / 2 {
++            return Err(io::ErrorKind::InvalidInput.into());
++        }
++        // Alternate shared-memory slots instead of copying an entire desktop
++        // to a third CPU buffer for change detection.
++        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, size * 2, libc::IPC_CREAT | 0o600) };
+ 
+         if shmid == -1 {
+             return Err(io::Error::last_os_error());
+@@ -38,10 +44,12 @@ impl Capturer {
+ 
+         // Attach the segment to a readable address.
+ 
+-        let buffer = unsafe { libc::shmat(shmid, ptr::null(), libc::SHM_RDONLY) } as *mut u8;
++        let buffer = unsafe { libc::shmat(shmid, ptr::null(), 0) } as *mut u8;
+ 
+         if buffer as isize == -1 {
+-            return Err(io::Error::last_os_error());
++            let error = io::Error::last_os_error();
++            unsafe { libc::shmctl(shmid, libc::IPC_RMID, ptr::null_mut()) };
++            return Err(error);
+         }
+ 
+         // Attach the segment to XCB.
+@@ -58,12 +66,20 @@ impl Capturer {
+         }
+ 
+         let c = Capturer {
++            #[cfg(target_os = "linux")]
++            changes: if pixel_width == 4 && size >= 2560 * 1440 * 4 {
++                changes::Changes::new(display.root())
++            } else {
++                None
++            },
+             display,
+             shmid,
+             xcbid,
+             buffer,
+             size,
+-            saved_raw_data: Vec::new(),
++            offset: 0,
++            have_previous: false,
++            pending: None,
+         };
+         Ok(c)
+     }
+@@ -72,10 +88,23 @@ impl Capturer {
+         &self.display
+     }
+ 
+-    fn get_image(&self) {
+-        let rect = self.display.rect();
++    fn next_region(&mut self) -> Option<Rect> {
++        let full = self.display.rect();
++        #[cfg(target_os = "linux")]
++        if self.have_previous {
++            if let Some(tracker) = self.changes.as_mut() {
++                match tracker.next(full) {
++                    Ok(region) => return region,
++                    Err(_) => self.changes = None,
++                }
++            }
++        }
++        Some(full)
++    }
++
++    fn request_image(&self, rect: Rect) -> xcb_shm_get_image_cookie_t {
+         unsafe {
+-            let request = xcb_shm_get_image_unchecked(
++            xcb_shm_get_image_unchecked(
+                 self.display.server().raw(),
+                 self.display.root(),
+                 rect.x,
+@@ -85,25 +114,92 @@ impl Capturer {
+                 !0,
+                 XCB_IMAGE_FORMAT_Z_PIXMAP,
+                 self.xcbid,
+-                0,
+-            );
++                self.offset as u32,
++            )
++        }
++    }
++
++    fn receive(&self, request: xcb_shm_get_image_cookie_t, rect: Rect) -> io::Result<usize> {
++        unsafe {
+             let response =
+                 xcb_shm_get_image_reply(self.display.server().raw(), request, ptr::null_mut());
++            if response.is_null() {
++                return Err(io::ErrorKind::ConnectionReset.into());
++            }
++            let size = (*response).size as usize;
+             libc::free(response as *mut _);
++            let pitch =
++                (rect.w as usize * self.display.pixfmt().bytes_per_pixel()).next_multiple_of(4);
++            if size > self.size || size != pitch * rect.h as usize {
++                return Err(io::ErrorKind::InvalidData.into());
++            }
++            Ok(size)
+         }
+     }
+ 
+-    pub fn frame<'b>(&'b mut self) -> std::io::Result<&'b [u8]> {
+-        self.get_image();
+-        let result = unsafe { slice::from_raw_parts(self.buffer, self.size) };
+-        crate::would_block_if_equal(&mut self.saved_raw_data, result)?;
+-        Ok(result)
++    pub fn frame(&mut self, interval: std::time::Duration) -> io::Result<&[u8]> {
++        use std::time::{Duration, Instant};
++        let full = self.display.rect();
++        let (rect, len) = if let Some((request, rect, started)) = self.pending.take() {
++            let len = self.receive(request, rect)?;
++            if started.elapsed() <= Duration::from_millis(40) {
++                (rect, len)
++            } else {
++                (full, self.receive(self.request_image(full), full)?)
++            }
++        } else {
++            let rect = self.next_region().ok_or(io::ErrorKind::WouldBlock)?;
++            (rect, self.receive(self.request_image(rect), rect)?)
++        };
++
++        // The reply above completes the only outstanding XCB write. For a
++        // partial update, patch the last complete image from the other slot.
++        // Full updates can simply swap the two slots.
++        let previous = self.size - self.offset;
++        let fresh = unsafe { slice::from_raw_parts(self.buffer.add(self.offset), len) };
++        if rect == full {
++            if self.have_previous {
++                let old = unsafe { slice::from_raw_parts(self.buffer.add(previous), self.size) };
++                if fresh == old {
++                    return Err(io::ErrorKind::WouldBlock.into());
++                }
++            }
++            self.offset = previous;
++        } else {
++            #[cfg(target_os = "linux")]
++            {
++                let image =
++                    unsafe { slice::from_raw_parts_mut(self.buffer.add(previous), self.size) };
++                if !changes::merge(full, rect, image, fresh) {
++                    return Err(io::ErrorKind::WouldBlock.into());
++                }
++            }
++            #[cfg(not(target_os = "linux"))]
++            return Err(io::ErrorKind::InvalidData.into());
++        }
++
++        if self.have_previous
++            && self.size >= 2560 * 1440 * 4
++            && interval <= Duration::from_millis(21)
++        {
++            if let Some(next) = self.next_region() {
++                self.pending = Some((self.request_image(next), next, Instant::now()));
++                unsafe { xcb_flush(self.display.server().raw()) };
++            }
++        }
++        self.have_previous = true;
++        // Future XCB writes target only self.offset. The returned image
++        // remains borrowed until the next mutable call to frame.
++        Ok(unsafe { slice::from_raw_parts(self.buffer.add(self.size - self.offset), self.size) })
+     }
+ }
+ 
+ impl Drop for Capturer {
+     fn drop(&mut self) {
+         unsafe {
++            if let Some((cookie, rect, _)) = self.pending.take() {
++                let _ = self.receive(cookie, rect);
++            }
+             // Detach segment from XCB.
+             xcb_shm_detach(self.display.server().raw(), self.xcbid);
+             // Detach segment from our space.

@@ -38,6 +38,7 @@ def licenses():
         "easytier-2.6.4-zero-npcap.patch": ROOT / "patches/easytier-2.6.4-zero-npcap.patch",
         "easytier-2.6.4-linux-udp.patch": ROOT / "patches/easytier-2.6.4-linux-udp.patch",
         "sidecar-pins.json": ROOT / "vendor/easytier/pins.json",
+        "hwcodec-0.8.0-low-latency.patch": ROOT / "patches/hwcodec-0.8.0-low-latency.patch",
     }
     for name in ("Flutter-BSD.txt", "WiX-MS-RL.txt", "AppImage-runtime-MIT.txt", "aom.txt",
                  "libvpx.txt", "libyuv.txt", "opus.txt", "FFmpeg-LGPL-2.1.txt",

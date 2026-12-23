@@ -25,11 +25,34 @@ def checkout(source, destination, rev):
         raise RuntimeError("Unexpected revision in generated build tree")
 
 
+def prepare_codec():
+    """Materialize Cargo's former git dependency and apply the NV12 fast path."""
+    codec = ROOT / "build/hwcodec"
+    revision = "ec38ebaf2454269d4c5668a57e3813c6e5541be7"
+    external = "8903740a1f47884906a6e347ad3d8d56304d9771"
+    if not (codec / ".git").exists():
+        codec.mkdir(parents=True, exist_ok=True)
+        git(codec, "init", "--quiet")
+    if not git(codec, "rev-list", "--all", "-1") and not (codec / "Cargo.toml").exists():
+        git(codec, "fetch", "--no-tags", "--depth=1", "https://github.com/rustdesk-org/hwcodec.git", revision)
+        git(codec, "checkout", "--quiet", "--detach", revision)
+    if git(codec, "rev-parse", "HEAD") != revision or git(codec, "rev-parse", "HEAD:externals") != external:
+        raise RuntimeError("Unexpected hwcodec source")
+    if not (codec / "externals/.git").exists():
+        git(codec, "submodule", "update", "--init", "--depth=1", "externals")
+    if git(codec / "externals", "rev-parse", "HEAD") != external:
+        raise RuntimeError("Unexpected hwcodec externals")
+    patch = ROOT / "patches/hwcodec-0.8.0-low-latency.patch"
+    git(codec, "restore", "--source=HEAD", "--", "src/ffmpeg_ram/decode.rs", "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp")
+    git(codec, "apply", "--whitespace=nowarn", str(patch))
+
+
 def main():
+    prepare_codec()
     # Keep the accepted core-v0.2.0 base immutable and apply the protocol extension locally.
     core = ROOT / "build/directlink"
     checkout(ROOT / "upstream/directlink", core, "be56eb8113f421365843c9314fe7324ab55dc128")
-    core_patches = [ROOT / f"patches/directlink-core-v0.2.0-{name}.patch" for name in ("m4", "routes", "campus", "child-wait")]
+    core_patches = [ROOT / f"patches/directlink-core-v0.2.0-{name}.patch" for name in ("m4", "routes", "campus", "child-wait", "wake")]
     paths = sorted({line.split(" b/", 1)[1] for patch in core_patches
                     for line in patch.read_text(encoding="utf-8").splitlines()
                     if line.startswith("diff --git ")})
@@ -69,6 +92,9 @@ def main():
     manifest = manifest.replace(windows, windows + '\nsocket2 = "0.6"')
     manifest = manifest.replace('winapi = { version = "0.3", features = [\n', 'winapi = { version = "0.3", features = [\n    "winsock2",\n', 1)
     (DESKTOP / "Cargo.toml").write_text(manifest + "\n", encoding="utf-8")
+    shutil.copyfile(ROOT / "src/video_pipeline.rs", DESKTOP / "src/video_pipeline.rs")
+    shutil.copyfile(ROOT / "src/video_locality.rs", DESKTOP / "libs/scrap/src/video_locality.rs")
+    shutil.copyfile(ROOT / "src/x11_damage.rs", DESKTOP / "libs/scrap/src/x11/damage.rs")
     for layer in ("src/directlink", "flutter/lib/directlink"):
         # These two directories are wholly owned by the overlay.
         if (DESKTOP / layer).exists():

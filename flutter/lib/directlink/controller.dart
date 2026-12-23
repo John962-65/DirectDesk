@@ -22,6 +22,7 @@ class DirectLinkController extends ChangeNotifier {
   String? pairingCode, error;
   bool busy = false, trustEnabled = false, trustLoaded = false;
   List<String> trustedDevices = [];
+  List<String> wakeControllers = [];
   bool _loading = false, _disposed = false, _refreshPending = false;
   int _revision = 0, _eventCount = 0;
   static const _statusError = '暂时无法读取本地网络状态，可以刷新重试。';
@@ -96,6 +97,7 @@ class DirectLinkController extends ChangeNotifier {
     trustEnabled = false;
     trustLoaded = false;
     trustedDevices = [];
+    wakeControllers = [];
     devices = [];
   }
 
@@ -128,6 +130,8 @@ class DirectLinkController extends ChangeNotifier {
         if (current() && status.online) {
           trustEnabled = policy['enabled'] == true;
           trustedDevices = (policy['devices'] as List).cast<String>();
+          wakeControllers =
+              (policy['wake_controllers'] as List? ?? const []).cast<String>();
           trustLoaded = true;
         }
       } else if (status.online && section == DirectLinkSection.acceleration) {

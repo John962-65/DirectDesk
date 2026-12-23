@@ -79,6 +79,8 @@ mod isolated {
                 )
                 .await?;
                 ensure!(direct, "unexpected non-direct RustDesk transport");
+                // Mirror the normal I/O loop before handling the login hash.
+                session.update_direct(Some(direct));
                 let bytes = stream.next().await.context("native session closed")??;
                 let msg = Message::parse_from_bytes(&bytes)?;
                 match msg.union {
@@ -96,6 +98,14 @@ mod isolated {
                                 .await,
                             "native login send"
                         );
+                        if require_hwcodec() {
+                            let config = session.get_lch();
+                            let config = config.read().unwrap();
+                            ensure!(
+                                *config.custom_fps.lock().unwrap() == Some(60),
+                                "direct login frame rate"
+                            );
+                        }
                         if mode == "prompt" {
                             let verify = async {
                                 loop {
@@ -177,6 +187,129 @@ mod isolated {
         result?
     }
 
+    // Exercise the production capture, encoder, tunnel and decoder. Count only
+    // decoded frames, including the time spent converting pixel buffers.
+    async fn video_sample(stream: &mut hbb_common::Stream) -> ResultType<Value> {
+        use base::message_proto::OptionMessage;
+        use std::time::{Duration, Instant};
+        let mut opts = OptionMessage::new();
+        if std::env::var_os("DIRECTDESK_BENCH_AVC").is_some() {
+            use base::message_proto::supported_decoding::PreferCodec;
+            let mut dec = scrap::codec::Decoder::supported_decodings(None, false, None, &vec![]);
+            dec.prefer = PreferCodec::H264.into();
+            opts.supported_decoding = Some(dec).into();
+        }
+        let mut option = Message::new();
+        if opts.supported_decoding.is_some() {
+            let mut misc = Misc::new();
+            misc.set_option(opts);
+            option.set_misc(misc);
+            stream.send(&option).await?;
+        }
+        // Login consumed the initial keyframe. Request a fresh decoding boundary.
+        let mut refresh = Misc::new();
+        refresh.set_refresh_video(true);
+        option.set_misc(refresh);
+        stream.send(&option).await?;
+        let start = Instant::now() + Duration::from_secs(9);
+        let mut buckets = [0u32; 20];
+        let mut decoder = None;
+        let mut size = (0, 0);
+        let mut codec = String::new();
+        let mut accelerator = Value::Null;
+        let mut gaps = Vec::new();
+        let mut last = start;
+        let mut bytes = 0;
+        let mut decode_times = Vec::new();
+        let mut last_colors = None;
+        let mut motion_frames = 0;
+        while Instant::now() < start + Duration::from_secs(buckets.len() as _) {
+            let packet = stream.next().await.context("benchmark stream closed")??;
+            match Message::parse_from_bytes(&packet)?.union {
+                Some(message::Union::TestDelay(t)) => {
+                    crate::client::handle_test_delay(t, stream).await;
+                }
+                Some(message::Union::VideoFrame(frame)) => {
+                    if decoder.is_none() {
+                        use video_frame::Union::*;
+                        let Some(H264s(frames) | H265s(frames)) = &frame.union else {
+                            continue;
+                        };
+                        if !frames.frames.iter().any(|packet| packet.key) {
+                            continue;
+                        }
+                    }
+                    let format = scrap::CodecFormat::from(&frame);
+                    let handler = decoder.get_or_insert_with(|| {
+                        crate::client::VideoHandler::new(format, frame.display as usize)
+                    });
+                    let before = Instant::now();
+                    let produced = handler
+                        .handle_frame(frame, &mut true, &mut None)
+                        .context("benchmark decode")?;
+                    let now = Instant::now();
+                    if now < start {
+                        continue;
+                    }
+                    bytes += packet.len();
+                    let Some(count) = buckets.get_mut((now - start).as_secs() as usize) else {
+                        break;
+                    };
+                    if !produced {
+                        continue;
+                    }
+                    let dimensions = (handler.rgb.w, handler.rgb.h);
+                    if gaps.is_empty() {
+                        size = dimensions;
+                        codec = format!("{format:?}");
+                        #[cfg(feature = "hwcodec")]
+                        {
+                            let dec = &handler.active_decoder().context("decoder missing")?.info;
+                            accelerator = json!({
+                                "decoder": dec.name,
+                                "device":format!("{:?}", dec.hwdevice),
+                            });
+                        }
+                    }
+                    ensure!(
+                        size == dimensions && codec == format!("{format:?}"),
+                        "video format changed"
+                    );
+                    let rgb = &handler.rgb;
+                    ensure!(rgb.w >= 256 && rgb.h >= 256, "short desktop frame");
+                    let pitch = rgb.raw.len() / rgb.h;
+                    let green = |x, y| rgb.raw[y * pitch + x * 4usize + 1usize];
+                    ensure!(
+                        green(32usize, 32usize) > 160 && green(rgb.w - 32, rgb.h - 32) < 96,
+                        "desktop corner mismatch"
+                    );
+                    // Sample a moving color band without keeping any pixels in logs.
+                    let colors: [u8; 128] =
+                        std::array::from_fn(|i| green(i * rgb.w / 128, rgb.h / 3));
+                    if last_colors.replace(colors) != Some(colors) {
+                        motion_frames += 1;
+                    }
+                    *count += 1;
+                    gaps.push(now.duration_since(last).as_micros() as u64);
+                    last = now;
+                    decode_times.push(now.duration_since(before).as_micros() as u64);
+                }
+                _ => {}
+            }
+        }
+        ensure!(!gaps.is_empty(), "no decoded frames");
+        gaps.sort_unstable();
+        decode_times.sort_unstable();
+        let p95 = (gaps.len() - 1) * 95 / 100;
+        Ok(json!({
+            "width":size.0, "height":size.1, "codec":codec, "fps":buckets,
+            "accelerator": accelerator, "motion_frames": motion_frames,
+            "average_fps":gaps.len() as f64 / buckets.len() as f64,
+            "decode_p95_us":decode_times[p95], "gap_p95_us":gaps[p95],
+            "mbps":bytes as f64 * 8.0 / buckets.len() as f64 / 1e6
+        }))
+    }
+
     // Model an idle viewer. Only reply to native heartbeats, with no input,
     // frame refresh requests or other application traffic to hide a timeout.
     async fn idle_viewer(stream: &mut hbb_common::Stream) -> ResultType<Value> {
@@ -212,6 +345,7 @@ mod isolated {
         let start = Instant::now();
         stream.send(&ping).await?;
         let mut rtt = None;
+        let mut decoder = None;
         loop {
             let bytes = stream.next().await.context("held session closed")??;
             let msg = Message::parse_from_bytes(&bytes)?;
@@ -237,14 +371,33 @@ mod isolated {
                     stream.send(&ack).await?;
                     if let Some(elapsed) = rtt {
                         use video_frame::Union::*;
-                        if let Some(Vp8s(v) | Vp9s(v) | Av1s(v) | H264s(v) | H265s(v)) = frame.union
+                        let Some(Vp8s(v) | Vp9s(v) | Av1s(v) | H264s(v) | H265s(v)) = &frame.union
+                        else {
+                            continue;
+                        };
+                        // A queued interframe cannot prove the viewer has
+                        // recovered. Start a fresh decoder at a keyframe.
+                        if decoder.is_none()
+                            && !v.frames.iter().any(|p| p.key && !p.data.is_empty())
                         {
-                            if v.frames.iter().any(|packet| !packet.data.is_empty()) {
-                                return Ok(json!({
-                                    "rtt_ms": elapsed.as_millis(),
-                                    "probe_to_frame_ms": start.elapsed().as_millis(),
-                                }));
-                            }
+                            continue;
+                        }
+                        let handler = decoder.get_or_insert_with(|| {
+                            crate::client::VideoHandler::new(
+                                scrap::CodecFormat::from(&frame),
+                                frame.display as usize,
+                            )
+                        });
+                        if handler.handle_frame(frame, &mut true, &mut None)? {
+                            ensure!(
+                                handler.rgb.w > 0 && handler.rgb.h > 0,
+                                "empty decoded frame"
+                            );
+                            return Ok(json!({
+                                "rtt_ms": elapsed.as_millis(),
+                                "probe_to_frame_ms": start.elapsed().as_millis(),
+                                "decoded": [handler.rgb.w, handler.rgb.h],
+                            }));
                         }
                     }
                 }
@@ -491,6 +644,23 @@ mod isolated {
                     q["mode"].as_str().unwrap_or("challenge"),
                     &mut held,
                 ),
+                Some("fixture_encoder") => Ok(crate::server::video_service::encoder_sample()),
+                Some("fixture_qos") => {
+                    let mut qos = crate::server::video_service::VIDEO_QOS.lock().unwrap();
+                    Ok(json!({"fps":qos.fps(), "ratio":qos.ratio(), "kbps":qos.bitrate()}))
+                }
+                Some("fixture_video") => {
+                    let (mut stream, id) = held.take().context("no established session")?;
+                    let sample = executor.block_on(async {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(41),
+                            video_sample(&mut stream),
+                        )
+                        .await?
+                    });
+                    crate::flutter::sessions::remove_session_by_session_id(&id);
+                    sample
+                }
                 Some("fixture_idle") => {
                     let (stream, _) = held.as_mut().context("no established session")?;
                     executor.block_on(idle_viewer(stream))
@@ -552,6 +722,16 @@ mod isolated {
             })();
             let reply = match result {
                 Ok(v) => json!({"ok":true,"value":v}),
+                Err(e) if q["op"] == "fixture_video" => {
+                    let stage = match e.to_string().as_str() {
+                        "benchmark decode" => "decode",
+                        "no decoded frames" => "no_frames",
+                        "video format changed" => "format",
+                        "desktop corner mismatch" | "short desktop frame" => "pixels",
+                        _ => "transport",
+                    };
+                    json!({"ok":true, "value":{"error": stage}})
+                }
                 Err(_) => json!({"ok":false}),
             };
             writeln!(stream, "{reply}")?;

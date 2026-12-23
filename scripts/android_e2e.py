@@ -1,0 +1,256 @@
+"""Test an ARM64 controller APK against an isolated Linux desktop and ID server."""
+import argparse
+import contextlib
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+
+from backend_e2e import Instance, release_check, wait
+
+APP = "org.directdesk.client"
+ACTIVITY = APP + "/com.carriez.flutter_hbb.MainActivity"
+SERIAL = "emulator-5566"
+
+
+def adb(*args, data=None, check=True, timeout=35):
+    return subprocess.run(["adb", "-s", SERIAL, *args], input=data, capture_output=True,
+                          check=check, timeout=timeout).stdout
+
+
+def shell(*args):
+    return adb("shell", *args).decode(errors="replace").strip()
+
+
+@contextlib.contextmanager
+def emulator():
+    sdk = Path(os.environ["ANDROID_HOME"])
+    image = "system-images/android-34/google_apis/x86_64/"
+    if not (sdk / image / "system.img").is_file():
+        raise RuntimeError("Install the API 34 Google APIs x86_64 image with ARM64 translation")
+    root = Path(os.environ["ANDROID_AVD_HOME"])
+    device = root / "ddtest.avd"
+    device.mkdir(parents=True)
+    (root / "ddtest.ini").write_text(f"avd.ini.encoding=UTF-8\npath={device}\ntarget=android-34\n")
+    (device / "config.ini").write_text(f"""AvdId=ddtest
+avd.ini.displayname=DirectDeskTest
+abi.type=x86_64
+hw.cpu.arch=x86_64
+hw.cpu.ncore=4
+hw.keyboard=yes
+hw.ramSize=4096
+hw.gpu.enabled=yes
+hw.gpu.mode=swiftshader_indirect
+hw.lcd.width=720
+hw.lcd.height=1440
+hw.lcd.density=320
+disk.dataPartition.size=4G
+image.sysdir.1={image}
+tag.id=google_apis
+tag.display=Google APIs
+PlayStore.enabled=false
+showDeviceFrame=no
+hw.audioInput=no
+""")
+    subprocess.run(["adb", "start-server"], capture_output=True, check=True)
+    proc = subprocess.Popen([sdk / "emulator/emulator", "-avd", "ddtest", "-port", "5566",
+                             "-no-window", "-no-audio", "-no-snapshot", "-no-metrics",
+                             "-no-boot-anim", "-gpu", "swiftshader_indirect", "-accel", "on",
+                             "-camera-back", "none", "-camera-front", "none"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline and proc.poll() is None:
+            if adb("shell", "getprop", "sys.boot_completed", check=False).strip() == b"1":
+                break
+            time.sleep(2)
+        else:
+            raise RuntimeError("Android 14 emulator failed to boot")
+        if "arm64-v8a" not in shell("getprop", "ro.product.cpu.abilist").split(","):
+            raise RuntimeError("ARM64 translation unavailable")
+        yield
+    finally:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            adb("emu", "kill", check=False, timeout=6)
+        try:
+            proc.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        subprocess.run(["adb", "kill-server"], capture_output=True)
+
+
+def control(label):
+    # Read the disposable emulator's accessibility tree. Never log field data.
+    shell("uiautomator", "dump", "/sdcard/dd-view.xml")
+    root = ET.fromstring(adb("exec-out", "cat", "/sdcard/dd-view.xml"))
+    for node in root.iter("node"):
+        item = node.attrib
+        if item.get("package") != APP:
+            continue
+        if label == "password":
+            match = item.get("password") == "true"
+        elif label == "id":
+            match = item["class"].endswith("EditText") and item.get("password") == "false"
+        else:
+            match = label in (item.get("text"), item.get("content-desc"))
+        if match:
+            return item
+    return None
+
+
+def activate(item):
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", item["bounds"]))
+    shell("input", "tap", str((x1 + x2) // 2), str(y1 + min(60, (y2 - y1) // 2)))
+    time.sleep(0.5)
+
+
+def start_app():
+    shell("am", "start", "-W", "-n", ACTIVITY)
+    return wait("ID field", lambda: control("id"), timeout=50)
+
+
+def configure(authority):
+    # This AVD has only a loopback route and a fresh app profile. Set its
+    # test directory and public verification key before opening the ID page.
+    shell("am", "force-stop", APP)
+    adb("root")
+    time.sleep(2)
+    adb("wait-for-device")
+    assert shell("id", "-u") == "0"
+    for port in ("port", "relay"):
+        endpoint = "tcp:" + str(authority[port])
+        adb("reverse", endpoint, endpoint)
+    profile = "/data/data/" + APP + "/app_flutter/"
+    owner = shell("stat", "-c", "%u", profile)
+    assert owner.isdecimal() and int(owner) >= 10000
+    settings = {
+        "DirectDesk2.toml": (f'custom-rendezvous-server = "127.0.0.1:{authority["port"]}"\n'
+                             f'key = "{authority["authority"]}"\n'),
+        "DirectDesk_local.toml": 'touch-mode = "Y"\n',
+    }
+    for name, values in settings.items():
+        path = profile + name
+        adb("shell", "-T", "cat > " + path, data=("[options]\n" + values).encode())
+        shell("chown", owner + ":" + owner, path)
+        shell("chmod", "600", path)
+        shell("restorecon", path)
+
+
+def shows(color):
+    raw = adb("exec-out", "screencap")
+    width, height = struct.unpack_from("<II", raw)
+    assert (width, height) == (720, 1440)
+    pixels = memoryview(raw)[-width * height * 4:]
+    red, green, blue = color
+    hits = sum(abs(pixels[i] - red) + abs(pixels[i + 1] - green) +
+               abs(pixels[i + 2] - blue) < 48 for i in range(0, len(pixels), 68))
+    return hits > 12000
+
+
+def check_session(host):
+    configure(host.call("fixture_id_service"))
+    activate(start_app())
+    shell("input", "text", "123456789")
+    shell("input", "keyevent", "66")
+    activate(wait("native password challenge", lambda: control("password")))
+    password = host.call("fixture_password")
+    assert password.isalnum()
+    adb("shell", "-T", data=("input text " + password + "\n").encode())
+    time.sleep(1)
+    field = control("password")
+    assert field and len(field.get("text", "")) == len(password)
+    del password
+    activate(control("OK"))
+    wait("first Android frame", lambda: shows((204, 38, 156)), timeout=50)
+    subprocess.run(["xsetroot", "-solid", "#26b66f"], check=True)
+    wait("second Android frame", lambda: shows((38, 182, 111)), timeout=15)
+    print("PASS signed ID login, native password authentication and two Android desktop frames", flush=True)
+    def cursor_x():
+        output = subprocess.check_output(["xdotool", "getmouselocation", "--shell"])
+        return int(re.search(rb"^X=(\d+)$", output, re.MULTILINE)[1])
+
+    # A size-1 tap used to be redispatched as a second finger on Android.
+    # Start in the middle, so both taps must actually move the pointer.
+    subprocess.run(["xdotool", "mousemove", "400", "300"], check=True)
+    time.sleep(1)
+    for x, direction in [(188, -1), (513, 1)]:
+        shell("input", "touchscreen", "tap", str(x), "713")
+        wait("Android tap delivered to receiver", lambda: direction * (cursor_x() - 400) > 40, timeout=8,
+             on_timeout=lambda: dict(first_tap=x == 188, center=cursor_x() == 400))
+    print("PASS two single-finger taps moved the receiver's X11 pointer", flush=True)
+    shell("am", "force-stop", APP)
+
+
+def private(args):
+    if [name for _, name in socket.if_nameindex()] != ["lo"] or os.stat("/proc/self/ns/net").st_ino == args.parent:
+        raise RuntimeError("Private emulator network required")
+    with emulator(), tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
+        adb("install", args.apk, timeout=120)
+        start_app()
+        activate(control("连接"))
+        wait("invalid ID rejection", lambda: control("请输入有效的设备 ID"))
+        print("PASS installed ARM64 APK, cold launch and empty ID rejection", flush=True)
+        subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"],
+                       input=secrets.token_hex(32).encode(), check=True, capture_output=True)
+        host = Instance(stack, Path(tmp), "host", args.test_binary, args.bins)
+        host.call("pair_create", network=dict(network_name="mobile-test", signaling="lan", relay_urls=[]),
+                  name="FixtureReceiver")
+        wait("receiver ready", lambda: host.call("status")["runtime"]["phase"] == "online")
+        fd = os.pidfd_open(host.node()[0])
+        stack.callback(os.close, fd)
+        host.call("set_controlled", enabled=True)
+        subprocess.run(["xsetroot", "-solid", "#cc269c"], check=True)
+        try:
+            check_session(host)
+        finally:
+            host.exit()
+            release_check(fd)
+        print("PASS receiver shutdown and child exit", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("test_binary", type=Path)
+    parser.add_argument("bins", type=Path)
+    parser.add_argument("apk", type=Path)
+    parser.add_argument("--parent", type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.parent is not None:
+        private(args)
+        return
+    sdk = Path(os.environ["ANDROID_HOME"]).resolve(strict=True)
+    env = {
+        "PATH": os.pathsep.join([str(sdk / "platform-tools"), os.environ["PATH"]]),
+        "HOME": "/tmp/session",
+        "ANDROID_HOME": str(sdk),
+        "ANDROID_USER_HOME": "/tmp/session/.android",
+        "ANDROID_AVD_HOME": "/tmp/session/avd",
+        "XDG_RUNTIME_DIR": "/tmp/session",
+        "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
+        "LC_ALL": "C.UTF-8",
+    }
+    if not shutil.which("xvfb-run") or not Path("/dev/kvm").exists():
+        raise RuntimeError("Install Xvfb and enable KVM access")
+    command = ["bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/",
+               "--dev", "/dev", "--dev-bind", "/dev/kvm", "/dev/kvm", "--proc", "/proc",
+               "--tmpfs", "/tmp", "--tmpfs", "/run", "--dir", "/tmp/session",
+               "--chdir", "/tmp/session", "--clearenv"]
+    for key, value in env.items():
+        command.extend(["--setenv", key, value])
+    command.extend(["dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp",
+                    "python3", Path(__file__).resolve(), args.test_binary.resolve(strict=True),
+                    args.bins.resolve(strict=True), args.apk.resolve(strict=True),
+                    "--parent", str(os.stat("/proc/self/ns/net").st_ino)])
+    subprocess.run(command, check=True, timeout=500)
+
+
+if __name__ == "__main__":
+    main()

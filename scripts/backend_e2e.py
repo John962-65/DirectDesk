@@ -205,8 +205,73 @@ def udp_link(target, *, delay_seconds=lambda: 0.015):
             worker.join()
 
 
-def path_changes(host, client, relay, bins):
-    seed = f"tcp://127.0.0.1:{relay.listen}"
+@contextlib.contextmanager
+def relay_link(target_port, hop_ms):
+    """Delay each fixture-to-seed TCP direction, including relay traffic."""
+    if not hop_ms:
+        yield target_port
+        return
+    stop = threading.Event()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+
+        def forward():
+            pipes = {}
+            queue = deque()
+
+            def disconnect(stream):
+                other = pipes.pop(stream)
+                del pipes[other]
+                stream.close()
+                other.close()
+
+            try:
+                while not stop.is_set():
+                    while queue and queue[0][0] <= time.monotonic():
+                        _, stream, data = queue.popleft()
+                        if stream in pipes:
+                            try:
+                                stream.sendall(data)
+                            except OSError:
+                                disconnect(stream)
+                    timeout = max(0, queue[0][0] - time.monotonic()) if queue else 0.1
+                    for source in select.select([listener, *pipes], [], [], timeout)[0]:
+                        if source is listener:
+                            incoming, _ = listener.accept()
+                            try:
+                                upstream = socket.create_connection(("127.0.0.1", target_port), 1)
+                            except OSError:
+                                incoming.close()
+                                continue
+                            for sock in (incoming, upstream):
+                                sock.settimeout(1)
+                                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                            pipes[incoming], pipes[upstream] = upstream, incoming
+                        elif source in pipes:
+                            try:
+                                data = source.recv(65536)
+                            except OSError:
+                                data = None
+                            if data:
+                                queue.append((time.monotonic() + hop_ms / 1000, pipes[source], data))
+                            else:
+                                disconnect(source)
+            finally:
+                for stream in pipes:
+                    stream.close()
+
+        worker = threading.Thread(target=forward)
+        worker.start()
+        try:
+            yield listener.getsockname()[1]
+        finally:
+            stop.set()
+            worker.join()
+
+
+def path_changes(host, client, seed_port, bins, one_way_ms, relay_hop_ms):
+    seed = f"tcp://127.0.0.1:{seed_port}"
 
     def expect_route(link, carrier=None):
         for local, remote in ((client, host), (host, client)):
@@ -233,6 +298,7 @@ def path_changes(host, client, relay, bins):
 
     def fresh_frame(label, *, recovering=False):
         result = client.call("fixture_refresh", recovering=recovering)
+        assert result["decoded"] == [800, 600]
         assert result["probe_to_frame_ms"] >= result["rtt_ms"]
         print("PASS", label, "on original session", result, flush=True)
         return result
@@ -253,13 +319,13 @@ def path_changes(host, client, relay, bins):
     port = client.call("fixture_port", peer=host.uuid)
     assert client.call("fixture_handshake", peer=host.uuid, password=host.call("fixture_password"), mode="hold")
     expect_route("relay")
-    fresh_frame("authenticated relay frame")
+    assert fresh_frame("authenticated relay frame")["rtt_ms"] >= relay_hop_ms * 4
 
     # The isolated namespace only has loopback, so the direct hop is on-link.
     resume_at = 0.0
 
     def network_delay():
-        return None if time.monotonic() < resume_at else 0.015
+        return None if time.monotonic() < resume_at else one_way_ms / 1000
 
     def udp_connection(local, remote):
         for item in json.loads(local.cli(bins, "-v", "peer")):
@@ -276,16 +342,21 @@ def path_changes(host, client, relay, bins):
         client.cli(bins, "connector", "add", endpoint)
         expect_route("lan", "udp")
         assert client.call("fixture_port", peer=host.uuid) == port
-        assert fresh_frame("UDP P2P upgrade")["rtt_ms"] >= 30, "probe skipped the delayed path"
+        assert fresh_frame("UDP P2P upgrade")["rtt_ms"] >= one_way_ms * 2, "probe skipped the delayed path"
         upgraded_ms = round((time.monotonic() - started) * 1000)
         # Drop traffic for longer than a single heartbeat timeout. The
         # original transport must survive, including both connection IDs.
         before = udp_connection(client, host), udp_connection(host, client)
         resume_at = time.monotonic() + 2.5
         result = fresh_frame("temporary UDP outage")
-        assert result["rtt_ms"] >= 2450, "probe missed the simulated outage"
-        assert before == (udp_connection(client, host), udp_connection(host, client))
+        # A healthy seed can rescue the session while direct UDP is still
+        # blocked. A fresh echo before thaw proves both data directions worked.
+        assert result["probe_to_frame_ms"] <= 2000, "standby relay missed the frame deadline"
+        assert time.monotonic() < resume_at
+        wait("UDP thaw", lambda: time.monotonic() >= resume_at, timeout=4)
         expect_route("lan", "udp")
+        assert before == (udp_connection(client, host), udp_connection(host, client))
+        assert fresh_frame("recovered direct path")["rtt_ms"] >= one_way_ms * 2
         print("PASS original UDP connection survives a 2.5s outage", flush=True)
 
         client.cli(bins, "connector", "remove", endpoint)
@@ -294,6 +365,7 @@ def path_changes(host, client, relay, bins):
     # snapshots before probing hides the actual interruption on the wire.
     fresh_frame("relay fallback", recovering=True)
     frame_ms = round((time.monotonic() - started) * 1000)
+    assert frame_ms <= 2000, "fallback missed the frame deadline"
     expect_route("relay")
     assert client.call("fixture_port", peer=host.uuid) == port
     fallback_ms = round((time.monotonic() - started) * 1000)
@@ -303,7 +375,86 @@ def path_changes(host, client, relay, bins):
     assert client.call("fixture_held", closed=True)
 
 
-def private_test(binary, bins, udp=False, routes=False, nat=False):
+def adaptive_test(host, client, bins):
+    """Exercise the real heartbeat and encoder through one delayed UDP link."""
+    from concurrent.futures import ThreadPoolExecutor
+    from video_bench import animation
+
+    latency = 0.010
+    listener = wait("UDP listener", lambda: host.udp_endpoint(bins))
+    with udp_link(listener, delay_seconds=lambda: latency) as endpoint:
+        client.cli(bins, "connector", "add", endpoint)
+        wait("QoS UDP route", lambda: host.udp_p2p(bins) and client.udp_p2p(bins))
+        wait("QoS device", lambda: any(p["id"] == host.uuid for p in client.peers()))
+        host.call("set_controlled", enabled=True)
+        client.call("fixture_port", peer=host.uuid)
+        assert client.call("fixture_handshake", peer=host.uuid, mode="hold",
+                           password=host.call("fixture_password"))
+        with animation(800, 600), ThreadPoolExecutor(max_workers=1) as pool:
+            viewer = pool.submit(client.call, "fixture_idle")
+            phases = []
+            for latency, seconds in ((0.010, 9), (0.205, 10), (0.010, 13)):
+                samples = []
+                start = time.monotonic()
+                for i in range(seconds):
+                    time.sleep(max(0, start + i + 1 - time.monotonic()))
+                    qos = host.call("fixture_qos")
+                    samples.append((qos["fps"], round(qos["ratio"], 3), qos["kbps"]))
+                phases.append(samples)
+                print("QoS RTT", round(latency * 2000), "ms (FPS, ratio, kbps)", samples, flush=True)
+            assert viewer.result(timeout=8) >= 10
+        before, loaded, healthy = phases
+        base_fps, base_ratio, base_kbps = before[-1]
+        min_fps = min(s[0] for s in loaded)
+        min_ratio = min(s[1] for s in loaded)
+        assert min_ratio < base_ratio and min(s[2] for s in loaded) < base_kbps, "bitrate did not fall"
+        assert min_fps < base_fps, "sustained congestion did not lower FPS"
+        first_cut = next(s for s in loaded if s[1] < base_ratio)
+        assert first_cut[0] >= base_fps, "FPS reduced before bitrate"
+        assert healthy[-1][0] > min_fps and healthy[-1][1] > min_ratio, "recovery missing"
+        assert client.call("fixture_refresh")["decoded"] == [800, 600]
+        assert host.udp_p2p(bins) and client.udp_p2p(bins)
+        host.call("set_controlled", enabled=False)
+        print("PASS real encoder bitrate before FPS, recovery and decoded desktop on original session", flush=True)
+
+
+def wake_test(host, client, bins):
+    # Both veth ends exist only in the fresh bwrap user + network namespace.
+    assert os.environ["DIRECTDESK_LAB_PARENT_NET"] != str(os.stat("/proc/self/ns/net").st_ino)
+    assert [name for _, name in socket.if_nameindex()] == ["lo"]
+    subprocess.run(["ip", "link", "add", "wol0", "type", "veth", "peer", "name", "wol1"], check=True)
+    subprocess.run(["ip", "addr", "add", "192.168.233.1/24", "brd", "+", "dev", "wol0"], check=True)
+    for link in ("wol0", "wol1"):
+        subprocess.run(["ip", "link", "set", link, "up"], check=True)
+    target = "02:00:00:00:00:01"
+    packet = b"\xff" * 6 + bytes.fromhex(target.replace(":", "")) * 16
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(("", 9))
+        receiver.settimeout(3)
+        assert host.call("wake_local", mac=target) >= 1
+        assert receiver.recv(512) == packet
+        client.cli(bins, "connector", "add", f"tcp://127.0.0.1:{host.listen}")
+        wait("wake peer", lambda: any(p["id"] == host.uuid for p in client.peers()))
+        key = client.call("device_key")
+        host.call("allow_wake", peer=client.uuid, public_key=key, mac=target)
+        assert host.call("trust_status")["enabled"] is False
+        assert not host.call("status")["controlled"]
+        wait("helper ready", lambda: any(p["id"] == host.uuid for p in client.peers()))
+        assert client.call("wake_via", peer=host.uuid) is True
+        assert receiver.recv(512) == packet
+        assert client.call("wake_via", peer=host.uuid) is False
+        host.call("revoke_wake", peer=client.uuid)
+        assert host.call("trust_status")["wake_controllers"] == []
+        try:
+            assert client.call("wake_via", peer=host.uuid) is False
+        except ValueError:
+            pass  # last grant removed, so the metadata port itself is now closed
+        assert not select.select([receiver], [], [], 0.4)[0]
+        print("PASS exact local and signed remote Magic Packets, no desktop grant, cooldown and revoke", flush=True)
+
+
+def private_test(binary, bins, udp=False, routes=False, nat=False, video=None, minimum=0,
+                 wake=False, one_way_ms=15, relay_hop_ms=0, adaptive=False):
     assert [name for _, name in socket.if_nameindex()] == ["lo"], "network namespace required"
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
@@ -333,8 +484,16 @@ def private_test(binary, bins, udp=False, routes=False, nat=False):
 
         if nat:
             nat_lab.verify(host, client, seed, bins, wait)
+        elif adaptive:
+            adaptive_test(host, client, bins)
+        elif wake:
+            wake_test(host, client, bins)
+        elif video:
+            import video_bench
+            video_bench.measure(host, client, bins, wait, video, minimum)
         elif routes:
-            path_changes(host, client, nodes[2], bins)
+            with relay_link(nodes[2].listen, relay_hop_ms) as port:
+                path_changes(host, client, port, bins, one_way_ms, relay_hop_ms)
         else:
             direct_session(host, client, stack, bins, udp)
         for node in reversed(nodes):
@@ -488,14 +647,28 @@ def main():
     parser.add_argument("test_binary", type=Path)
     parser.add_argument("bins", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--adaptive", action="store_true", help="test live QoS under a temporary latency spike")
+    mode.add_argument("--wake", action="store_true", help="check local and paired wake on a private veth pair")
     mode.add_argument("--nat", action="store_true", help="require automatic hole punching between two NATs")
     mode.add_argument("--routes", action="store_true", help="exercise P2P-only, self-hosted relay and UDP upgrade")
     mode.add_argument("--udp", action="store_true", help="require UDP P2P before and after a desktop frame")
+    mode.add_argument("--video", choices=["1920x1080", "2560x1440", "3840x2160"],
+                      help="measure 20 seconds of real NVIDIA video decoded over UDP P2P")
+    parser.add_argument("--relay-hop-ms", type=int, default=0, help="one-way delay per peer-to-relay leg")
+    parser.add_argument("--one-way-ms", type=int, default=15, help="direct UDP one-way delay for --routes")
+    parser.add_argument("--min-fps", type=int, default=0, help="require a minimum in each measured second")
     parser.add_argument("--nvidia", action="store_true", help="allow NVIDIA devices in the lab and require H.264/H.265")
     parser.add_argument("--isolated", action="store_true")
     args = parser.parse_args()
+    if not 0 <= args.relay_hop_ms <= 60:
+        parser.error("relay leg delay must be between 0 and 60 milliseconds")
+    if not 1 <= args.one_way_ms <= 150:
+        parser.error("one-way delay must be between 1 and 150 milliseconds")
+    if not 0 <= args.min_fps <= 120:
+        parser.error("min-fps must be in the range 0–120")
     if args.isolated:
-        private_test(args.test_binary, args.bins, args.udp, args.routes, args.nat)
+        private_test(args.test_binary, args.bins, args.udp, args.routes, args.nat,
+                     args.video, args.min_fps, args.wake, args.one_way_ms, args.relay_hop_ms, args.adaptive)
         return
     binary = args.test_binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -511,23 +684,34 @@ def main():
            "--dir", "/tmp/session", "--chdir", "/tmp/session", "--clearenv",
            "--setenv", "PATH", lab_path, "--setenv", "XDG_RUNTIME_DIR", "/tmp/session",
            "--setenv", "HOME", "/tmp/session"]
-    if args.nat:
+    if args.nat or args.wake:
         # User-namespace capabilities only. The parent network is inaccessible.
         cmd.extend(["--unshare-user", "--uid", "0", "--gid", "0",
                     "--cap-add", "CAP_NET_ADMIN", "--cap-add", "CAP_SYS_ADMIN",
                     "--setenv", "DIRECTDESK_LAB_PARENT_NET", str(os.stat("/proc/self/ns/net").st_ino)])
-    if args.nvidia:
+    if args.wake:
+        cmd.extend(["--cap-add", "CAP_NET_BIND_SERVICE"])
+    if args.nvidia or args.video:
         enable_nvidia(cmd)
+    if args.video and os.environ.get("DIRECTDESK_BENCH_AVC") == "1":
+        cmd.extend(["--setenv", "DIRECTDESK_BENCH_AVC", "1"])
     if os.environ.get("LD_LIBRARY_PATH"):
         cmd.extend(["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]])
     if not args.nat:
         cmd.extend(["dbus-run-session", "--"])
-    cmd.extend(["xvfb-run", "-a", "-s", "-screen 0 800x600x24 -nolisten tcp",
+    cmd.extend(["xvfb-run", "-a", "-s", f"-screen 0 {args.video or '800x600'}x24 -nolisten tcp",
                 "python3", str(HERE), str(binary), str(args.bins.resolve()), "--isolated"])
-    if args.nat:
+    if args.video:
+        cmd.extend(["--video", args.video, "--min-fps", str(args.min_fps)])
+    elif args.adaptive:
+        cmd.append("--adaptive")
+    elif args.wake:
+        cmd.append("--wake")
+    elif args.nat:
         cmd.append("--nat")
     elif args.routes:
-        cmd.append("--routes")
+        cmd.extend(["--routes", "--one-way-ms", str(args.one_way_ms),
+                    "--relay-hop-ms", str(args.relay_hop_ms)])
     elif args.udp:
         cmd.append("--udp")
     subprocess.run(cmd, check=True)

@@ -30,7 +30,7 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 ### 通过设备 ID 连接
 
-在被控端复制「本机 ID」，在主控端的「设备」页输入对方 ID，按回车或点「连接」。按被控端的安全设置等待对方确认或输入访问密码。两端需使用同一套 RustDesk ID 服务。有连接记录时，点输入框内的时钟图标，从「最近连接」选择设备即可再次发起连接。「主页」也提供 ID 连接入口，启用临时密码时可在那里查看。
+打开 DirectDesk，复制被控电脑的「本机 ID」。在主控端「设备」页直接输入 ID，或点输入框内的粘贴按钮，再按回车或点「连接」。按被控端的安全设置等待对方确认或输入访问密码。两端需使用同一套 RustDesk ID 服务。有连接记录时，点输入框内的时钟图标，从「最近连接」选择设备即可再次发起连接。「主页」也提供 ID 连接入口，启用临时密码时可在那里查看。
 
 「设备」页会在同一窗口打开远控标签。访客可以直接用 ID 请求连接，无需交换配对码。两端都升级后，若已在同一私有网、对端开启受控且存在局域网或 P2P 直连，客户端会在登录前复核 ID 与公钥并切换到私网。已登记的设备可按被控端的信任设置免密登录。在会话中再次输入相同 ID，或点击已切到私网的对应设备卡片，可回到现有标签。
 
@@ -59,7 +59,24 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 | 社区公共打洞 | 客户端保留 `private_mode=true` 和 `p2p_only=true`。公共种子帮助发现与打洞，业务流量端到端加密并仅走直连。无法打洞时连接可能失败。 |
 | 自建/自营中继 | 客户端与中继使用同一私网身份，`private_mode=true`、`p2p_only=false`。能直连时走 P2P，直连受阻时可经自营中继。 |
 
-使用自建中继时，Linux x64 版会在 UDP 持续无回包时加快探测。确认直连中断后，仍在进行的会话可以通过可用中继恢复。短暂丢包期间会优先保留原连接。实际恢复时间取决于两端版本和网络状况。
+### 弱网和画面流畅度
+
+两端都使用新版 Linux x64、选择自建中继，且中继已经连通双方时，活跃的 UDP 直连连续三次探测超时会让会话暂时走中继。直连连续两次应答后，流量可回到原线路。隔离测试要求从模拟中断到解出新画面在 2 秒内。公网时延、丢包、拥塞和中继负载都会影响恢复速度。
+
+默认均衡或高画质直连可协商最高 60 FPS。发送阻塞时，可调编码器先降码率，持续拥塞时再降帧率。直播预览会丢弃过期的预测帧组并请求新关键帧。可在远控工具栏的「显示质量监测」核对帧率、码率和编码格式。高分辨率流畅度还取决于两端硬件、驱动和显示刷新率。
+
+### 远程开机
+
+目标电脑需接通电源，固件和有线网卡应支持并开启 Wake-on-LAN。先核对目标有线网卡的 MAC 地址。
+
+- **同一局域网**。打开桌面端「设备 → 远程开机 → 唤醒本地局域网电脑」，输入目标 MAC 并发送。无需先配对。
+- **跨网**。目标电脑所在局域网需有一台在线的 DirectDesk 桌面端作为助手。将发起电脑与助手配对。在发起电脑的信任面板复制本机设备公钥。在助手的「远程开机」中，找到发起电脑，点「允许它请求本机代发」，核对公钥并登记目标 MAC。之后从发起电脑选择助手，点「通过此助手唤醒」。助手可随时「撤销代发」。
+
+「已发送唤醒包」表示已发出广播。等目标电脑和远控服务上线再输入 ID 连接。每个助手为每台发起设备登记一个固定目标。唤醒和登录分别授权，免密控制可以保持关闭。
+
+### Android 测试版
+
+ARM64 测试包使用独立应用标识 `org.directdesk.client`。核对摘要并安装后，在连接页输入、粘贴或选择最近连接的设备 ID，按提示输入访问密码或等待被控端确认。手机和电脑需使用同一 ID 服务。当前 Android 版本的验收范围为主控端 ID 连接、桌面画面和触控。私网配对和跨网开机助手使用桌面版。测试签名 APK 供预发布体验，切换到不同签名时需先卸载同应用标识的测试包。
 
 ### 校园网直连
 
@@ -80,7 +97,13 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Running alongside RustDesk.** Each application has its own service, password and settings. Standalone RustDesk can keep TCP 21118 and UDP 21119. DirectDesk uses loopback port 21128 by default when incoming control is enabled, and DirectLink uses UDP 41109 for LAN discovery. Upgrade both ends together when moving from a build that used 21118. DirectDesk migrates the default port on startup and retains pairing, the control setting and stable local forwards. Keep custom ports consistent on both ends.
 
-**Recovery.** In self-hosted mode, the Linux x64 package checks a stalled UDP link more frequently. If the link fails, an active session can recover over an available relay. Recovery time depends on both peers and the network.
+**Recovery.** Updated Linux x64 peers in self-hosted mode can switch an active UDP session to an already connected gateway after three missed probes. Two successful probes let the original link resume. The isolated test allows two seconds to decode a fresh frame. Internet performance depends on both routes, loss and relay load.
+
+**Video.** Balanced and high-quality direct sessions can negotiate up to 60 FPS. A blocked writer first cuts bitrate on an adjustable encoder, then limits FPS if necessary. Live preview discards stale prediction chains and requests a keyframe. Use **Show quality monitor** to check the negotiated format and delivered frame rate.
+
+**Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, expand **远程开机** in Devices and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **允许它请求本机代发**. Verify its device public key from its trust panel and register one fixed target MAC. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
+
+**Android preview.** Install the verified ARM64 test APK and enter, paste or select a recent computer ID. Complete the host's normal approval or password challenge. Both devices must use the same ID server. This preview covers outgoing ID sessions, video and touch input. Pairing and wake helpers use the desktop application. An APK signed by another key requires removing the test build with the same application ID first.
 
 **Campus connections.** In the desktop application, enable campus UPnP on both upgraded devices behind separate routers. Each IGD must allow temporary mappings. DirectDesk chooses one available TCP and UDP port in 41112–41127 for EasyTier. It exchanges signed endpoint information over the existing overlay. A self-hosted relay can bootstrap this exchange. Community P2P-only mode requires an existing direct path. Check the selected path on the peer card. A local lease alone cannot guarantee peer reachability. On Linux x64 the outbound device setting also applies to IPv4 UDP STUN and hole punching.
 

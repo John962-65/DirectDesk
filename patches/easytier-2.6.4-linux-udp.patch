@@ -563,10 +563,11 @@ index b527a50..d19324e 100644
              )
              .await
 diff --git a/easytier/src/peers/peer.rs b/easytier/src/peers/peer.rs
-index 63af93f..2b0b1cd 100644
+index 63af93f..bf0b9d2 100644
 --- a/easytier/src/peers/peer.rs
 +++ b/easytier/src/peers/peer.rs
-@@ -247,4 +247,12 @@ impl Peer {
+@@ -246,9 +246,28 @@ impl Peer {
+     }
  
      pub fn has_live_conns(&self) -> bool {
 +        // Check the selected connection first on the send path.
@@ -579,11 +580,54 @@ index 63af93f..2b0b1cd 100644
 +        }
          self.conns.iter().any(|entry| !entry.value().is_closed())
      }
+ 
++    pub(super) fn stalled(&self) -> bool {
++        if let Some(primary) = self.conns.get(&self.default_conn_id.load()) {
++            return primary.stalled();
++        }
++        !self.conns.is_empty() && self.conns.iter().all(|c| c.stalled())
++    }
++
++    pub(super) fn configured_gateway(&self) -> bool {
++        self.conns.iter().any(|c| c.configured_gateway())
++    }
++
+     pub fn has_directly_connected_conn(&self) -> bool {
+         self.conns
+             .iter()
 diff --git a/easytier/src/peers/peer_conn.rs b/easytier/src/peers/peer_conn.rs
-index 5e2b6d5..505d797 100644
+index 5e2b6d5..4b2ab28 100644
 --- a/easytier/src/peers/peer_conn.rs
 +++ b/easytier/src/peers/peer_conn.rs
-@@ -1451,6 +1451,11 @@ impl PeerConn {
+@@ -29,7 +29,7 @@ use snow::{HandshakeState, params::NoiseParams};
+ 
+ use super::{
+     PacketRecvChan,
+-    peer_conn_ping::PeerConnPinger,
++    peer_conn_ping::{PeerConnPinger, UdpHealth},
+     peer_session::{PeerSession, PeerSessionAction},
+     traffic_metrics::AggregateTrafficMetrics,
+ };
+@@ -312,6 +312,8 @@ pub struct PeerConn {
+ 
+     latency_stats: Arc<WindowLatency>,
+     throughput: Arc<Throughput>,
++    udp_health: Option<Arc<UdpHealth>>,
++    configured_gateway: bool,
+     loss_rate_stats: Arc<AtomicU32>,
+ 
+     peer_session_store: Arc<PeerSessionStore>,
+@@ -400,6 +402,8 @@ impl PeerConn {
+ 
+             latency_stats: Arc::new(WindowLatency::new(15)),
+             throughput,
++            udp_health: None,
++            configured_gateway: false,
+             loss_rate_stats: Arc::new(AtomicU32::new(0)),
+ 
+             peer_session_store,
+@@ -1450,8 +1454,26 @@ impl PeerConn {
+ 
          let close_event_notifier = self.close_event_notifier.clone();
  
 +        let probe_stalled_udp = !self.global_ctx.p2p_only()
@@ -591,16 +635,104 @@ index 5e2b6d5..505d797 100644
 +                .tunnel_info
 +                .as_ref()
 +                .is_some_and(|t| t.tunnel_type == "udp");
++        let seeds = self.global_ctx.config.get_peers();
++        self.configured_gateway = self.is_client == Some(true)
++            && self
++                .tunnel_info
++                .as_ref()
++                .and_then(|t| t.remote_addr.as_ref())
++                .and_then(|t| url::Url::parse(&t.url).ok())
++                .is_some_and(|url| seeds.iter().any(|p| p.uri == url));
++        if probe_stalled_udp && !seeds.is_empty() {
++            let health = Arc::new(UdpHealth::default());
++            pingpong.monitor_udp(health.clone());
++            self.udp_health = Some(health);
++        }
          self.tasks.spawn(async move {
 -            pingpong.pingpong().await;
 +            pingpong.pingpong(probe_stalled_udp).await;
  
              tracing::warn!(?pingpong, "pingpong task exit");
+ 
+@@ -1461,7 +1483,24 @@ impl PeerConn {
+         });
+     }
+ 
++    pub(super) fn stalled(&self) -> bool {
++        self.udp_health
++            .as_ref()
++            .is_some_and(|h| h.stalled.load(Ordering::Relaxed))
++    }
++
++    pub(super) fn configured_gateway(&self) -> bool {
++        self.configured_gateway && !self.is_closed() && !self.stalled()
++    }
++
+     pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
++        if let Some(health) = &self.udp_health
++            && msg
++                .peer_manager_header()
++                .is_some_and(|h| super::traffic_metrics::is_relay_data_packet_type(h.packet_type))
++        {
++            health.active.notify_one();
++        }
+         Ok(self.sink.send(msg).await?)
+     }
+ 
 diff --git a/easytier/src/peers/peer_conn_ping.rs b/easytier/src/peers/peer_conn_ping.rs
-index 1a3cde3..2dca6c8 100644
+index 1a3cde3..ed32890 100644
 --- a/easytier/src/peers/peer_conn_ping.rs
 +++ b/easytier/src/peers/peer_conn_ping.rs
-@@ -86,10 +86,15 @@ impl PingIntervalController {
+@@ -1,7 +1,7 @@
+ use std::{
+     sync::{
+         Arc,
+-        atomic::{AtomicU32, Ordering},
++        atomic::{AtomicBool, AtomicU32, Ordering},
+     },
+     time::Duration,
+ };
+@@ -25,6 +25,38 @@ use crate::{
+     },
+ };
+ 
++/// Short probes only while sending payload or checking a suspect link. They
++/// never expire a connection or change the ordinary loss/latency counters.
++#[derive(Debug, Default)]
++pub(super) struct UdpHealth {
++    pub active: tokio::sync::Notify,
++    pub stalled: AtomicBool,
++}
++
++#[derive(Default)]
++struct ProbeWindow {
++    misses: u8,
++    replies: u8,
++}
++
++impl ProbeWindow {
++    fn observe(&mut self, ok: bool, stalled: &AtomicBool) {
++        if ok {
++            self.misses = 0;
++            self.replies = self.replies.saturating_add(1);
++            if self.replies >= 2 {
++                stalled.store(false, Ordering::Relaxed);
++            }
++        } else {
++            self.replies = 0;
++            self.misses = self.misses.saturating_add(1);
++            if self.misses >= 3 {
++                stalled.store(true, Ordering::Relaxed);
++            }
++        }
++    }
++}
++
+ struct PingIntervalController {
+     throughput: Arc<Throughput>,
+     loss_counter: Arc<AtomicU32>,
+@@ -85,12 +117,17 @@ impl PingIntervalController {
+         self.throughput.rx_packets() > self.last_throughput.rx_packets()
      }
  
 -    fn should_send_ping(&mut self) -> bool {
@@ -621,36 +753,160 @@ index 1a3cde3..2dca6c8 100644
 +            }
          }
  
-@@ -221,5 +226,5 @@ impl PeerConnPinger {
+         self.last_throughput = (*self.throughput).clone();
+@@ -184,7 +221,7 @@ impl PeerConnPinger {
+                 match receiver.recv().await {
+                     Ok(p) => {
+                         let payload = p.payload();
+-                        let Ok(seq_buf) = payload[0..4].try_into() else {
++                        let Some(seq_buf) = payload.get(..4).and_then(|s| s.try_into().ok()) else {
+                             tracing::debug!("pingpong recv invalid packet, continue");
+                             continue;
+                         };
+@@ -220,7 +257,59 @@ impl PeerConnPinger {
+         Ok(now.elapsed().as_micros())
      }
  
 -    pub async fn pingpong(&mut self) {
++    fn udp_probe_timeout(rtt_us: u64) -> Duration {
++        // New paths have no baseline yet. Once known, include a jitter
++        // margin, but keep the interval between requests independent of RTT.
++        if rtt_us == 0 {
++            return Duration::from_millis(420);
++        }
++        let rtt = rtt_us.div_ceil(1000).min(1000);
++        Duration::from_millis((rtt + (rtt / 2 + 60).clamp(110, 220)).max(160))
++    }
++
++    pub(super) fn monitor_udp(&mut self, health: Arc<UdpHealth>) {
++        use futures::{StreamExt, stream::FuturesOrdered};
++        use tokio::time::{Instant, sleep_until};
++
++        let sink = self.sink.clone();
++        let metrics = self.control_metrics.clone();
++        let latency = self.latency_stats.clone();
++        let (src, dst) = (self.my_peer_id, self.peer_id);
++        let replies = self.ctrl_sender.clone();
++        self.tasks.spawn(async move {
++            let mut window = ProbeWindow::default();
++            // Overlap requests on long RTTs. Retire them in send order, so
++            // late or reordered replies cannot turn isolated loss into a burst.
++            let mut probes = FuturesOrdered::new();
++            let mut next = Instant::now();
++            let mut seq = 1u32 << 31;
++            loop {
++                tokio::select! {
++                    Some(ok) = probes.next(), if !probes.is_empty() => {
++                        window.observe(ok, &health.stalled);
++                    }
++                    _ = async {
++                        sleep_until(next).await;
++                        if window.misses == 0 && !health.stalled.load(Ordering::Relaxed) {
++                            health.active.notified().await;
++                        }
++                    }, if probes.len() < 12 => {
++                        seq = seq.wrapping_add(1) | (1 << 31);
++                        next = Instant::now() + Duration::from_millis(110);
++                        let deadline = Self::udp_probe_timeout(latency.get_latency_us::<u64>());
++                        let mut rx = replies.subscribe();
++                        let (sink, metrics) = (&sink, &metrics);
++                        probes.push_back(async move {
++                            let request = Self::do_pingpong_once(src, dst, sink, metrics, &mut rx, seq);
++                            matches!(timeout(deadline, request).await, Ok(Ok(_)))
++                        });
++                    }
++                }
++            }
++        });
++    }
++
 +    pub async fn pingpong(&mut self, probe_stalled_udp: bool) {
          let sink = self.sink.clone();
          let control_metrics = self.control_metrics.clone();
-@@ -257,5 +262,5 @@ impl PeerConnPinger {
+         let my_node_id = self.my_peer_id;
+@@ -256,7 +345,7 @@ impl PeerConnPinger {
+                         pingpong_tasks.join_next().await;
                      }
  
 -                    if !controller.should_send_ping() {
 +                    if !controller.should_send_ping(probe_stalled_udp) {
                          continue;
                      }
+ 
+@@ -358,3 +447,33 @@ impl PeerConnPinger {
+         ping_res_receiver.close();
+     }
+ }
++
++#[cfg(test)]
++mod fast_failover_tests {
++    use super::*;
++
++    #[test]
++    fn long_rtt_does_not_multiply_the_loss_window() {
++        for rtt_ms in [0, 5, 80, 120, 210, 300] {
++            let timeout = PeerConnPinger::udp_probe_timeout(rtt_ms * 1000);
++            assert!(timeout > Duration::from_millis(rtt_ms + 100));
++            assert!(timeout + Duration::from_millis(3 * 110) < Duration::from_secs(1));
++        }
++    }
++
++    #[test]
++    fn consecutive_losses_detour_and_replies_restore_without_flapping() {
++        let mut window = ProbeWindow::default();
++        let stalled = AtomicBool::new(false);
++        for ok in [false, false, true, false, false] {
++            window.observe(ok, &stalled);
++            assert!(!stalled.load(Ordering::Relaxed));
++        }
++        for ok in [false, true, false, true] {
++            window.observe(ok, &stalled);
++            assert!(stalled.load(Ordering::Relaxed));
++        }
++        window.observe(true, &stalled);
++        assert!(!stalled.load(Ordering::Relaxed));
++    }
++}
 diff --git a/easytier/src/peers/peer_manager.rs b/easytier/src/peers/peer_manager.rs
-index d5502ac..45d42d8 100644
+index d5502ac..b647105 100644
 --- a/easytier/src/peers/peer_manager.rs
 +++ b/easytier/src/peers/peer_manager.rs
-@@ -1509,5 +1509,5 @@ impl PeerManager {
+@@ -1351,7 +1351,19 @@ impl PeerManager {
+     }
+ 
+     pub async fn list_routes(&self) -> Vec<instance::Route> {
+-        self.get_route().list_routes().await
++        let mut routes = self.get_route().list_routes().await;
++        for route in &mut routes {
++            if let Some(id) = self.peers.standby_gateway(route.peer_id).await {
++                route.cost = 2;
++                route.next_hop_peer_id = id;
++                route.cost_latency_first = Some(2);
++                route.next_hop_peer_id_latency_first = Some(id);
++                // The last direct RTT no longer describes the two-hop path.
++                route.path_latency = 0;
++                route.path_latency_latency_first = None;
++            }
++        }
++        routes
+     }
+ 
+     pub async fn get_route_peer_info_last_update_time(&self) -> Instant {
+@@ -1508,7 +1520,7 @@ impl PeerManager {
+             Self::get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
          let packet_type = msg.peer_manager_header().unwrap().packet_type;
          let msg_len = msg.buf_len() as u64;
 -        let send_result = if peers.has_peer(dst_peer_id) {
 +        let send_result = if peers.use_direct_route(dst_peer_id) {
              peers.send_msg_directly(msg, dst_peer_id).await
          } else if foreign_network_client.has_next_hop(dst_peer_id) {
+             foreign_network_client.send_msg(msg, dst_peer_id).await
 diff --git a/easytier/src/peers/peer_map.rs b/easytier/src/peers/peer_map.rs
-index 46e55aa..3adc4a5 100644
+index 46e55aa..196e2d7 100644
 --- a/easytier/src/peers/peer_map.rs
 +++ b/easytier/src/peers/peer_map.rs
-@@ -133,4 +133,14 @@ impl PeerMap {
+@@ -132,6 +132,16 @@ impl PeerMap {
+         peer_id == self.my_peer_id || self.peer_map.contains_key(&peer_id)
      }
  
 +    // The membership record survives the last connection until periodic
@@ -659,16 +915,102 @@ index 46e55aa..3adc4a5 100644
 +    pub(crate) fn use_direct_route(&self, peer_id: PeerId) -> bool {
 +        peer_id == self.my_peer_id
 +            || self.peer_map.get(&peer_id).is_some_and(|peer| {
-+                peer.has_live_conns() || self.global_ctx.p2p_only()
++                self.global_ctx.p2p_only() || (peer.has_live_conns() && !peer.stalled())
 +            })
 +    }
 +
      pub async fn send_msg_directly(&self, msg: ZCPacket, dst_peer_id: PeerId) -> Result<(), Error> {
          if dst_peer_id == self.my_peer_id {
-@@ -173,5 +183,5 @@ impl PeerMap {
+             let packet_send = self.packet_send.clone();
+@@ -163,6 +173,28 @@ impl PeerMap {
+         Ok(())
+     }
+ 
++    // During a transient black hole OSPF still prefers the live UDP edge.
++    // Only detour to a configured, connected gateway with a route to the
++    // destination. Keep using the normal encrypted relay send path.
++    pub(super) async fn standby_gateway(&self, dst: PeerId) -> Option<PeerId> {
++        if self.global_ctx.p2p_only() || dst == self.my_peer_id {
++            return None;
++        }
++        let peer = self.get_peer_by_id(dst)?;
++        if peer.has_live_conns() && !peer.stalled() {
++            return None;
++        }
++        for route in self.routes.read().await.iter() {
++            if let Some(id) = route.standby_gateways(dst).into_iter().find(|id| {
++                self.get_peer_by_id(*id)
++                    .is_some_and(|p| p.configured_gateway())
++            }) {
++                return Some(id);
++            }
++        }
++        None
++    }
++
+     pub async fn get_gateway_peer_id(
+         &self,
+         dst_peer_id: PeerId,
+@@ -172,10 +204,14 @@ impl PeerMap {
+             return Some(dst_peer_id);
          }
  
 -        if self.has_peer(dst_peer_id) && matches!(policy, NextHopPolicy::LeastHop) {
 +        if matches!(policy, NextHopPolicy::LeastHop) && self.use_direct_route(dst_peer_id) {
              return Some(dst_peer_id);
          }
+ 
++        if let Some(standby) = self.standby_gateway(dst_peer_id).await {
++            return Some(standby);
++        }
++
+         // get route info
+         for route in self.routes.read().await.iter() {
+             if let Some(gateway_peer_id) = route
+diff --git a/easytier/src/peers/peer_ospf_route.rs b/easytier/src/peers/peer_ospf_route.rs
+index 6081c0c..a6546f2 100644
+--- a/easytier/src/peers/peer_ospf_route.rs
++++ b/easytier/src/peers/peer_ospf_route.rs
+@@ -3905,6 +3905,26 @@ impl Route for PeerRoute {
+             .map(|x| x.next_hop_peer_id)
+     }
+ 
++    fn standby_gateways(&self, dst: PeerId) -> Vec<PeerId> {
++        let info = &self.service_impl.synced_route_info;
++        let Some(mut neighbors) = info.get_connected_peers::<Vec<_>>(self.my_peer_id) else {
++            return Vec::new();
++        };
++        neighbors.retain(|gateway| {
++            *gateway != self.my_peer_id
++                && *gateway != dst
++                && info
++                    .conn_map
++                    .read()
++                    .get(gateway)
++                    .is_some_and(|edges| edges.connected_peers.contains(&dst))
++        });
++        // Match OSPF's cost preference. A private same-network relay may
++        // advertise avoid_relay_data solely because its foreign whitelist is empty.
++        neighbors.sort_by_key(|id| info.get_avoid_relay_data(*id));
++        neighbors
++    }
++
+     async fn get_next_hop_with_policy(
+         &self,
+         dst_peer_id: PeerId,
+diff --git a/easytier/src/peers/route_trait.rs b/easytier/src/peers/route_trait.rs
+index e6427ce..a22a1aa 100644
+--- a/easytier/src/peers/route_trait.rs
++++ b/easytier/src/peers/route_trait.rs
+@@ -81,6 +81,11 @@ pub trait Route {
+     async fn close(&self);
+ 
+     async fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId>;
++    // Only topologies with explicit adjacency can provide a safe two-hop detour.
++    fn standby_gateways(&self, _dst: PeerId) -> Vec<PeerId> {
++        Vec::new()
++    }
++
+     async fn get_next_hop_with_policy(
+         &self,
+         peer_id: PeerId,

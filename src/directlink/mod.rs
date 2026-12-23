@@ -37,6 +37,20 @@ const SERVICE: &str = "rustdesk";
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
     TrustStatus,
+    WakeLocal {
+        mac: String,
+    },
+    AllowWake {
+        peer: Uuid,
+        public_key: String,
+        mac: String,
+    },
+    RevokeWake {
+        peer: Uuid,
+    },
+    WakeVia {
+        peer: Uuid,
+    },
     DeviceKey,
     SetTrustMode {
         enabled: bool,
@@ -236,6 +250,32 @@ impl Backend {
     async fn execute(&mut self, command: Command) -> ResultType<Value> {
         match command {
             Command::TrustStatus => return self.trust(TrustRequest::Status).await,
+            Command::WakeLocal { mac } => {
+                let subnet = Profile::load(&self.home)
+                    .ok()
+                    .map(|p| p.network.subnet_cidr);
+                return Ok(json!(
+                    tokio::task::spawn_blocking(move || directlink_core::wol::local(&mac, subnet))
+                        .await??
+                ));
+            }
+            Command::AllowWake {
+                peer,
+                public_key,
+                mac,
+            } => {
+                return self
+                    .trust(TrustRequest::AllowWake {
+                        controller: peer,
+                        public_key,
+                        mac,
+                    })
+                    .await;
+            }
+            Command::RevokeWake { peer } => {
+                return self.trust(TrustRequest::RevokeWake(peer)).await
+            }
+            Command::WakeVia { peer } => return self.trust(TrustRequest::RequestWake(peer)).await,
             Command::DeviceKey => return self.trust(TrustRequest::Identity).await,
             Command::SetTrustMode { enabled } => {
                 return self.trust(TrustRequest::SetMode(enabled)).await

@@ -187,8 +187,11 @@ jobs:
         shell: bash
         run: |
           features=$(python ../../scripts/build_backend.py --print-features)
-          cargo test --locked --release --lib --features "$features" -- directlink:: platform::gtk_sudo::
+          cargo test --locked --release --lib --features "$features" -- directlink:: platform::gtk_sudo:: client::video_pipeline:: server::video_qos::
           cargo test --locked --release --lib -p directlink-core -p directlink-bridge -p directlink-platform
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo test --locked --release -p scrap --features hwcodec --lib -- video_locality:: x11::capturer::changes::
+          fi
       - name: Check installed Windows sidecars and PE imports
         if: runner.os == 'Windows'
         shell: pwsh
@@ -212,8 +215,10 @@ jobs:
           binary=$(jq -rs '[.[] | select(.reason=="compiler-artifact" and .target.name=="librustdesk" and .profile.test and .executable!=null) | .executable] | if length==1 then .[0] else error("ambiguous test binary") end' "$RUNNER_TEMP/directdesk-artifacts.jsonl")
           python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar
           python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --udp
-          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --routes
+          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --routes --one-way-ms 35 --relay-hop-ms 25
+          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --adaptive
           python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --nat
+          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --wake
           python3 ../../scripts/service_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --accounts
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service

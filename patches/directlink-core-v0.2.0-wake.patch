@@ -1,0 +1,580 @@
+diff --git a/crates/directlink-core/src/daemon.rs b/crates/directlink-core/src/daemon.rs
+index 8e61394..fc5dbe6 100644
+--- a/crates/directlink-core/src/daemon.rs
++++ b/crates/directlink-core/src/daemon.rs
+@@ -603,6 +603,26 @@ impl Supervisor<'_> {
+                     trust::proof(&key, me, device, challenge, channel)
+                 )?))
+             }
++            RequestWake(agent) => {
++                let identity = trust::identity(self.home, me, self.profile.storage, false)?;
++                let s = self
++                    .sidecar
++                    .as_ref()
++                    .filter(|s| s.ready)
++                    .context("sidecar unavailable")?;
++                let selector = devices::identities(&s.cli.device_routes()?)
++                    .remove(&agent)
++                    .context("wake agent offline or ambiguous")?;
++                let (_, ip) = resolve(&s.cli.peers()?, &selector, &self.profile)?;
++                Ok(json!(crate::discovery::request_wake(
++                    &s.cli,
++                    &self.profile,
++                    &self.secret,
++                    agent,
++                    ip,
++                    &identity,
++                )?))
++            }
+             Open { host } => Ok(json!(self.trust.lock().unwrap().open(host))),
+             Redeem {
+                 challenge,
+@@ -613,13 +633,19 @@ impl Supervisor<'_> {
+                 .lock()
+                 .unwrap()
+                 .redeem(challenge, grant, channel))),
+-            SetMode(_) | Pin { .. } | Revoke(_) => {
+-                if let SetMode(true) = r {
++            SetMode(_) | Pin { .. } | Revoke(_) | AllowWake { .. } | RevokeWake(_) => {
++                let previous = self.profile.auth_metadata;
++                if matches!(r, SetMode(true) | AllowWake { .. }) {
+                     self.set_metadata(true)?;
+                 }
+-                self.trust.lock().unwrap().configure(self.home, me, &r)?;
+-                if let SetMode(false) = r {
+-                    self.set_metadata(false)?;
++                let configured = self.trust.lock().unwrap().configure(self.home, me, &r);
++                if let Err(err) = configured {
++                    self.set_metadata(previous)?;
++                    return Err(err);
++                }
++                if matches!(r, SetMode(false) | RevokeWake(_)) {
++                    let needed = self.trust.lock().unwrap().needs_metadata();
++                    self.set_metadata(needed)?;
+                 }
+                 Ok(Value::Null)
+             }
+diff --git a/crates/directlink-core/src/discovery/auth.rs b/crates/directlink-core/src/discovery/auth.rs
+index fef8a0f..c2dccb8 100644
+--- a/crates/directlink-core/src/discovery/auth.rs
++++ b/crates/directlink-core/src/discovery/auth.rs
+@@ -198,3 +198,119 @@ fn with_peer<T>(
+     remove_rules(cli, std::slice::from_ref(&rule)).map_err(|_| UncertainRules)?;
+     result
+ }
++
++pub(crate) fn request_wake(
++    cli: &impl ForwardControl,
++    p: &Profile,
++    secret: &Secret,
++    agent: Uuid,
++    ip: Ipv4Addr,
++    signer: &ring::signature::Ed25519KeyPair,
++) -> Result<bool> {
++    let key = GroupKey::derive(p, secret);
++    let me = p.node_id;
++    with_peer(cli, p, agent, ip, |bind| {
++        let mut stream = TcpStream::connect_timeout(&bind.into(), Duration::from_secs(1))?;
++        let request = Uuid::new_v4();
++        write_message(
++            &mut stream,
++            &key.sign(
++                me,
++                Content::WakeRequest {
++                    to: agent,
++                    challenge: request,
++                },
++            ),
++        )?;
++        let nonce = match read_message(&mut stream, &key, me)? {
++            Message {
++                from,
++                content:
++                    Content::WakeNonce {
++                        to,
++                        challenge,
++                        nonce,
++                    },
++                ..
++            } if from == agent && to == me && challenge == request && !nonce.is_nil() => nonce,
++            _ => bail!("invalid wake challenge"),
++        };
++        let proof = crate::trust::sign_wake(signer, me, agent, nonce);
++        write_message(
++            &mut stream,
++            &key.sign(
++                me,
++                Content::WakeProof {
++                    to: agent,
++                    nonce,
++                    proof,
++                },
++            ),
++        )?;
++        match read_message(&mut stream, &key, me)? {
++            Message {
++                from,
++                content:
++                    Content::WakeReceipt {
++                        to,
++                        nonce: echo,
++                        sent,
++                    },
++                ..
++            } if from == agent && to == me && echo == nonce => Ok(sent),
++            _ => bail!("invalid wake response"),
++        }
++    })
++}
++
++pub(super) fn serve_wake(
++    stream: &mut TcpStream,
++    key: &GroupKey,
++    p: &Profile,
++    controller: Uuid,
++    challenge: Uuid,
++    authority: &std::sync::Mutex<crate::trust::Authority>,
++) -> Result<()> {
++    // A new nonce is valid only for the next message on this connection.
++    let me = p.node_id;
++    let nonce = Uuid::new_v4();
++    write_message(
++        stream,
++        &key.sign(
++            me,
++            Content::WakeNonce {
++                to: controller,
++                challenge,
++                nonce,
++            },
++        ),
++    )?;
++    let mac = match read_message(stream, key, me)? {
++        Message {
++            from,
++            content:
++                Content::WakeProof {
++                    to,
++                    nonce: echo,
++                    proof,
++                },
++            ..
++        } if from == controller && to == me && echo == nonce => authority
++            .lock()
++            .ok()
++            .and_then(|mut auth| auth.authorize_wake(me, from, nonce, &proof)),
++        _ => None,
++    };
++    let sent = mac.is_some_and(|m| crate::wol::broadcast(m, p.network.subnet_cidr).is_ok());
++    write_message(
++        stream,
++        &key.sign(
++            me,
++            Content::WakeReceipt {
++                to: controller,
++                nonce,
++                sent,
++            },
++        ),
++    )
++}
+diff --git a/crates/directlink-core/src/discovery/beacon.rs b/crates/directlink-core/src/discovery/beacon.rs
+index 15de70a..b442408 100644
+--- a/crates/directlink-core/src/discovery/beacon.rs
++++ b/crates/directlink-core/src/discovery/beacon.rs
+@@ -27,6 +27,25 @@ pub(super) enum Content {
+         challenge: Uuid,
+         authorization: super::Authorization,
+     },
++    WakeRequest {
++        to: Uuid,
++        challenge: Uuid,
++    },
++    WakeNonce {
++        to: Uuid,
++        challenge: Uuid,
++        nonce: Uuid,
++    },
++    WakeProof {
++        to: Uuid,
++        nonce: Uuid,
++        proof: String,
++    },
++    WakeReceipt {
++        to: Uuid,
++        nonce: Uuid,
++        sent: bool,
++    },
+     SessionQuery {
+         to: Uuid,
+         challenge: Uuid,
+@@ -79,6 +98,10 @@ impl GroupKey {
+                 | Content::AuthInfo { .. }
+                 | Content::SessionQuery { .. }
+                 | Content::SessionReply { .. }
++                | Content::WakeRequest { .. }
++                | Content::WakeNonce { .. }
++                | Content::WakeProof { .. }
++                | Content::WakeReceipt { .. }
+         );
+         let bytes = serde_json::to_vec(&Message {
+             from,
+@@ -122,6 +145,10 @@ impl GroupKey {
+                     | Content::AuthInfo { .. }
+                     | Content::SessionQuery { .. }
+                     | Content::SessionReply { .. }
++                    | Content::WakeRequest { .. }
++                    | Content::WakeNonce { .. }
++                    | Content::WakeProof { .. }
++                    | Content::WakeReceipt { .. }
+             )
+             && msg.from != me
+             && !msg.from.is_nil()
+diff --git a/crates/directlink-core/src/discovery/mod.rs b/crates/directlink-core/src/discovery/mod.rs
+index 166072f..aba5371 100644
+--- a/crates/directlink-core/src/discovery/mod.rs
++++ b/crates/directlink-core/src/discovery/mod.rs
+@@ -1,5 +1,5 @@
+ mod auth;
+-pub(crate) use auth::{query_auth, request_grant};
++pub(crate) use auth::{query_auth, request_grant, request_wake};
+ pub use auth::{AuthMetadata, Authorization};
+ mod beacon;
+ mod connectors;
+@@ -182,6 +182,12 @@ fn serve_meta(
+             continue;
+         };
+         if p.auth_metadata {
++            if let Content::WakeRequest { to, challenge } = msg.content {
++                if challenges.accept(p.node_id, msg.from, to, challenge, Instant::now()) {
++                    let _ = auth::serve_wake(&mut stream, &key, p, msg.from, challenge, authority);
++                }
++                continue;
++            }
+             if let Content::SessionQuery {
+                 to,
+                 challenge,
+diff --git a/crates/directlink-core/src/lib.rs b/crates/directlink-core/src/lib.rs
+index c2af540..0494c2b 100644
+--- a/crates/directlink-core/src/lib.rs
++++ b/crates/directlink-core/src/lib.rs
+@@ -13,5 +13,6 @@ mod maintenance;
+ pub mod secret;
+ pub mod sidecar;
+ pub mod trust;
++pub mod wol;
+ mod wake;
+ pub use wake::WakeClock;
+diff --git a/crates/directlink-core/src/trust.rs b/crates/directlink-core/src/trust.rs
+index 3751eef..f1c8bde 100644
+--- a/crates/directlink-core/src/trust.rs
++++ b/crates/directlink-core/src/trust.rs
+@@ -33,6 +33,13 @@ pub enum TrustRequest {
+         public_key: String,
+     },
+     Revoke(Uuid),
++    AllowWake {
++        controller: Uuid,
++        public_key: String,
++        mac: String,
++    },
++    RevokeWake(Uuid),
++    RequestWake(Uuid),
+     Open {
+         host: [u8; 32],
+     },
+@@ -53,6 +60,14 @@ pub enum TrustRequest {
+ struct Policy {
+     enabled: bool,
+     pins: BTreeMap<Uuid, String>,
++    #[serde(default)]
++    wake: BTreeMap<Uuid, WakeTarget>,
++}
++
++#[derive(Clone, Serialize, Deserialize)]
++struct WakeTarget {
++    public_key: String,
++    mac: [u8; 6],
+ }
+ struct Pending {
+     monotonic: Instant,
+@@ -71,6 +86,7 @@ impl Pending {
+ pub(crate) struct Authority {
+     policy: Policy,
+     pending: BTreeMap<Uuid, Pending>,
++    last_wake: Option<Instant>,
+ }
+ impl Authority {
+     pub fn load(home: &Path, me: Uuid) -> Result<Self> {
+@@ -83,15 +99,44 @@ impl Authority {
+         Ok(Self {
+             policy,
+             pending: BTreeMap::new(),
++            last_wake: None,
+         })
+     }
+     pub fn status(&self) -> serde_json::Value {
+-        serde_json::json!({"enabled": self.policy.enabled, "devices": self.policy.pins.keys().collect::<Vec<_>>()})
++        serde_json::json!({"enabled": self.policy.enabled, "devices": self.policy.pins.keys().collect::<Vec<_>>(), "wake_controllers": self.policy.wake.keys().collect::<Vec<_>>()})
+     }
+     pub fn configure(&mut self, home: &Path, me: Uuid, request: &TrustRequest) -> Result<()> {
+         let mut next = self.policy.clone();
+         match request {
+             TrustRequest::SetMode(v) => next.enabled = *v,
++            TrustRequest::AllowWake {
++                controller,
++                public_key,
++                mac,
++            } => {
++                ensure!(
++                    *controller != me && !controller.is_nil(),
++                    "invalid controller"
++                );
++                ensure!(
++                    next.wake.contains_key(controller) || next.wake.len() < 32,
++                    "too many controllers"
++                );
++                ensure!(
++                    public_key.len() == 43 && B64.decode(public_key)?.len() == 32,
++                    "invalid controller key"
++                );
++                next.wake.insert(
++                    *controller,
++                    WakeTarget {
++                        public_key: public_key.clone(),
++                        mac: crate::wol::parse(mac)?,
++                    },
++                );
++            }
++            TrustRequest::RevokeWake(controller) => {
++                next.wake.remove(controller);
++            }
+             TrustRequest::Revoke(id) => {
+                 next.pins.remove(id);
+             }
+@@ -117,9 +162,42 @@ impl Authority {
+             &serde_json::to_vec(&next)?,
+         )?;
+         self.policy = next;
+-        self.pending.clear();
++        if !matches!(
++            request,
++            TrustRequest::AllowWake { .. } | TrustRequest::RevokeWake(_)
++        ) {
++            self.pending.clear();
++        }
+         Ok(())
+     }
++    pub fn needs_metadata(&self) -> bool {
++        self.policy.enabled || !self.policy.wake.is_empty()
++    }
++
++    pub fn authorize_wake(
++        &mut self,
++        me: Uuid,
++        controller: Uuid,
++        nonce: Uuid,
++        proof: &str,
++    ) -> Option<[u8; 6]> {
++        let target = self.policy.wake.get(&controller)?;
++        if self
++            .last_wake
++            .is_some_and(|last| last.elapsed() < Duration::from_secs(10))
++        {
++            return None;
++        }
++        UnparsedPublicKey::new(&ED25519, B64.decode(&target.public_key).ok()?)
++            .verify(
++                &wake_binding(controller, me, nonce),
++                &B64.decode(proof).ok()?,
++            )
++            .ok()?;
++        self.last_wake = Some(Instant::now());
++        Some(target.mac)
++    }
++
+     pub fn open(&mut self, host: [u8; 32]) -> Option<Uuid> {
+         let (now, wall) = (Instant::now(), SystemTime::now());
+         self.pending.retain(|_, p| p.alive(now, wall));
+@@ -190,6 +268,25 @@ fn binding(from: Uuid, to: Uuid, session: Uuid, channel: &DesktopChannel) -> Vec
+     ]
+     .concat()
+ }
++fn wake_binding(controller: Uuid, agent: Uuid, nonce: Uuid) -> Vec<u8> {
++    [
++        b"directdesk/wake/v1".as_slice(),
++        controller.as_bytes(),
++        agent.as_bytes(),
++        nonce.as_bytes(),
++    ]
++    .concat()
++}
++
++pub(crate) fn sign_wake(
++    identity: &Ed25519KeyPair,
++    controller: Uuid,
++    agent: Uuid,
++    nonce: Uuid,
++) -> String {
++    B64.encode(identity.sign(&wake_binding(controller, agent, nonce)))
++}
++
+ fn account(me: Uuid) -> String {
+     format!("desktop-signing-{me}")
+ }
+@@ -254,6 +351,47 @@ pub(crate) fn forget(home: &Path, me: Uuid, storage: Storage) -> Result<()> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn wake_uses_a_separate_pin_one_nonce_and_a_send_cooldown() -> Result<()> {
++        let dir = tempfile::tempdir()?;
++        let (host, client, challenge) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
++        let key = Ed25519KeyPair::from_seed_unchecked(&rand::random::<[u8; 32]>()).unwrap();
++        let sig = sign_wake(&key, client, host, challenge);
++        let mut a = Authority::load(dir.path(), host)?;
++        assert!(a.authorize_wake(host, client, challenge, &sig).is_none());
++        a.configure(
++            dir.path(),
++            host,
++            &TrustRequest::AllowWake {
++                controller: client,
++                public_key: public_key(&key),
++                mac: "02:00:00:00:00:01".to_owned(),
++            },
++        )?;
++        let mut a = Authority::load(dir.path(), host)?;
++        assert!(a.needs_metadata());
++        assert!(a.open([0; 32]).is_none());
++        assert!(a
++            .authorize_wake(host, client, Uuid::new_v4(), &sig)
++            .is_none());
++        assert!(a
++            .authorize_wake(Uuid::new_v4(), client, challenge, &sig)
++            .is_none());
++        assert!(a
++            .authorize_wake(host, Uuid::new_v4(), challenge, &sig)
++            .is_none());
++        assert_eq!(
++            a.authorize_wake(host, client, challenge, &sig),
++            Some([2, 0, 0, 0, 0, 1])
++        );
++        assert!(a.authorize_wake(host, client, challenge, &sig).is_none());
++        a.configure(dir.path(), host, &TrustRequest::RevokeWake(client))?;
++        let mut a = Authority::load(dir.path(), host)?;
++        assert!(!a.needs_metadata());
++        assert!(a.authorize_wake(host, client, challenge, &sig).is_none());
++        Ok(())
++    }
++
+     #[test]
+     fn only_pinned_device_can_obtain_one_grant_for_one_live_session() -> Result<()> {
+         let dir = tempfile::tempdir()?;
+diff --git a/crates/directlink-core/src/wol.rs b/crates/directlink-core/src/wol.rs
+new file mode 100644
+index 0000000..51e52b7
+--- /dev/null
++++ b/crates/directlink-core/src/wol.rs
+@@ -0,0 +1,102 @@
++//! Wake a locally configured Ethernet target. Remote callers can request
++//! only the fixed action registered for their own device signing key.
++use anyhow::{bail, ensure, Result};
++use directlink_platform::network::Network;
++use ipnet::Ipv4Net;
++use std::net::{Ipv4Addr, UdpSocket};
++
++pub(crate) fn parse(input: &str) -> Result<[u8; 6]> {
++    let input = input.trim();
++    let mut result = [0; 6];
++    let digits = match input.len() {
++        12 => input.to_owned(),
++        17 => {
++            let sep = input.as_bytes()[2];
++            ensure!(matches!(sep, b':' | b'-'), "invalid MAC");
++            let mut digits = String::with_capacity(12);
++            for pair in input.split(char::from(sep)) {
++                ensure!(pair.len() == 2, "invalid MAC");
++                digits.push_str(pair);
++            }
++            digits
++        }
++        _ => bail!("invalid MAC"),
++    };
++    ensure!(digits.len() == 12 && digits.is_ascii(), "invalid MAC");
++    for (n, byte) in result.iter_mut().enumerate() {
++        let pair = &digits[n * 2..n * 2 + 2];
++        ensure!(pair.bytes().all(|c| c.is_ascii_hexdigit()), "invalid MAC");
++        *byte = u8::from_str_radix(pair, 16)?;
++    }
++    ensure!(
++        result != [0; 6] && result[0] & 1 == 0,
++        "expected a unicast MAC"
++    );
++    Ok(result)
++}
++
++fn packet(mac: [u8; 6]) -> [u8; 102] {
++    let mut magic = [0xff; 102];
++    for chunk in magic[6..].chunks_exact_mut(6) {
++        chunk.copy_from_slice(&mac);
++    }
++    magic
++}
++
++pub fn local(input: &str, overlay: Option<Ipv4Net>) -> Result<usize> {
++    broadcast(
++        parse(input)?,
++        overlay.unwrap_or_else(|| Ipv4Net::from(Ipv4Addr::UNSPECIFIED)),
++    )
++}
++
++pub(crate) fn broadcast(mac: [u8; 6], overlay: Ipv4Net) -> Result<usize> {
++    let packet = packet(mac);
++    let mut sent = 0;
++    for (_, net) in Network::read(overlay).links {
++        if !net.addr().is_private() || !net.broadcast().is_private() || net.prefix_len() < 16 {
++            continue;
++        }
++        let Ok(socket) = UdpSocket::bind((net.addr(), 0)) else {
++            continue;
++        };
++        if socket.set_broadcast(true).is_ok()
++            && socket.send_to(&packet, (net.broadcast(), 9)).ok() == Some(packet.len())
++        {
++            sent += 1;
++        }
++    }
++    ensure!(sent != 0, "no eligible LAN for wake");
++    Ok(sent)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn wake_packet_has_sync_and_sixteen_exact_copies() {
++        let mac = parse("02:00:00:00:00:AB").unwrap();
++        assert_eq!(mac, parse("02-00-00-00-00-ab").unwrap());
++        assert_eq!(mac, parse("0200000000ab").unwrap());
++        let data = packet(mac);
++        assert_eq!(&data[..6], &[0xff; 6]);
++        assert_eq!(data.len(), 102);
++        assert!(data[6..].chunks_exact(6).all(|chunk| chunk == mac));
++    }
++
++    #[test]
++    fn rejects_multicast_empty_garbage_and_broadcast() {
++        for bad in [
++            "ff:ff:ff:ff:ff:ff",
++            "010203040506",
++            "000000000000",
++            "",
++            "02:00-00:00:00:01",
++            "0000000000+0",
++            "02:00:00:00:00:😎",
++        ] {
++            assert!(parse(bad).is_err());
++        }
++    }
++}

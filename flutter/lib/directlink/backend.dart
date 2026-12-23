@@ -58,6 +58,18 @@ class DirectLinkBackend {
       await _call('set_controlled', {'enabled': enabled});
   Future<Map<String, dynamic>> trustStatus() async =>
       await _call('trust_status');
+  Future<void> wakeLocal(String mac) async =>
+      await _call('wake_local', {'mac': mac});
+  Future<void> allowWake(String peer, String key, String mac) async =>
+      await _call('allow_wake', {'peer': peer, 'public_key': key, 'mac': mac});
+  Future<void> revokeWake(String peer) async =>
+      await _call('revoke_wake', {'peer': peer});
+  Future<void> wakeVia(String peer) async {
+    if (await _call('wake_via', {'peer': peer}) != true) {
+      throw StateError('wake unavailable');
+    }
+  }
+
   Future<String> deviceKey() async => await _call('device_key');
   Future<void> setTrustMode(bool enabled) async =>
       await _call('set_trust_mode', {'enabled': enabled});

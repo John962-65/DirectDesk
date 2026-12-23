@@ -34,7 +34,11 @@ For ID session upgrades, run `python3 scripts/desktop_e2e.py <librustdesk-test-b
 
 Three more ID modes test recovery. `slow` adds 60 ms each way, `congested` delays only after the small echo probes, and `interrupted` holds the candidate preview until timeout and then disables incoming control during the retry. Each must preserve the original relay until a healthy authorized path succeeds. For a live trial the median of three RTTs must stay within 20 ms or 25% of the median of the three most recent relay heartbeat samples, whichever margin is larger, capped at 300 ms. With no positive heartbeat sample the initial limit is 75 ms. The frame acknowledgement budget is 750 ms plus twice the measured trial RTT. Capture time is excluded. Ordinary failed trials back off for 2, 5, 10, 20, 40 and then 60 seconds.
 
-For an isolated route change test, run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --routes`. Three fixture processes share a loopback-only namespace. The test holds back automatic direct connections so it can check discovery in P2P-only mode, then authorizes a self-hosted relay. It opens one native password-authenticated session, adds a UDP link with 15 ms delay each way, and cuts that link to force relay fallback. At each stage the client requires a fresh RustDesk echo followed by an encoded video frame on the original stream. The test first drops UDP for 2.5 seconds and verifies both original connection IDs after a fresh frame. It then cuts UDP permanently and starts the fallback probe immediately. Recovery uses the native 30-second no-data deadline. The test reports the application round trip, the first fresh frame and the point when both route snapshots have also been confirmed. Public hole punching and interactive display latency require their own measurements.
+For an isolated route change test, run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --routes --one-way-ms 35 --relay-hop-ms 25`. The three peers share a private network namespace. Each direct UDP datagram incurs the specified delay. A relay round trip crosses four delayed TCP legs. Both peers first enforce the community P2P-only policy. They then enable the same-network relay, authenticate one RustDesk session, and attach a delayed direct path. A unique echoed message drains old video before each keyframe request. The updated Linux x64 pair must decode a fresh 800×600 frame within two seconds after either a 2.5-second UDP outage or a permanent cut. The test checks both original connection IDs after the transient outage and the stable forwarded port after failover. A warm, reachable relay is required for this test.
+
+Use `--adaptive` for an animated desktop on a real UDP tunnel. A temporary RTT increase from 20 to 410 ms exercises the encoder's bitrate and FPS controls. The test checks that they recover after the delay is removed and decodes another frame in the same session. Use `--wake` for the local and delegated Wake-on-LAN tests. They use a disposable veth pair, inspect the full Magic Packet, and check the cooldown, revocation and absence of desktop permissions. Hardware power-on requires a target with working standby power and firmware support.
+
+For GPU measurements run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --video 3840x2160`. Repeat at `2560x1440` and `1920x1080`. The fixture uses an isolated Xvfb screen with moving color bands, NVENC, an authenticated EasyTier UDP session, CUDA decoding and RGB conversion. Nine seconds of warm-up precede 20 one-second samples. Each BENCH line records actual codec selection, median and 95th-percentile capture, conversion and encoding durations, 95th-percentile decode and frame intervals in microseconds, throughput and per-second counts. `--min-fps N` checks every measured second. An actual display or game needs a separate presentation and input-latency measurement. Set `DIRECTDESK_BENCH_AVC=1` to request AVC.
 
 For automatic UDP traversal run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --nat`. Add `--nvidia` to require H.264 or H.265. Linux needs bubblewrap, iproute2, nftables and user namespaces. The fixture builds two independent port-restricted NAT gateways, two STUN listeners and a separate signaling-only EasyTier seed inside a private network with no uplink. It redirects the STUN list to those listeners and routes unbound IPv4 UDP to a dummy interface in each test namespace. The Linux x64 patch binds STUN and hole-punch sockets to the live default uplink when device binding is enabled. A blocked path must stay pending. Once the gateways allow outbound peer traffic, both nodes must discover their UDP path automatically. The test then stops the seed, checks the same authenticated desktop stream across EasyTier's five-second connection re-selection interval and requests another frame. Timings start at the firewall change and end when both nodes report the selected path.
 
@@ -51,6 +55,26 @@ python3 scripts/release_files.py summarize v0.1.0-rc.1 --linux-only
 ```
 
 The packager extracts the DEB, uses the AppImage's own runtime to extract its SquashFS, and unpacks the headless archive. It verifies both executables against the Linux pins and compares each packaged license to its source. The systemd files are checked without installing a host service. Use an empty output directory for each version. The Linux-only manifest covers the local artifacts. The release manifest additionally requires the two Windows and two macOS files.
+
+## Android ARM64 preview on a Linux x64 builder
+
+Use the same prepared tree and generated FRB bindings. Set `ANDROID_HOME`, `ANDROID_NDK_HOME`, `JAVA_HOME` and `VCPKG_ROOT` for this builder. Use JDK 17, Gradle 8.11.1, Android platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Put Gradle, Flutter 3.24.5, Rust 1.89.0 and the Android platform tools on PATH.
+
+```sh
+rustup target add aarch64-linux-android
+cargo install cargo-ndk --locked --version 3.1.2
+bash build/rustdesk/flutter/build_android_deps.sh arm64-v8a
+(cd build/rustdesk/flutter && flutter pub get --enforce-lockfile)
+python3 scripts/package_android.py v0.1.0-alpha.9 --build 9 --test-signing --output build/android-preview
+```
+
+The test signing flag requires a prerelease revision. For distribution, supply the local signing configuration in the generated Android project's `key.properties` and omit the flag. The packager verifies the APK signature, application ID, version, SDK, release mode, every ARM64 ELF header, and all license and notice bytes. Use a separate output directory from the desktop release manifest.
+
+To run the UI check, install the API 34 Google APIs x86_64 emulator image with ARM64 translation and allow the test account to open KVM. The Linux desktop test prerequisites also apply. The command creates an isolated network and PID namespace, a new AVD and a private ADB server. It installs the APK, checks that an empty ID is rejected, configures a signed test ID service, completes a password login, receives two distinct screen colors and checks taps on the receiver. The emulator uses its own temporary profile and exits after the test.
+
+```sh
+python3 scripts/android_e2e.py <librustdesk-test-binary> <sidecar-dir> <arm64-apk>
+```
 
 ## Candidate and tag
 

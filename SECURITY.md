@@ -25,6 +25,16 @@ DirectDesk's private-network path starts with TCP and UDP exposure disabled. The
 - The OS-authenticated service IPC checks the claiming account. Closing the GUI leaves a service-owned tunnel online. Administrator/root privileges, local access to the service account and access to EasyTier's own loopback RPC are part of the host trust boundary. Protect access to shared hosts accordingly.
 - Pairing data copied on Windows is marked for clipboard-history exclusion. On macOS it is marked concealed/transient. DirectDesk clears its current copy after approximately 30 seconds if unchanged. Other clipboard applications may already have read it.
 
+## Wake authorization
+
+A local wake request broadcasts a standard 102-byte Wake-on-LAN packet to UDP port 9 on active, directly connected private IPv4 networks with broadcast support and a prefix length of 16 through 30. DirectDesk excludes its overlay. The MAC address is visible to other hosts on these LANs. A Magic Packet carries no secret and provides no proof that a machine powered on.
+
+A remote helper requires a separately enrolled private-network device UUID and Ed25519 public key. The helper stores a fixed unicast MAC for each requester in its protected policy. The authenticated metadata exchange binds a fresh challenge to the requester, helper and wake operation. A caller cannot choose a destination, MAC or payload. A helper rate-limits authorized sends to one per ten seconds. Revoke the wake grant on the helper to stop future requests. Removing the last wake grant closes the metadata listener when trusted access is also disabled. Incoming desktop access, trusted login and wake grants have separate controls.
+
+## Android preview
+
+The ARM64 preview uses its own application ID and the native ID server's verification and login flow. Use pre-release test signatures only for isolated evaluations. A distribution build requires a private release keystore. Keep signing keys and local signing properties outside version control. Verify the APK digest and signer before installing an update.
+
 ## Campus acceleration
 
 Campus UPnP is opt-in. Each desktop asks a local IGD for a 180-second lease for the two encrypted EasyTier listeners on a single external port in 41112–41127. DirectDesk checks both protocols for conflicts, verifies each response and renews after 65 seconds. It verifies ownership again before deletion. An abrupt shutdown relies on the router expiring the lease. Only use this option on networks where you can authorize port mappings.

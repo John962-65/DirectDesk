@@ -25,10 +25,10 @@
   },
   "linux-x64": {
     "archive": "linux-x64-udp.zip",
-    "sha256": "00fd823156b85e661d54f1678fd26f573d5a2e55d6881303c6dc1f9778de929e",
+    "sha256": "53170e70f72ee3dee8a96bfd0ffef548c890cd7010bc63166ae204b71f4139b9",
     "files": {
-      "easytier-core": "6cd4d0dfc474621b90430f0189f79c9751f0f82378e792b78972702cdbaa23f4",
-      "easytier-cli": "1207af6a73ed809348d9e8331601482abbad40b4ce54c6d9464f6ff698be9e23"
+      "easytier-core": "67721ef7c461fa6e11b7cfd4530c6be85dd4ba28da5dbc63857e6860e95e0b40",
+      "easytier-cli": "2d18636a98465fab25b037d9ff21f8d512a117c3e9aafd99928a81ff55fc5d8d"
     }
   },
   "win32-x64": {

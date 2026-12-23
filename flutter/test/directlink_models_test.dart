@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/directlink/wake_panel.dart';
 import 'package:flutter_hbb/directlink/backend.dart';
 import 'package:flutter_hbb/directlink/controller.dart';
 import 'package:flutter_hbb/directlink/id_connect.dart';
@@ -18,6 +20,12 @@ class FakeBackend extends DirectLinkBackend {
   List<String> seeds = [];
   bool trust = false;
   final pins = <String>{};
+  final wakePackets = <String>[];
+  @override
+  Future<void> wakeLocal(String mac) async {
+    wakePackets.add(mac);
+  }
+
   @override
   Future<Json> trustStatus() async =>
       {'enabled': trust, 'devices': pins.toList()};
@@ -193,6 +201,68 @@ class EventBackend extends FakeBackend {
 }
 
 void main() {
+  testWidgets('mobile paste validates IDs without initiating a session',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    var data = '123 456 789';
+    final calls = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.getData') return {'text': data};
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: IdConnect(
+      mobile: true,
+      localId: null,
+      ready: true,
+      onConnect: (id) async {
+        calls.add(id);
+      },
+    ))));
+    await tester.tap(find.byTooltip('粘贴设备 ID'));
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(calls, ['123456789']);
+    data = 'invalid@target';
+    await tester.tap(find.byTooltip('粘贴设备 ID'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('剪贴板中没有有效'), findsOneWidget);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请输入有效的设备 ID'), findsOneWidget);
+    expect(calls, ['123456789']);
+  });
+
+  testWidgets('wake requires an explicit valid unicast target', (tester) async {
+    final api = FakeBackend();
+    final controller = DirectLinkController(api: api);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: ListView(children: [WakePanel(controller: controller)]))));
+    await tester.tap(find.text('远程开机'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('唤醒本地局域网电脑'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), 'ff:ff:ff:ff:ff:ff');
+    await tester.tap(find.text('发送唤醒包'));
+    await tester.pumpAndSettle();
+    expect(api.wakePackets, isEmpty);
+    await tester.enterText(find.byType(TextFormField), '02:00:00:00:00:01');
+    await tester.tap(find.text('发送唤醒包'));
+    await tester.pumpAndSettle();
+    expect(api.wakePackets, ['02:00:00:00:00:01']);
+  });
+
   test('quick connect accepts only native device IDs', () {
     expect(deviceId(' 123\u00a0456 789\t'), '123456789');
     expect(deviceId(' Demo_PC-2 '), 'Demo_PC-2');

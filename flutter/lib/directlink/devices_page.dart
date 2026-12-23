@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'controller.dart';
 import 'models.dart';
 import 'trust_panel.dart';
+import 'wake_panel.dart';
 
 class DevicesPage extends StatelessWidget {
   final DirectLinkController controller;
@@ -64,6 +65,7 @@ class DevicesPage extends StatelessWidget {
     final ready = controller.status.online && !controller.busy;
     return ListView(padding: const EdgeInsets.all(20), children: [
       if (idConnect != null) ...[idConnect!, const SizedBox(height: 12)],
+      WakePanel(controller: controller),
       Row(children: [
         Expanded(
             child: Text('私有网设备',

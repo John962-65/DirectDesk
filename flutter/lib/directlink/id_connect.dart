@@ -20,12 +20,14 @@ class IdConnect extends StatefulWidget {
   final String? localId;
   final Iterable<String> recentIds;
   final bool ready;
+  final bool mobile;
   final Future<void> Function(String)? onConnect;
 
   const IdConnect({
     super.key,
     required this.localId,
     this.recentIds = const [],
+    this.mobile = false,
     required this.ready,
     required this.onConnect,
   });
@@ -84,6 +86,34 @@ class _IdConnectState extends State<IdConnect> {
           content: Text(message), duration: const Duration(seconds: 2)));
   }
 
+  void _fill(String id) {
+    final text = formatID(id);
+    _remote.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    setState(() => _error = null);
+  }
+
+  Future<void> _paste() async {
+    // Clear the previous target before requesting clipboard access. A denied
+    // paste must never leave a different device ready to connect.
+    _remote.clear();
+    String? id;
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      id = deviceId(data?.text ?? '');
+    } catch (_) {
+      // Clipboard access can be denied by the operating system.
+    }
+    if (!mounted || _opening || _remote.text.isNotEmpty) return;
+    if (id == null) {
+      setState(() => _error = '剪贴板中没有有效的设备 ID');
+      return;
+    }
+    _fill(id);
+  }
+
   Widget? _history(String? local) {
     // Read the existing local history. A private alias, address, or custom
     // server target must never be reinterpreted as an ID by this shortcut.
@@ -105,11 +135,7 @@ class _IdConnectState extends State<IdConnect> {
       ],
       onSelected: (id) {
         if (!mounted || _opening || widget.onConnect == null) return;
-        final text = formatID(id);
-        _remote.value = TextEditingValue(
-          text: text,
-          selection: TextSelection.collapsed(offset: text.length),
-        );
+        _fill(id);
         _submit();
       },
     );
@@ -143,35 +169,57 @@ class _IdConnectState extends State<IdConnect> {
                 ]),
           if (widget.onConnect != null) ...[
             if (widget.localId != null) const SizedBox(height: 8),
-            Row(children: [
-              Expanded(
-                child: TextField(
-                  controller: _remote,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  textInputAction: TextInputAction.go,
-                  decoration: InputDecoration(
-                    labelText: '输入对方 ID',
-                    suffixIcon: _history(id),
-                    border: const OutlineInputBorder(),
-                    errorText: _error,
-                    errorMaxLines: 2,
-                  ),
-                  onChanged: (_) {
-                    if (_error != null) setState(() => _error = null);
-                  },
-                  onSubmitted: (_) => _submit(),
+            LayoutBuilder(builder: (context, size) {
+              final history = _history(id);
+              final narrow = size.maxWidth < 440;
+              final field = TextField(
+                controller: _remote,
+                readOnly: _opening,
+                autofocus: !widget.mobile,
+                autocorrect: false,
+                enableSuggestions: false,
+                textInputAction: TextInputAction.go,
+                keyboardType: TextInputType.visiblePassword,
+                decoration: InputDecoration(
+                  labelText: '输入对方 ID',
+                  suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+                    if (history != null) history,
+                    IconButton(
+                      tooltip: '粘贴设备 ID',
+                      icon: const Icon(Icons.content_paste_outlined),
+                      onPressed: _opening ? null : _paste,
+                    ),
+                  ]),
+                  border: const OutlineInputBorder(),
+                  errorText: _error,
+                  errorMaxLines: 2,
                 ),
-              ),
-              const SizedBox(width: 12),
-              FilledButton(
-                style: FilledButton.styleFrom(minimumSize: const Size(88, 42)),
+                onChanged: (_) {
+                  if (_error != null) setState(() => _error = null);
+                },
+                onSubmitted: (_) => _submit(),
+              );
+              final action = FilledButton(
+                style: FilledButton.styleFrom(
+                    minimumSize: Size(narrow ? double.infinity : 88, 46)),
                 onPressed: _opening ? null : _submit,
                 child: Text(_opening ? '连接中…' : '连接'),
-              ),
-            ]),
+              );
+              if (narrow) {
+                return Column(
+                    children: [field, const SizedBox(height: 12), action]);
+              }
+              return Row(children: [
+                Expanded(child: field),
+                const SizedBox(width: 12),
+                action
+              ]);
+            }),
             const SizedBox(height: 8),
-            Text('已配对设备优先私网直连。访客可直接用 ID 连接，按提示等待确认或输入密码。',
+            Text(
+                widget.mobile
+                    ? '输入电脑的设备 ID，等待对方确认或输入密码。'
+                    : '已配对设备优先私网直连。访客可直接用 ID 连接，按提示等待确认或输入密码。',
                 style: theme.textTheme.bodySmall),
           ],
         ]),
