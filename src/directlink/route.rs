@@ -1,5 +1,5 @@
-//! Upgrade a verified native ID connection before its first login, while the
-//! original stream is still available as a fallback.
+//! Switch a verified native ID connection to a matching private desktop.
+pub(crate) mod handoff;
 use super::{
     channel, desktop,
     service::{self, Native, Wire},
@@ -36,10 +36,7 @@ fn hint(device: Uuid, nonce: &[u8]) -> Vec<u8> {
     [nonce, &digest.finalize()[..]].concat()
 }
 
-pub(crate) async fn advertise(eligible: bool) -> Vec<u8> {
-    if !eligible {
-        return Vec::new();
-    }
+async fn display_device() -> Option<Uuid> {
     let lookup = async {
         if channel::on_overlay() {
             channel::display_request(Native::DisplayDevice).await
@@ -49,13 +46,20 @@ pub(crate) async fn advertise(eligible: bool) -> Vec<u8> {
             service::rpc(Wire::Native(Native::DisplayDevice)).await.ok()
         }
     };
-    let device = tokio::time::timeout(Duration::from_millis(350), lookup)
+    tokio::time::timeout(Duration::from_millis(350), lookup)
         .await
         .ok()
         .flatten()
-        .and_then(|v| serde_json::from_value::<Uuid>(v).ok());
-    device
+        .and_then(|v| serde_json::from_value::<Uuid>(v).ok())
         .filter(|d| !d.is_nil())
+}
+
+pub(crate) async fn advertise(eligible: bool) -> Vec<u8> {
+    if !eligible {
+        return Vec::new();
+    }
+    display_device()
+        .await
         .map(|d| hint(d, Uuid::new_v4().as_bytes()))
         .unwrap_or_default()
 }
@@ -74,24 +78,34 @@ pub(super) fn candidate(status: &RuntimeStatus, tag: &[u8]) -> Option<Uuid> {
 
 // Existing private clients wait for Hash. Only an ID upgrade starts with a
 // framed preface asking the listener for RustDesk's signed identity exchange.
-pub(crate) async fn requested(stream: &mut Stream) -> ResultType<bool> {
+#[derive(PartialEq, Eq)]
+pub(crate) enum Preface {
+    Standard,
+    Login,
+    Live,
+}
+
+pub(crate) async fn preface(stream: &mut Stream) -> ResultType<Preface> {
     if !channel::on_overlay() {
-        return Ok(false);
+        return Ok(Preface::Standard);
     }
     match tokio::time::timeout(Duration::from_millis(150), stream.next()).await {
-        Err(_) => Ok(false),
+        Err(_) => Ok(Preface::Standard),
         Ok(data) => {
             let data = data.context("desktop socket closed")??;
             if data.is_empty() {
-                return Ok(false);
+                return Ok(Preface::Standard);
             }
-            ensure!(data.as_ref() == HELLO, "invalid desktop preface");
-            Ok(true)
+            match data.as_ref() {
+                HELLO => Ok(Preface::Login),
+                handoff::HELLO => Ok(Preface::Live),
+                _ => hbb_common::anyhow::bail!("invalid desktop preface"),
+            }
         }
     }
 }
 
-fn route_tag(data: &[u8]) -> Option<Vec<u8>> {
+fn challenge(data: &[u8]) -> Option<base::message_proto::Hash> {
     if data.len() > 4096 {
         return None;
     }
@@ -101,7 +115,7 @@ fn route_tag(data: &[u8]) -> Option<Vec<u8>> {
     (hash.directdesk_route.len() == HINT_SIZE
         && !hash.challenge.is_empty()
         && !hash.salt.is_empty())
-    .then(|| hash.directdesk_route.to_vec())
+    .then_some(hash)
 }
 
 tokio::task_local! { static LOGIN: (String, Uuid); }
@@ -136,11 +150,13 @@ pub(crate) async fn retire(stream: &mut Stream, kcp: Option<KcpStream>) {
     }
 }
 
-async fn resolve(tag: Vec<u8>) -> Option<Uuid> {
-    let value = worker::native(Native::DirectPeer { hint: tag })
-        .await
-        .ok()?;
-    serde_json::from_value(value).ok()
+async fn lookup(tag: &[u8]) -> ResultType<Option<Uuid>> {
+    let value = worker::native(Native::DirectPeer { hint: tag.to_vec() }).await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+async fn resolve(tag: &[u8]) -> Option<Uuid> {
+    lookup(tag).await.ok().flatten()
 }
 
 async fn verify_target(id: &str, key: sign::PublicKey, stream: &mut Stream) -> ResultType<()> {
@@ -151,19 +167,15 @@ async fn verify_target(id: &str, key: sign::PublicKey, stream: &mut Stream) -> R
     Ok(())
 }
 
-async fn connect(
-    id: &str,
-    key: sign::PublicKey,
-    tag: Vec<u8>,
-) -> Option<(Route, Stream, BytesMut)> {
+async fn connect(id: &str, key: sign::PublicKey, tag: &[u8]) -> Option<(Route, Stream, BytesMut)> {
     let peer = resolve(tag).await?;
     let mut stream = desktop::connect(peer).await.ok()?;
     stream.set_max_packet_length(65536);
     stream.send_bytes(HELLO.into()).await.ok()?;
     verify_target(id, key, &mut stream).await.ok()?;
     let first = stream.next().await?.ok()?;
-    let proof = route_tag(&first)?;
-    if resolve(proof).await? != peer {
+    let proof = challenge(&first)?;
+    if resolve(&proof.directdesk_route).await? != peer {
         return None;
     }
     stream.set_max_packet_length(usize::MAX);
@@ -174,17 +186,26 @@ async fn connect(
     Some((route, stream, first))
 }
 
+pub(super) struct Target {
+    id: String,
+    key: sign::PublicKey,
+    tag: Vec<u8>,
+}
+
 pub(crate) async fn upgrade(
     client: &impl Interface,
     pk: Option<&[u8]>,
     stream: &Stream,
     first: &[u8],
+    relay: bool,
+    live: &mut handoff::Client,
 ) -> Option<(Route, Stream, BytesMut)> {
     if !stream.is_secured() || client.is_force_relay() || !client.get_switch_code().is_empty() {
         return None;
     }
     let key = sign::PublicKey::from_slice(pk?)?;
-    let tag = route_tag(first)?;
+    let hash = challenge(first)?;
+    let tag = hash.directdesk_route.to_vec();
     let id = {
         let config = client.get_lch();
         let lc = config.read().ok()?;
@@ -197,9 +218,14 @@ pub(crate) async fn upgrade(
         }
         lc.get_id().to_owned()
     };
-    tokio::time::timeout(Duration::from_secs(3), connect(&id, key, tag))
+    let connected = tokio::time::timeout(Duration::from_secs(3), connect(&id, key, &tag))
         .await
-        .ok()?
+        .ok()
+        .flatten();
+    if connected.is_none() && relay && hash.directdesk_handoff {
+        live.watch(Target { id, key, tag });
+    }
+    connected
 }
 
 #[cfg(test)]
@@ -246,7 +272,7 @@ mod tests {
             challenge: "challenge".into(),
             ..Default::default()
         });
-        assert!(route_tag(&legacy.write_to_bytes()?).is_none());
+        assert!(challenge(&legacy.write_to_bytes()?).is_none());
         Ok(())
     }
 

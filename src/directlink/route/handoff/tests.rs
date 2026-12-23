@@ -1,0 +1,183 @@
+use super::*;
+use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
+use hbb_common::{sodiumoxide::crypto::secretbox, tokio};
+
+fn video(key: bool, data: &'static [u8]) -> Arc<Message> {
+    let mut frame = VideoFrame::new();
+    frame.set_vp9s(EncodedVideoFrames {
+        frames: vec![EncodedVideoFrame {
+            key,
+            data: data.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut msg = Message::new();
+    msg.set_video_frame(frame);
+    Arc::new(msg)
+}
+
+fn register_test_offer(rtt: u32) -> (Registration, Vec<u8>, oneshot::Receiver<Decision>) {
+    let guard = Registration((Uuid::new_v4(), Uuid::new_v4()));
+    let tag = super::super::hint(Uuid::new_v4(), guard.0 .0.as_bytes());
+    let (start, rx) = oneshot::channel();
+    OFFERS.lock().unwrap().insert(guard.0, Offer { rtt, start });
+    (guard, tag, rx)
+}
+
+async fn sockets() -> ResultType<(Stream, Stream)> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let socket = tokio::net::TcpStream::connect(addr).await?;
+    let mut left = Stream::from(socket, addr);
+    let mut right = Stream::from(listener.accept().await?.0, addr);
+    let key = secretbox::gen_key();
+    left.set_key(key.clone());
+    right.set_key(key);
+    Ok((left, right))
+}
+
+#[test]
+fn latency_has_a_small_margin_and_a_hard_cap() {
+    for (relay, limit) in [(0, 75), (10, 30), (100, 125), (280, 300), (u32::MAX, 300)] {
+        assert!(acceptable(relay, limit));
+        assert!(!acceptable(relay, limit + 1));
+    }
+    assert_eq!(frame_budget(0), Duration::from_millis(750));
+    assert_eq!(frame_budget(80), Duration::from_millis(910));
+    assert_eq!(frame_budget(u32::MAX), Duration::from_millis(1350));
+    assert_eq!(
+        [0, 1, 2, 3, 4, 5, usize::MAX].map(|n| retry_delay(n).as_secs()),
+        [2, 5, 10, 20, 40, 60, 60]
+    );
+}
+
+#[test]
+fn preview_requires_real_encoded_keyframe_bytes() {
+    assert!(!is_keyframe(&Message::new()));
+    assert!(!is_keyframe(&video(false, b"delta")));
+    assert!(!is_keyframe(&video(true, b"")));
+    let key = video(true, b"intra");
+    assert!(is_keyframe(&key));
+    let frame = key.video_frame().vp9s().clone();
+    use video_frame::Union::*;
+    for codec in [Vp8s, Vp9s, Av1s, H264s, H265s] {
+        let mut msg = Message::new();
+        msg.set_video_frame(VideoFrame {
+            union: Some(codec(frame.clone())),
+            ..Default::default()
+        });
+        assert!(is_keyframe(&msg));
+    }
+}
+
+#[tokio::test]
+async fn only_its_own_desktop_can_claim_a_ticket_once() -> ResultType<()> {
+    let (guard, tag, rx) = register_test_offer(9);
+    let ticket = guard.0 .1;
+    let mut host = Host::default();
+    let mut different = tag.clone();
+    different[0] ^= 1;
+    assert!(host.prepare(&different, ticket.as_bytes(), 10).is_none());
+    assert!(host.prepare(&tag, &[0; 15], 10).is_none());
+    assert!(host.prepare(&tag, ticket.as_bytes(), 10).is_some());
+    assert!(Host::default()
+        .prepare(&tag, ticket.as_bytes(), 10)
+        .is_none());
+    let Decision::Preview(mut trial) = rx.await? else {
+        panic!("expected trial")
+    };
+    host.preview(&video(false, b"delta"));
+    assert!(matches!(
+        trial.frame.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let intra = video(true, b"intra");
+    host.preview(&intra);
+    assert!(Arc::ptr_eq(&trial.frame.await?, &intra));
+    let (candidate, _client) = sockets().await?;
+    assert!(trial.ready.send(candidate).is_ok());
+    assert!(host.commit(trial.receipt.as_bytes()).await.is_some());
+    assert!(host.commit(trial.receipt.as_bytes()).await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_and_abandoned_offers_never_request_video() -> ResultType<()> {
+    let (guard, tag, rx) = register_test_offer(125);
+    let mut host = Host::default();
+    assert!(host.prepare(&tag, guard.0 .1.as_bytes(), 20).is_none());
+    assert!(matches!(rx.await?, Decision::Slow(125)));
+    assert!(host.0.is_none());
+    let (guard, tag, rx) = register_test_offer(2);
+    let ticket = guard.0 .1;
+    drop(guard);
+    assert!(rx.await.is_err());
+    assert!(host.prepare(&tag, ticket.as_bytes(), 10).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_expired_or_mismatched_receipts_cannot_switch() -> ResultType<()> {
+    for case in ["early", "expired", "wrong", "closed"] {
+        let (guard, tag, rx) = register_test_offer(2);
+        let mut host = Host::default();
+        assert!(host.prepare(&tag, guard.0 .1.as_bytes(), 10).is_some());
+        let Decision::Preview(trial) = rx.await? else {
+            panic!("expected trial")
+        };
+        if case != "early" {
+            host.preview(&video(true, b"intra"));
+        }
+        if case == "expired" {
+            host.0.as_mut().unwrap().expires = Instant::now();
+        }
+        if case == "closed" {
+            drop(trial.ready);
+        } else {
+            let (candidate, _client) = sockets().await?;
+            assert!(trial.ready.send(candidate).is_ok());
+        }
+        let receipt = if case == "wrong" {
+            Uuid::new_v4()
+        } else {
+            trial.receipt
+        };
+        assert!(host.commit(receipt.as_bytes()).await.is_none(), "{case}");
+        assert!(host.0.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_commit_drains_queued_video_and_keeps_the_original_transport() -> ResultType<()> {
+    let (mut client, mut server) = sockets().await?;
+    let (stream, _candidate) = sockets().await?;
+    let path = Path {
+        stream,
+        device: Uuid::new_v4(),
+        nonce: Uuid::new_v4(),
+    };
+    let mut drained = false;
+    let initiator = path.switch(&mut client, async |bytes, _| {
+        drained = is_keyframe(&Message::parse_from_bytes(bytes).unwrap());
+        true
+    });
+    let receiver = async {
+        let commit = Message::parse_from_bytes(&packet(&mut server).await?)?;
+        server.send(video(true, b"queued").as_ref()).await?;
+        let outcome = Host::default()
+            .handle(&commit, &Hash::new(), &mut server, 20, 1000)
+            .await;
+        assert!(matches!(outcome, Outcome::Declined));
+        Ok::<_, hbb_common::anyhow::Error>(())
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async {
+        tokio::try_join!(initiator, receiver)
+    })
+    .await??;
+    assert!(result.is_none() && drained);
+    server.send_raw(b"still live".to_vec()).await?;
+    assert_eq!(packet(&mut client).await?.as_ref(), b"still live");
+    Ok(())
+}

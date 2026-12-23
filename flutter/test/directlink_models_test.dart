@@ -359,6 +359,44 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets('relay monitor distinguishes a slow trial from ordinary retries',
+      (tester) async {
+    Future<void> show(String status, String ms) => tester.pumpWidget(
+          MaterialApp(
+            home: TrialMetrics(
+                {'directdesk_trial': status, 'directdesk_rtt': ms},
+                (name, value) => Text(value)),
+          ),
+        );
+    expect(RouteTrial.fromEvent(null), isNull);
+    expect(
+        RouteTrial.fromEvent(
+            {'directdesk_trial': 'slow', 'directdesk_rtt': '120'})?.summary,
+        '直连延迟较高 · 直连试测 120 ms');
+    expect(
+        RouteTrial.fromEvent(
+            {'directdesk_trial': 'retry', 'directdesk_rtt': '222'})?.summary,
+        '稍后重试直连');
+    await show('waiting', '');
+    expect(find.text('等待私网直连'), findsOneWidget);
+    expect(find.text('中继'), findsOneWidget);
+    await show('verifying', '');
+    expect(find.text('验证直连画面'), findsOneWidget);
+    await show('slow', '122');
+    expect(find.text('直连延迟较高'), findsOneWidget);
+    expect(find.text('122 ms'), findsOneWidget);
+    await show('retry', '122');
+    expect(find.text('稍后重试直连'), findsOneWidget);
+    expect(find.text('122 ms'), findsNothing);
+    await show('slow_frame', '1030');
+    expect(find.text('画面传输较慢'), findsOneWidget);
+    expect(find.text('1030 ms'), findsOneWidget);
+    await show('slow', 'untrusted');
+    expect(find.textContaining('untrusted'), findsNothing);
+    await show('ignored', '122');
+    expect(find.byType(Text), findsNothing);
+  });
+
   testWidgets('monitor tracks the selected tunnel peer and clears stale stats',
       (tester) async {
     final api = FakeBackend()..paired = true;

@@ -318,7 +318,12 @@ impl Backend {
             }
             Native::DirectPeer { hint } => {
                 let status = self.net.subscribe();
-                let peer = route::candidate(&status.borrow(), &hint);
+                let current = status.borrow();
+                ensure!(
+                    current.phase != directlink_bridge::Phase::Unpaired,
+                    "unpaired desktop"
+                );
+                let peer = route::candidate(&current, &hint);
                 return Ok(json!(peer));
             }
             Native::Forward { peer, service } => {

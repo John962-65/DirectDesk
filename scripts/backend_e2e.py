@@ -169,7 +169,7 @@ def release_check(fd, timeout=10):
 
 
 @contextlib.contextmanager
-def udp_link(target):
+def udp_link(target, *, delay_seconds=lambda: 0.015):
     """Delay and then cut only the two fixture peers' loopback datagrams."""
     upstream = ("127.0.0.1", urlsplit(target).port)
     stop = threading.Event()
@@ -192,7 +192,7 @@ def udp_link(target):
                 if address not in (upstream, downstream) or downstream is None:
                     continue
                 destination = downstream if address == upstream else upstream
-                queue.append((time.monotonic() + 0.015, data, destination))
+                queue.append((time.monotonic() + delay_seconds(), data, destination))
 
         worker = threading.Thread(target=deliver)
         worker.start()
@@ -263,11 +263,15 @@ def path_changes(host, client, relay, bins):
         upgraded_ms = round((time.monotonic() - started) * 1000)
         client.cli(bins, "connector", "remove", endpoint)
         started = time.monotonic()
+    # Request a fresh frame immediately on loss. Waiting for both route
+    # snapshots before probing hides the actual interruption on the wire.
+    fresh_frame("relay fallback")
+    frame_ms = round((time.monotonic() - started) * 1000)
     expect_route("relay")
     assert client.call("fixture_port", peer=host.uuid) == port
-    fresh_frame("relay fallback")
     fallback_ms = round((time.monotonic() - started) * 1000)
-    print(f"PASS both path snapshots and fresh frame: upgrade={upgraded_ms} ms, fallback={fallback_ms} ms", flush=True)
+    print(f"PASS upgrade={upgraded_ms} ms, first fallback frame={frame_ms} ms, "
+          f"both routes confirmed={fallback_ms} ms", flush=True)
     host.call("force_disconnect")
     assert client.call("fixture_held", closed=True)
 

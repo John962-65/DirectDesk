@@ -34,7 +34,9 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 「设备」页会在同一窗口打开远控标签。访客可以直接用 ID 请求连接，无需交换配对码。两端都升级后，若已在同一私有网、对端开启受控且存在局域网或 P2P 直连，客户端会在登录前复核 ID 与公钥并切换到私网。已登记的设备可按被控端的信任设置免密登录。在会话中再次输入相同 ID，或点击已切到私网的对应设备卡片，可回到现有标签。
 
-登录时最多用 3 秒尝试私网连接。取消登录或关闭最后一个会话后，后台自动回收这条临时转发，下次连接可复用原端口。
+登录时最多用 3 秒尝试私网连接。若桌面先通过 ID 中继打开，双方都支持会话切换时，DirectDesk 会在后台继续等候已配对设备的直连。它会复核对方身份，测量三次往返延迟，再通过候选线路试传一张当前桌面的关键帧。通过后，原标签页沿用本次登录，自动切到直连并释放原中继。取消登录或关闭最后一个会话后，后台自动回收临时转发，下次连接可复用原端口。
+
+将鼠标悬停在标签页的「中继」徽章上，或打开远控工具栏的「显示质量监测」，可查看试连进度。「等待私网直连」表示当前仍在走 ID 中继。「直连延迟较高」显示三次往返的中位数。「画面传输较慢」表示关键帧及其回执耗时过长。试连失败时，原中继继续传输画面和操作，应用稍后重试。切换成功后显示当前隧道的协议、延迟和丢包。
 
 标签页显示当前路径。私网显示「局域网」「P2P」或「中继」，悬停可查看协议和延迟。原生 ID 连接显示「直连」或「中继」。若私网验证失败、转发不可用、对端版本较旧或已设置强制中继，应用继续使用原生 ID 连接和认证流程。ID 服务无法连接时，可以直接点击已配对的设备卡片。需要限制远控只能走私网时，请使用设备卡片，并在原生安全设置中管理 ID 访问权限。
 
@@ -78,7 +80,9 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Connect by ID.** Copy the remote device's ID from the Devices tab, enter it on your computer and press Enter. The host can approve the request or require a password. Both devices need the same RustDesk ID service. The Home tab also provides ID access and shows the temporary password when enabled. Pairing is optional. The Devices tab opens a session in the same window. When both updated devices share a private network and the host allows incoming control, DirectDesk can switch to a direct LAN or P2P route before login. It checks the same ID and signing key on both connections. Previously pinned controllers may then use trusted access. Entering the same ID or selecting its matched card returns to the open session.
 
-Private setup has a three-second budget. Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
+DirectDesk tries the private path for up to three seconds before login. If the first frame arrives over an ID relay, two compatible peers can still switch to an available paired LAN or P2P path in the same tab. The controller verifies the host again. The host measures three round trips and sends a copy of a fresh keyframe over the candidate path. The relay carries input and video throughout the trial. It closes on a successful switch, preserving the existing login. A slow trial or missing frame keeps the relay active and schedules a retry. Hover over the relay badge to see the trial status. **Show quality monitor** distinguishes the trial latency and video delivery time from the current connection metrics.
+
+Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
 
 **Pair and connect.** On the first device, open the DirectLink pairing page and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control on the destination, then select its card on the controller. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
 

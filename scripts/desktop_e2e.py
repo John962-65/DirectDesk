@@ -21,7 +21,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
-from backend_e2e import Instance, enable_nvidia, release_check, reserve_rustdesk_ports, wait
+from backend_e2e import Instance, enable_nvidia, release_check, reserve_rustdesk_ports, udp_link, wait
 
 HERE = Path(__file__).resolve()
 
@@ -545,17 +545,30 @@ def private(binary, bundle, managed, id_mode):
             assert any(r["bind_addr"]["port"] == 0 and r["bind_addr"] == r["dst_addr"] for r in rules)
             return {r["bind_addr"]["port"] for r in rules if r["dst_addr"]["port"] == 21128}
 
-        if hardware:
-            endpoint = wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))
-            run([bins / "easytier-cli", "-p", rpc, "-i", node_id, "connector", "add", endpoint])
-            wait("UDP P2P before login", lambda: host.udp_p2p(bins))
-        else:
-            tcp = re.search(r'"tcp://0\.0\.0\.0:(\d+)"', profile.read_text())[1]
-            host.cli(bins, "connector", "add", f"tcp://127.0.0.1:{tcp}")
+        late = id_mode in ("late", "slow", "congested", "interrupted")
+        slow = threading.Event()
+        use_udp = hardware or late
+
+        def add_private_path():
+            if use_udp:
+                endpoint = wait("IPv4 UDP listener", lambda: host.udp_endpoint(bins))
+                if id_mode in ("slow", "congested"):
+                    if id_mode == "slow":
+                        slow.set()
+                    delay = 0.060 if id_mode == "slow" else 0.55
+                    endpoint = stack.enter_context(udp_link(endpoint, delay_seconds=lambda: delay if slow.is_set() else 0))
+                run([bins / "easytier-cli", "-p", rpc, "-i", node_id, "connector", "add", endpoint])
+                wait("private UDP path established", lambda: host.udp_p2p(bins))
+            else:
+                tcp = re.search(r'"tcp://0\.0\.0\.0:(\d+)"', profile.read_text())[1]
+                host.cli(bins, "connector", "add", f"tcp://127.0.0.1:{tcp}")
+
         screen.click("设备")
-        expected_carrier = "udp" if hardware else "tcp"
+        expected_carrier = "udp" if use_udp else "tcp"
         path_label = "局域网 · " + expected_carrier.upper()
-        screen.see(path_label)
+        if not late:
+            add_private_path()
+            screen.see(path_label)
         if id_mode in ("paired", "trusted"):
             screen.click("同网设备信任")
             screen.click("查看本机设备公钥")
@@ -588,6 +601,26 @@ def private(binary, bundle, managed, id_mode):
         if id_mode != "trusted":
             password_login()
 
+        def check_pointer():
+            # Only the fixture displays are visible in this network/mount namespace.
+            # Verify two distinct mouse positions, even if the host initially happened
+            # to have the cursor at one of them. Do not log window or pointer data.
+            def remote_x():
+                pos = run(["xdotool", "getmouselocation", "--shell"],
+                          env=dict(os.environ, DISPLAY=remote_display))
+                return int(re.search(rb"^X=(\d+)$", pos, re.M)[1])
+
+            geometry = run(["xdotool", "getwindowgeometry", "--shell", win])
+            width = int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1])
+            height = int(re.search(rb"^HEIGHT=(\d+)$", geometry, re.M)[1])
+            for offset, direction in [(-100, -1), (100, 1)]:
+                def moved():
+                    run(["xdotool", "mousemove", "--window", win,
+                         str(width // 2 + offset), str(height // 2 + 45)])
+                    return direction * (remote_x() - 320) > 20
+
+                screen.wait("pointer input on receiver", moved, timeout=8)
+
         def frame(color):
             if screen.find("Wrong password"):
                 raise RuntimeError("fixture password rejected")
@@ -595,6 +628,62 @@ def private(binary, bundle, managed, id_mode):
             return frame_hits(colors, color) > 250
 
         screen.wait("first remote frame on client", lambda: frame(FRAME_COLORS[0]), timeout=90)
+        if late:
+            assert relay_active() and not desktop_ports()
+            screen.see("中继")
+            screen.see("等待私网直连")
+            if id_mode in ("interrupted", "congested"):
+                display.call("fixture_hold_preview", enabled=True)
+            print("PASS native relay delivered a real frame before UDP was available", flush=True)
+            add_private_path()
+            if slow.is_set():
+                screen.wait("slow UDP candidate opened", desktop_ports, timeout=25)
+                screen.see("直连延迟较高")
+                screen.see("直连试测")
+                screen.wait("rejected UDP forward released", lambda: not desktop_ports(), timeout=20)
+                assert relay_active() and frame(FRAME_COLORS[0])
+                print("PASS slow UDP trial retired while original relay continued", flush=True)
+                slow.clear()
+            if id_mode == "congested":
+                screen.see("验证直连画面")
+                slow.set()
+                display.call("fixture_hold_preview", enabled=False)
+                screen.see("画面传输较慢")
+                screen.see("试帧往返")
+                screen.wait("congested forward released", lambda: not desktop_ports(), timeout=10)
+                assert relay_active() and frame(FRAME_COLORS[0])
+                slow.clear()
+                print("PASS fast echo then delayed video rejected on the live relay", flush=True)
+            if id_mode == "interrupted":
+                screen.see("验证直连画面")
+                assert relay_active() and desktop_ports()
+                run(["xsetroot", "-display", remote_display, "-solid", "#4168e2"])
+                screen.wait("fresh frame during stalled preview", lambda: frame((65, 104, 226)), timeout=10)
+                check_pointer()
+                screen.see("稍后重试直连")
+                assert relay_active() and not screen.find("直连延迟较高")
+                screen.wait("timed-out forward released", lambda: not desktop_ports(), timeout=10)
+                print("PASS missing keyframe keeps new video on relay and releases candidate", flush=True)
+                screen.see("验证直连画面")
+                host.call("set_controlled", enabled=False)
+                display.call("fixture_hold_preview", enabled=False)
+                screen.see("稍后重试直连")
+                screen.wait("revoked forward released", lambda: not desktop_ports(), timeout=10)
+                assert relay_active() and frame((65, 104, 226))
+                print("PASS revocation during preview prevented the switch", flush=True)
+                host.call("set_controlled", enabled=True)
+            started = time.monotonic()
+
+            def promoted():
+                assert not screen.find("Remember password", exact=True), "second login after switch"
+                if not relay_active():
+                    return len(desktop_ports()) == 1
+                run(["xsetroot", "-display", remote_display, "-solid", "#cc269c"])
+                return False
+
+            screen.wait("authenticated live relay to UDP handoff", promoted, timeout=35)
+            assert host.udp_p2p(bins)
+            print(f"PASS relay retired after private UDP keyframe in {time.monotonic() - started:.2f}s", flush=True)
         # A single change during the first keyframe can leave Xvfb idle before
         # capture starts reporting damage. Keep the receiver changing while
         # checking the same second color and coverage on the client.
@@ -619,6 +708,10 @@ def private(binary, bundle, managed, id_mode):
             assert not desktop_ports()
             screen.see("中继")
             print(f"PASS {id_mode} retains signed native relay and password login", flush=True)
+        elif late:
+            assert not relay_active() and len(desktop_ports()) == 1
+            check_pointer()
+            print("PASS video and pointer input on original desktop after relay retirement", flush=True)
         elif id_mode:
             screen.wait("ID relay retired before desktop frames", lambda: not relay_active(), timeout=5)
             print("PASS signed ID relay replaced with authenticated private direct connection", flush=True)
@@ -633,6 +726,8 @@ def private(binary, bundle, managed, id_mode):
                 )
                 assert host.udp_p2p(bins), "UDP P2P route lost during rendering"
                 print("PASS release client displayed UDP P2P frames using", codec, flush=True)
+            if late:
+                assert not any(screen.find(label) for label in ("等待私网直连", "直连延迟较高", "画面传输较慢", "验证直连画面", "稍后重试直连"))
             print("PASS native quality monitor and live DirectLink metrics", flush=True)
         print(
             f"PASS {id_mode or 'card'} authentication and two captured frames in the original window",
@@ -640,7 +735,7 @@ def private(binary, bundle, managed, id_mode):
         )
 
         screen.click("DirectLink", exact=True)
-        if id_mode in ("paired", "trusted"):
+        if id_mode in ("paired", "trusted") or late:
             ports = desktop_ports()
             assert len(ports) == 1
             for reopen in (connect_id, lambda: screen.click("FixtureReceiver")):
@@ -755,13 +850,14 @@ def main():
     p.add_argument("test_binary", type=Path)
     p.add_argument("bundle", type=Path)
     p.add_argument("--isolated", action="store_true")
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--id-mode", choices=["guest", "paired", "trusted", "fallback", "forced"], help="use a signed loopback ID service")
-    mode.add_argument("--nvidia", action="store_true", help="verify rendered H.264/H.265 over UDP P2P on an NVIDIA workstation")
+    p.add_argument("--id-mode", choices=["guest", "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed loopback ID service")
+    p.add_argument("--nvidia", action="store_true", help="verify rendered H.264/H.265 over UDP P2P on an NVIDIA workstation")
     p.add_argument("--service", action="store_true", help="use a service-owned tunnel and an attached desktop")
     args = p.parse_args()
-    if args.service and (args.nvidia or args.id_mode not in (None, "paired", "trusted")):
-        p.error("--service supports standalone attachment or the paired and trusted ID modes")
+    if args.nvidia and args.id_mode not in (None, "late"):
+        p.error("--nvidia supports device card and late ID handoff tests")
+    if args.service and (args.nvidia or args.id_mode not in (None, "paired", "trusted", "late")):
+        p.error("--service supports standalone attachment or the paired, trusted and late ID modes")
     binary, bundle = args.test_binary.resolve(strict=True), args.bundle.resolve(
         strict=True
     )

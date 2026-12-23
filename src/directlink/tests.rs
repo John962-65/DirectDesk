@@ -21,6 +21,18 @@ fn bridge_rejects_unknown_operations_and_untyped_forward_targets() {
     .is_err());
 }
 
+// Hold only the candidate video in the isolated receiver. The original
+// desktop keeps sending inputs, ordinary frames and heartbeat packets.
+#[cfg(target_os = "linux")]
+static HOLD_PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub(super) async fn wait_for_preview() {
+    while HOLD_PREVIEW.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod isolated {
     use super::*;
@@ -450,6 +462,10 @@ mod isolated {
                     .block_on(worker::forward(serde_json::from_value(q["peer"].clone())?))?
                     .port())),
                 Some("fixture_id_service") => id_service(),
+                Some("fixture_hold_preview") => {
+                    HOLD_PREVIEW.store(q["enabled"] == true, std::sync::atomic::Ordering::Relaxed);
+                    Ok(Value::Null)
+                }
                 Some("fixture_password") => {
                     Ok(json!(hbb_common::password_security::temporary_password()))
                 }

@@ -30,3 +30,54 @@ class SessionMetrics extends StatelessWidget {
     );
   }
 }
+
+/// A trial is measured in parallel with the live ID relay. Its RTT is never
+/// displayed as the session's current network delay.
+class RouteTrial {
+  final String label;
+  final String metric;
+  final int? millis;
+
+  const RouteTrial._(this.label, this.metric, this.millis);
+
+  static RouteTrial? fromEvent(Map<String, dynamic>? event) {
+    final status = event?['directdesk_trial'];
+    final label = switch (status) {
+      'waiting' => '等待私网直连',
+      'probing' => '测试直连速度',
+      'verifying' => '验证直连画面',
+      'slow' => '直连延迟较高',
+      'slow_frame' => '画面传输较慢',
+      'retry' => '稍后重试直连',
+      _ => null,
+    };
+    if (label == null) return null;
+    final ms = int.tryParse(event?['directdesk_rtt']?.toString() ?? '');
+    final measured = (status == 'slow' || status == 'slow_frame') &&
+        ms != null &&
+        ms > 0 &&
+        ms <= 5000;
+    return RouteTrial._(
+        label, status == 'slow' ? '直连试测' : '试帧往返', measured ? ms : null);
+  }
+
+  String get summary => millis == null ? label : '$label · $metric $millis ms';
+}
+
+class TrialMetrics extends StatelessWidget {
+  final Map<String, dynamic> event;
+  final Widget Function(String, String) row;
+
+  const TrialMetrics(this.event, this.row, {super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final trial = RouteTrial.fromEvent(event);
+    if (trial == null) return const SizedBox.shrink();
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      row('当前线路', '中继'),
+      row('DirectLink', trial.label),
+      if (trial.millis != null) row(trial.metric, '${trial.millis} ms'),
+    ]);
+  }
+}

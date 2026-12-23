@@ -16,6 +16,7 @@ import 'controller.dart';
 import 'id_connect.dart';
 import 'models.dart';
 import 'page.dart';
+import 'session_metrics.dart';
 
 Widget directLinkScope(Widget child) =>
     ChangeNotifierProvider(create: (_) => DirectLinkController(), child: child);
@@ -155,8 +156,22 @@ Widget directLinkTabLabel(
     final direct = type.direct.value == ConnectionType.strDirect;
     if (alias == null) {
       final path = direct ? '直连' : '中继';
-      return title(badge(
-          path, '原生 ID · $path · $transport · ${secure ? "已加密" : "未加密"}'));
+      final detail = '原生 ID · $path · $transport · ${secure ? "已加密" : "未加密"}';
+      if (direct || !Get.isRegistered<FFI>(tag: key)) {
+        return title(badge(path, detail));
+      }
+      final session = Get.find<FFI>(tag: key);
+      return ListenableBuilder(
+        listenable: session.qualityMonitorModel,
+        builder: (context, _) {
+          final trial = RouteTrial.fromEvent(session.ffiModel.directLinkTrial);
+          return title(badge(
+              path,
+              trial == null
+                  ? detail
+                  : '$detail\nDirectLink · ${trial.summary}'));
+        },
+      );
     }
     return Builder(
         builder: (context) =>
