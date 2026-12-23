@@ -184,7 +184,9 @@ class Screen:
     def timeout_summary(self):
         # Only log recognized UI labels. An arbitrary accessible name can contain an invite or password.
         labels = ("Password required", "Remember password", "Wrong password", "Logging in",
-                  "Connection error", "DirectLink", "Cancel", "OK", "Continue")
+                  "Connection error", "DirectLink", "Cancel", "OK", "Continue",
+                  "等待私网直连", "测试直连速度", "验证直连画面", "直连延迟较高",
+                  "试帧往返", "画面传输较慢", "稍后重试直连", "隧道延迟")
         try:
             tree = []
             for node in islice(self.nodes(), 60):
@@ -638,7 +640,11 @@ def private(binary, bundle, managed, id_mode):
             add_private_path()
             if slow.is_set():
                 screen.wait("slow UDP candidate opened", desktop_ports, timeout=25)
-                screen.see("直连延迟较高")
+                def rejected():
+                    assert relay_active(), "slow candidate displaced the ID relay"
+                    return screen.find("直连延迟较高")
+
+                screen.wait("measured delay rejection with relay intact", rejected, timeout=30)
                 screen.see("直连试测")
                 screen.wait("rejected UDP forward released", lambda: not desktop_ports(), timeout=20)
                 assert relay_active() and frame(FRAME_COLORS[0])

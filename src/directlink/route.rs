@@ -89,7 +89,10 @@ pub(crate) async fn preface(stream: &mut Stream) -> ResultType<Preface> {
     if !channel::on_overlay() {
         return Ok(Preface::Standard);
     }
-    match tokio::time::timeout(Duration::from_millis(150), stream.next()).await {
+    // The private listener can accept locally before the preface crosses
+    // EasyTier. Modern card clients send an empty packet immediately. Only
+    // a legacy client that waits for our challenge uses the entire budget.
+    match tokio::time::timeout(Duration::from_millis(600), stream.next()).await {
         Err(_) => Ok(Preface::Standard),
         Ok(data) => {
             let data = data.context("desktop socket closed")??;

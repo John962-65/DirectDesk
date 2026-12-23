@@ -53,6 +53,35 @@ fn latency_has_a_small_margin_and_a_hard_cap() {
 }
 
 #[test]
+fn isolated_relay_delay_spikes_do_not_trigger_a_bad_switch() {
+    let mut host = Host::default();
+    for ms in [1, 2, 240] {
+        host.heartbeat(ms);
+    }
+    assert_eq!(host.relay_rtt(), 2);
+    assert!(!acceptable(host.relay_rtt(), 120));
+    host.heartbeat(200);
+    assert_eq!(host.relay_rtt(), 200);
+    assert!(acceptable(host.relay_rtt(), 120));
+}
+
+#[tokio::test]
+async fn delayed_preface_still_requests_the_signed_live_handshake() -> ResultType<()> {
+    let (mut client, mut server) = sockets().await?;
+    let send = async {
+        sleep(Duration::from_millis(220)).await;
+        client.send_raw(HELLO.to_vec()).await
+    };
+    let incoming = crate::directlink::channel::scope(false, super::super::preface(&mut server));
+    let ((), mode) = tokio::try_join!(send, incoming)?;
+    assert!(mode == super::super::Preface::Live);
+    client.send_raw(Vec::new()).await?;
+    let empty = crate::directlink::channel::scope(false, super::super::preface(&mut server));
+    assert!(timeout(Duration::from_millis(150), empty).await?? == super::super::Preface::Standard);
+    Ok(())
+}
+
+#[test]
 fn preview_requires_real_encoded_keyframe_bytes() {
     assert!(!is_keyframe(&Message::new()));
     assert!(!is_keyframe(&video(false, b"delta")));
@@ -108,7 +137,7 @@ async fn slow_and_abandoned_offers_never_request_video() -> ResultType<()> {
     let mut host = Host::default();
     assert!(host.prepare(&tag, guard.0 .1.as_bytes(), 20).is_none());
     assert!(matches!(rx.await?, Decision::Slow(125)));
-    assert!(host.0.is_none());
+    assert!(host.pending.is_none());
     let (guard, tag, rx) = register_test_offer(2);
     let ticket = guard.0 .1;
     drop(guard);
@@ -130,7 +159,7 @@ async fn incomplete_expired_or_mismatched_receipts_cannot_switch() -> ResultType
             host.preview(&video(true, b"intra"));
         }
         if case == "expired" {
-            host.0.as_mut().unwrap().expires = Instant::now();
+            host.pending.as_mut().unwrap().expires = Instant::now();
         }
         if case == "closed" {
             drop(trial.ready);
@@ -144,7 +173,7 @@ async fn incomplete_expired_or_mismatched_receipts_cannot_switch() -> ResultType
             trial.receipt
         };
         assert!(host.commit(receipt.as_bytes()).await.is_none(), "{case}");
-        assert!(host.0.is_none());
+        assert!(host.pending.is_none());
     }
     Ok(())
 }
@@ -167,7 +196,7 @@ async fn rejected_commit_drains_queued_video_and_keeps_the_original_transport() 
         let commit = Message::parse_from_bytes(&packet(&mut server).await?)?;
         server.send(video(true, b"queued").as_ref()).await?;
         let outcome = Host::default()
-            .handle(&commit, &Hash::new(), &mut server, 20, 1000)
+            .handle(&commit, &Hash::new(), &mut server, 1000)
             .await;
         assert!(matches!(outcome, Outcome::Declined));
         Ok::<_, hbb_common::anyhow::Error>(())

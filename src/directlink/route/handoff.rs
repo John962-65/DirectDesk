@@ -197,7 +197,10 @@ struct Pending {
 }
 
 #[derive(Default)]
-pub(crate) struct Host(Option<Pending>);
+pub(crate) struct Host {
+    pending: Option<Pending>,
+    relay_samples: [u32; 3],
+}
 
 pub(crate) enum Outcome {
     Ordinary,
@@ -207,15 +210,32 @@ pub(crate) enum Outcome {
 }
 
 impl Host {
+    // Treat both transports symmetrically. One delayed heartbeat while a
+    // frame is being encoded must not make a slower route look attractive.
+    pub(crate) fn heartbeat(&mut self, delay_ms: u32) {
+        self.relay_samples.rotate_left(1);
+        self.relay_samples[2] = delay_ms;
+    }
+
+    fn relay_rtt(&self) -> u32 {
+        let mut samples = self.relay_samples;
+        samples.sort_unstable();
+        samples[1]
+    }
+
     pub(crate) fn expire(&mut self) {
-        if self.0.as_ref().is_some_and(|p| p.expires <= Instant::now()) {
-            self.0 = None;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.expires <= Instant::now())
+        {
+            self.pending = None;
         }
     }
 
     fn prepare(&mut self, tag: &[u8], ticket: &[u8], relay_ms: u32) -> Option<()> {
         self.expire();
-        if self.0.is_some() || tag.len() != HINT_SIZE {
+        if self.pending.is_some() || tag.len() != HINT_SIZE {
             return None;
         }
         let session = Uuid::from_slice(&tag[..16]).ok()?;
@@ -238,7 +258,7 @@ impl Host {
                 ready,
             }))
             .ok()?;
-        self.0 = Some(Pending {
+        self.pending = Some(Pending {
             send: Some(send),
             receipt,
             ready: receive,
@@ -248,13 +268,13 @@ impl Host {
     }
 
     pub(crate) fn preview(&mut self, frame: &Arc<Message>) {
-        let Some(pending) = self.0.as_mut() else {
+        let Some(pending) = self.pending.as_mut() else {
             return;
         };
         if pending.send.is_some() && is_keyframe(frame) {
             if let Some(send) = pending.send.take() {
                 if send.send(frame.clone()).is_err() {
-                    self.0 = None;
+                    self.pending = None;
                 }
             }
         }
@@ -262,7 +282,7 @@ impl Host {
 
     async fn commit(&mut self, receipt: &[u8]) -> Option<Stream> {
         self.expire();
-        let pending = self.0.take()?;
+        let pending = self.pending.take()?;
         if pending.send.is_some() || receipt != pending.receipt.as_bytes() {
             return None;
         }
@@ -274,14 +294,13 @@ impl Host {
         msg: &Message,
         hash: &Hash,
         original: &mut Stream,
-        relay_ms: u32,
         send_timeout: u64,
     ) -> Outcome {
         match &msg.union {
             Some(message::Union::DirectdeskPrepare(ticket)) => {
                 if original.is_secured()
                     && self
-                        .prepare(&hash.directdesk_route, ticket, relay_ms)
+                        .prepare(&hash.directdesk_route, ticket, self.relay_rtt())
                         .is_some()
                 {
                     Outcome::Preview
