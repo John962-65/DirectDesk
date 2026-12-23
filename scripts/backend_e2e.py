@@ -229,8 +229,8 @@ def path_changes(host, client, relay, bins):
             wait("sidecar applied new mode", lambda: node.node()[0] != old)
             wait("runtime online", lambda: node.call("status")["runtime"]["phase"] == "online")
 
-    def fresh_frame(label):
-        result = client.call("fixture_refresh")
+    def fresh_frame(label, *, recovering=False):
+        result = client.call("fixture_refresh", recovering=recovering)
         assert result["probe_to_frame_ms"] >= result["rtt_ms"]
         print("PASS", label, "on original session", result, flush=True)
         return result
@@ -265,7 +265,7 @@ def path_changes(host, client, relay, bins):
         started = time.monotonic()
     # Request a fresh frame immediately on loss. Waiting for both route
     # snapshots before probing hides the actual interruption on the wire.
-    fresh_frame("relay fallback")
+    fresh_frame("relay fallback", recovering=True)
     frame_ms = round((time.monotonic() - started) * 1000)
     expect_route("relay")
     assert client.call("fixture_port", peer=host.uuid) == port

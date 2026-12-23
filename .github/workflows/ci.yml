@@ -217,7 +217,7 @@ jobs:
           python3 ../../scripts/service_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --accounts
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service
-          for mode in guest paired trusted fallback forced late slow congested interrupted; do
+          for mode in guest native paired trusted fallback forced late slow congested interrupted; do
             python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --id-mode "$mode"
           done
           for mode in paired trusted late; do

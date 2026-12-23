@@ -273,8 +273,9 @@ mod isolated {
     }
 
     // Exercise the real signed-ID exchange inside the private desktop fixture.
-    // Offer only a relay so the test can observe the original socket closing.
-    fn id_service() -> ResultType<Value> {
+    // In the native race the relay connects first. Only then release
+    // the other, signed TCP result from the same ID service.
+    fn id_service(race: bool) -> ResultType<Value> {
         use hbb_common::{
             config::Config,
             rendezvous_proto::{IdPk, RelayResponse, RendezvousMessage},
@@ -291,6 +292,9 @@ mod isolated {
         let directory = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let relay = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let endpoint = relay.local_addr()?;
+        let direct = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let direct_port = direct.local_addr()?.port();
+        direct.set_nonblocking(true)?;
         let port = directory.local_addr()?.port();
         directory.set_nonblocking(true)?;
         relay.set_nonblocking(true)?;
@@ -306,23 +310,77 @@ mod isolated {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(serve_ids(directory, relay, reply))
+            runtime.block_on(serve_ids(directory, relay, reply, race.then_some(direct)))
         });
-        Ok(json!({"port":port, "relay":endpoint.port(), "authority":crate::encode64(pk.0)}))
+        Ok(
+            json!({"port":port, "relay":endpoint.port(), "direct": direct_port, "authority":crate::encode64(pk.0)}),
+        )
     }
 
     async fn serve_ids(
         directory: std::net::TcpListener,
         relay: std::net::TcpListener,
         reply: hbb_common::rendezvous_proto::RendezvousMessage,
+        direct: Option<std::net::TcpListener>,
     ) -> ResultType<()> {
         use hbb_common::{
-            rendezvous_proto::{rendezvous_message, RendezvousMessage},
-            Stream,
+            rendezvous_proto::{
+                rendezvous_message, PunchHoleResponse, RendezvousMessage, TestNatResponse,
+            },
+            AddrMangle, Stream,
         };
         let directory = tokio::net::TcpListener::from_std(directory)?;
         let relay = tokio::net::TcpListener::from_std(relay)?;
         let server = crate::server::new();
+        let mut punch = None;
+        let relay_started = Arc::new(tokio::sync::Notify::new());
+        if let Some(direct) = direct {
+            let nat = tokio::net::UdpSocket::bind(directory.local_addr()?).await?;
+            let direct = tokio::net::TcpListener::from_std(direct)?;
+            let mut answer = PunchHoleResponse {
+                socket_addr: AddrMangle::encode(direct.local_addr()?).into(),
+                pk: bytes::Bytes::copy_from_slice(reply.relay_response().pk()),
+                ..Default::default()
+            };
+            answer.set_is_local(true);
+            let mut msg = RendezvousMessage::new();
+            msg.set_punch_hole_response(answer);
+            punch = Some(msg);
+            let display = server.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok((n, addr)) = nat.recv_from(&mut buf).await {
+                    if !matches!(
+                        RendezvousMessage::parse_from_bytes(&buf[..n])
+                            .ok()
+                            .and_then(|m| m.union),
+                        Some(rendezvous_message::Union::TestNatRequest(_))
+                    ) {
+                        continue;
+                    }
+                    let mut reply = RendezvousMessage::new();
+                    reply.set_test_nat_response(TestNatResponse {
+                        port: i32::from(addr.port()),
+                        ..Default::default()
+                    });
+                    if let Ok(data) = reply.write_to_bytes() {
+                        let _ = nat.send_to(&data, addr).await;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                if let Ok((socket, addr)) = direct.accept().await {
+                    let _ = crate::server::create_tcp_connection(
+                        display,
+                        Stream::from(socket, addr),
+                        addr,
+                        true,
+                        Default::default(),
+                    )
+                    .await;
+                }
+            });
+        }
         loop {
             let (accepted, request_id) = tokio::select! {
                 conn = directory.accept() => (conn?, true),
@@ -331,6 +389,8 @@ mod isolated {
             let (socket, addr) = accepted;
             let server = server.clone();
             let reply = reply.clone();
+            let punch = punch.clone();
+            let relay_started = relay_started.clone();
             tokio::spawn(async move {
                 let mut conn = Stream::from(socket, addr);
                 let Some(Ok(bytes)) = conn.next_timeout(5000).await else {
@@ -343,13 +403,28 @@ mod isolated {
                     Some(rendezvous_message::Union::PunchHoleRequest(req))
                         if request_id && req.id == "123456789" =>
                     {
-                        let _ = conn.send(&reply).await;
+                        if let Some(punch) = punch.filter(|_| req.udp_port == 0 && !req.force_relay)
+                        {
+                            if tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                relay_started.notified(),
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                                let _ = conn.send(&punch).await;
+                            }
+                        } else {
+                            let _ = conn.send(&reply).await;
+                        }
                     }
                     Some(rendezvous_message::Union::RequestRelay(req))
                         if !request_id
                             && req.id == "123456789"
                             && req.uuid == reply.relay_response().uuid =>
                     {
+                        relay_started.notify_one();
                         let _ = crate::server::create_tcp_connection(
                             server,
                             conn,
@@ -423,11 +498,14 @@ mod isolated {
                 Some("fixture_refresh") => {
                     let (stream, _) = held.as_mut().context("no established session")?;
                     executor.block_on(async {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(15),
-                            fresh_frame(stream),
-                        )
-                        .await?
+                        // Recovery is measured from the instant UDP is cut.
+                        // Use the native no-data deadline for this probe.
+                        let budget = if q["recovering"] == true {
+                            crate::client::SEC30
+                        } else {
+                            std::time::Duration::from_secs(15)
+                        };
+                        tokio::time::timeout(budget, fresh_frame(stream)).await?
                     })
                 }
                 Some("fixture_held") => {
@@ -461,7 +539,7 @@ mod isolated {
                 Some("fixture_port") => Ok(json!(executor
                     .block_on(worker::forward(serde_json::from_value(q["peer"].clone())?))?
                     .port())),
-                Some("fixture_id_service") => id_service(),
+                Some("fixture_id_service") => id_service(q["race"] == true),
                 Some("fixture_hold_preview") => {
                     HOLD_PREVIEW.store(q["enabled"] == true, std::sync::atomic::Ordering::Relaxed);
                     Ok(Value::Null)

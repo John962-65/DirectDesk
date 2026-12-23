@@ -141,6 +141,45 @@ pub(crate) async fn dispatch<T>(route: Option<&mut Route>, handling: impl Future
     }
 }
 
+// Both native punch attempts run the normal signed ID handshake. The first
+// relay is already usable, so only a direct path proving the same host may
+// displace it. In particular, a legacy plaintext fallback can carry a key
+// from the directory even when the endpoint itself failed authentication.
+type NativeAttempt = (
+    (
+        Stream,
+        bool,
+        Option<Vec<u8>>,
+        Option<KcpStream>,
+        &'static str,
+    ),
+    (i32, String),
+    bool,
+);
+
+pub(crate) async fn prefer_native_direct(
+    first: NativeAttempt,
+    other: impl Future<Output = ResultType<NativeAttempt>>,
+    delay_ms: u64,
+) -> NativeAttempt {
+    let ((relay, false, Some(key), ..), ..) = &first else {
+        return first;
+    };
+    if !relay.is_secured() || key.len() != sign::PUBLICKEYBYTES {
+        return first;
+    }
+    // Bound the extra wait after a relay is ready, including the handshake.
+    let budget = Duration::from_millis(delay_ms.min(400));
+    if let Ok(Ok(candidate)) = tokio::time::timeout(budget, other).await {
+        if let ((direct, true, Some(identity), ..), ..) = &candidate {
+            if direct.is_secured() && identity == key {
+                return candidate;
+            }
+        }
+    }
+    first
+}
+
 pub(crate) async fn retire(stream: &mut Stream, kcp: Option<KcpStream>) {
     stream.close_webrtc();
     if kcp.is_some() {
@@ -237,6 +276,75 @@ mod tests {
     use base::message_proto::{Hash, SignedId};
     use directlink_bridge::{Link, PeerStatus};
     use hbb_common::rendezvous_proto::IdPk;
+
+    async fn attempt(
+        direct: bool,
+        key: &sign::PublicKey,
+        secure: bool,
+    ) -> ResultType<NativeAttempt> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let socket = tokio::net::TcpStream::connect(addr).await?;
+        let mut stream = Stream::from(socket, addr);
+        if secure {
+            stream.set_key(hbb_common::sodiumoxide::crypto::secretbox::gen_key());
+        }
+        let path = if direct { "TCP" } else { "Relay" };
+        Ok((
+            (stream, direct, Some(key.0.to_vec()), None, path),
+            (0, String::new()),
+            direct,
+        ))
+    }
+
+    #[tokio::test]
+    async fn native_direct_wins_in_either_order_without_waiting_on_a_ready_direct() -> ResultType<()>
+    {
+        let key = sign::gen_keypair().0;
+        let direct = attempt(true, &key, true).await?;
+        let result =
+            prefer_native_direct(direct, async { panic!("polled losing relay") }, 400).await;
+        assert!(result.0 .1);
+        let relay = attempt(false, &key, true).await?;
+        let result = prefer_native_direct(relay, attempt(true, &key, true), 400).await;
+        assert!(result.0 .1);
+        assert!(result.2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_relay_survives_wrong_identity_plaintext_and_another_relay() -> ResultType<()> {
+        let key = sign::gen_keypair().0;
+        let other = sign::gen_keypair().0;
+        for candidate in [
+            attempt(true, &other, true).await?,
+            attempt(true, &key, false).await?,
+            attempt(false, &key, true).await?,
+        ] {
+            let mut relay = attempt(false, &key, true).await?;
+            relay.1 .0 = 42;
+            let result = prefer_native_direct(relay, std::future::ready(Ok(candidate)), 400).await;
+            assert!(!result.0 .1);
+            assert_eq!(result.1 .0, 42);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_relay_survives_failed_or_stalled_punch() -> ResultType<()> {
+        let key = sign::gen_keypair().0;
+        let relay = attempt(false, &key, true).await?;
+        let failed = async { hbb_common::anyhow::bail!("punch failed") };
+        assert!(!prefer_native_direct(relay, failed, 400).await.0 .1);
+        let relay = attempt(false, &key, true).await?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            prefer_native_direct(relay, std::future::pending(), 60_000),
+        )
+        .await?;
+        assert!(!result.0 .1);
+        Ok(())
+    }
 
     #[test]
     fn only_one_online_direct_peer_can_match_a_fresh_hint() -> ResultType<()> {

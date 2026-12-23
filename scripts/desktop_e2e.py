@@ -338,7 +338,11 @@ def private(binary, bundle, managed, id_mode):
             # No physical adapter exists in this namespace to generate an ID.
             (defaults.parent / "DirectDesk.toml").write_text('id = "321654987"\n')
         if id_mode:
-            authority = display.call("fixture_id_service")
+            authority = display.call("fixture_id_service", race=id_mode == "native")
+            if id_mode == "native":
+                (client_config / "directdesk/DirectDesk_local.toml").write_text(
+                    '[options]\nenable-udp-punch = "Y"\nenable-tcp-punch = "Y"\nenable-webrtc = "N"\n'
+                )
             (client_config / "directdesk" / "DirectDesk2.toml").write_text(
                 f'[options]\ncustom-rendezvous-server = "127.0.0.1:{authority["port"]}"\n'
                 f'key = "{authority["authority"]}"\n'
@@ -461,14 +465,21 @@ def private(binary, bundle, managed, id_mode):
             run(["xdotool", "sleep", "0.2", "key", "--clearmodifiers", "Return"])
             screen.wait("password dialog closed", lambda: screen.find("Remember password", exact=True) is None, timeout=30)
 
-        if id_mode == "guest":
+        if id_mode in ("guest", "native"):
             connect_id()
             password_login()
             screen.wait("guest desktop", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[0]) > 250, timeout=90)
             assert windows() == [win] and not (root / "client.pid").exists()
-            assert relay_active() and not screen.find("隧道延迟")
-            screen.see("中继")
-            print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
+            assert not screen.find("隧道延迟")
+            if id_mode == "native":
+                assert not relay_active(), "a faster relay displaced the signed direct connection"
+                assert run(["ss", "-Hnt", "state", "established", "sport", "=", f':{authority["direct"]}']).strip()
+                screen.see("直连")
+                print("PASS guest ID, delayed native TCP direct beats a ready relay without an overlay", flush=True)
+            else:
+                assert relay_active()
+                screen.see("中继")
+                print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
             host.exit()
             release_check(hostfd)
             return
@@ -856,7 +867,7 @@ def main():
     p.add_argument("test_binary", type=Path)
     p.add_argument("bundle", type=Path)
     p.add_argument("--isolated", action="store_true")
-    p.add_argument("--id-mode", choices=["guest", "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed loopback ID service")
+    p.add_argument("--id-mode", choices=["guest", "native", "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed loopback ID service")
     p.add_argument("--nvidia", action="store_true", help="verify rendered H.264/H.265 over UDP P2P on an NVIDIA workstation")
     p.add_argument("--service", action="store_true", help="use a service-owned tunnel and an attached desktop")
     args = p.parse_args()

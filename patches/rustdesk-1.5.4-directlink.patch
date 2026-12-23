@@ -242,7 +242,7 @@ index 1b3feb1..ade872e 100644
  User=root
  LimitNOFILE=100000
 diff --git a/src/client.rs b/src/client.rs
-index 1558f4d..7e39736 100644
+index 1558f4d..40ee6c0 100644
 --- a/src/client.rs
 +++ b/src/client.rs
 @@ -437,6 +437,11 @@ impl Client {
@@ -257,7 +257,30 @@ index 1558f4d..7e39736 100644
          if hbb_common::is_ip_str(peer) {
              return Ok((
                  (
-@@ -1671,7 +1676,6 @@ impl Client {
+@@ -593,10 +598,19 @@ impl Client {
+             .await;
+         }
+         let connect_futures = vec![preferred_fut, fallback_fut];
+-        match select_ok(connect_futures).await {
+-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
+-            Err(e) => Err(e),
++        let (first, remaining) = select_ok(connect_futures).await?;
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        if conn_type == ConnType::DEFAULT_CONN {
++            if let Some(other) = remaining.into_iter().next() {
++                return Ok(crate::directlink::route::prefer_native_direct(
++                    first,
++                    other,
++                    Self::relay_fallback_delay_ms(),
++                )
++                .await);
++            }
+         }
++        Ok(first)
+     }
+ 
+     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
+@@ -1671,7 +1685,6 @@ impl Client {
          // Without a trusted identity (absent, or unverifiable under our configured root) no
          // binding is possible at all; WebRTC then proceeds like TCP's non-secure fallback —
          // DTLS-encrypted but reported unsecured. TCP/UDP/relay keep their existing behavior.
@@ -265,7 +288,7 @@ index 1558f4d..7e39736 100644
          let mut sign_pk = None;
          let mut option_pk = None;
          if !signed_id_pk.is_empty() {
-@@ -1699,6 +1703,16 @@ impl Client {
+@@ -1699,6 +1712,16 @@ impl Client {
                  return Ok(option_pk);
              }
          };
@@ -282,7 +305,7 @@ index 1558f4d..7e39736 100644
          match timeout(READ_TIMEOUT, conn.next()).await? {
              Some(res) => {
                  let bytes = res?;
-@@ -1783,7 +1797,7 @@ impl Client {
+@@ -1783,7 +1806,7 @@ impl Client {
                  bail!("Reset by the peer");
              }
          }
@@ -291,7 +314,7 @@ index 1558f4d..7e39736 100644
      }
  
      /// Request a relay connection to the server.
-@@ -3792,6 +3806,8 @@ impl LoginConfigHandler {
+@@ -3792,6 +3815,8 @@ impl LoginConfigHandler {
          } else {
              (my_id, self.id.clone())
          };
@@ -300,7 +323,7 @@ index 1558f4d..7e39736 100644
          let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
          if avatar.is_empty() {
              avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
-@@ -4697,6 +4713,23 @@ pub async fn handle_hash(
+@@ -4697,6 +4722,23 @@ pub async fn handle_hash(
              return false;
          }
      }
