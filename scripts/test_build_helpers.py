@@ -12,7 +12,27 @@ from unittest.mock import patch
 import zipfile
 
 import build_backend
+import package_linux
 import stage_sidecar
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX package modes")
+class LinuxPermissions(unittest.TestCase):
+    def test_private_builder_does_not_block_installed_users_or_chmod_link_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "private"
+            private.touch(mode=0o600)
+            root = Path(tmp) / "payload"
+            assets = root / "data"
+            assets.mkdir(parents=True, mode=0o700)
+            (assets / "blob").touch(mode=0o600)
+            (root / "directdesk").touch(mode=0o700)
+            (root / "link").symlink_to(private)
+            package_linux.package_modes(root)
+            for item in (root, assets, root / "directdesk"):
+                self.assertEqual(item.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((assets / "blob").stat().st_mode & 0o777, 0o644)
+            self.assertEqual(private.stat().st_mode & 0o777, 0o600)
 
 
 class StageSidecarTests(unittest.TestCase):

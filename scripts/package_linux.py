@@ -29,6 +29,16 @@ def install(src, dst, mode=0o644):
     dst.chmod(mode)
 
 
+def package_modes(root):
+    # The staging tree is private and contains only distribution files.
+    # A restrictive builder umask must not leave installed assets owner-only.
+    root.chmod(0o755)
+    for item in root.rglob("*"):
+        if item.is_symlink():
+            continue
+        item.chmod(0o755 if item.is_dir() or item.stat().st_mode & 0o100 else 0o644)
+
+
 def check_desktop(tree, bundle):
     payload = tree / PAYLOAD
     check_payload(payload, "linux-x64")
@@ -56,6 +66,7 @@ def deb(work, tree, tag, out, bundle):
     doc = tree / "usr/share/doc/directdesk"
     doc.mkdir(parents=True)
     (doc / "copyright").symlink_to("../../../lib/directdesk/licenses/THIRD_PARTY_NOTICES.md")
+    package_modes(tree)
     run("dpkg-deb", "--root-owner-group", "--build", tree, out)
     extracted = work / "debian-check"
     run("dpkg-deb", "--extract", out, extracted)
@@ -76,6 +87,7 @@ def appimage(work, app, out, bundle, runtime):
     install(LINUX / "directdesk.desktop", app / "directdesk.desktop")
     install(DESKTOP / "res/128x128@2x.png", app / "directdesk.png")
     (app / ".DirIcon").symlink_to("directdesk.png")
+    package_modes(app)
     squash = work / "filesystem.squashfs"
     run("mksquashfs", app, squash, "-noappend", "-all-root", "-no-progress", "-processors", "2", "-comp", "gzip")
     with out.open("wb") as stream:
@@ -97,6 +109,7 @@ def headless(work, bundle, daemon, out):
     install(ROOT / "upstream/directlink/scripts/install-linux.sh", directory / "install-linux.sh", 0o755)
     install(ROOT / "README.md", directory / "README.md")
     stage_licenses(directory / "licenses")
+    package_modes(directory)
     with tarfile.open(out, "w:gz") as archive:
         archive.add(directory, arcname=directory.name)
     extracted = work / "headless-check"
