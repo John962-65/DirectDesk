@@ -30,9 +30,12 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 ### 通过设备 ID 连接
 
-打开 DirectDesk，复制被控电脑的「本机 ID」。在主控端「设备」页直接输入 ID，或点输入框内的粘贴按钮，再按回车或点「连接」。按被控端的安全设置等待对方确认或输入访问密码。两端需使用同一套 RustDesk ID 服务。有连接记录时，点输入框内的时钟图标，从「最近连接」选择设备即可再次发起连接。「主页」也提供 ID 连接入口，启用临时密码时可在那里查看。
+1. 在被控电脑的「远程控制」首页复制「本机 ID」，把它发给对方。两端需使用同一套 RustDesk ID 服务。
+2. 在主控电脑的「输入对方 ID」中输入或粘贴设备 ID，按回车或点「连接」。被控端按设置点击确认，或由主控端输入访问密码。访客无需先配对。
+3. 如果使用一次性密码，点击眼睛图标即可查看，15 秒后自动遮挡。点击旁边的编辑按钮，或前往「设置 → 安全与访问 → ID 访问与密码」管理验证方式。
+4. 远控会话在同一窗口的新标签页打开。下次可点「最近连接」中的设备，连接前核对名称下的 ID。文件传输、摄像头、终端、TCP 隧道和请求对方确认可从「连接」旁的下拉菜单选择。
 
-「设备」页会在同一窗口打开远控标签。访客可以直接用 ID 请求连接，无需交换配对码。两端都升级后，若已在同一私有网、对端开启受控且存在局域网或 P2P 直连，客户端会在登录前复核 ID 与公钥并切换到私网。已登记的设备可按被控端的信任设置免密登录。在会话中再次输入相同 ID，或点击已切到私网的对应设备卡片，可回到现有标签。
+两端都升级后，若已在同一私有网、对端开启受控且存在局域网或 P2P 直连，客户端会在登录前复核 ID 与公钥并切换到私网。已登记的设备可按被控端的信任设置免密登录。在会话中再次输入相同 ID，或点击已切到私网的对应设备卡片，可回到现有标签。
 
 访客使用 ID 连接时，如果原生 UDP 和 TCP 打洞同时进行，先建立的加密中继会为直连留出最多 400 毫秒。直连只要在这段时间内完成加密握手并证明是同一台设备，就可优先使用。若直连超时或校验失败，继续通过已有中继登录。强制中继设置优先。
 
@@ -44,14 +47,16 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 ### 配对常用设备
 
-1. 打开「DirectLink → 配对与网络」，在第一台设备创建网络。仅局域网模式使用本地发现。社区模式填写运营者开放的共享种子。自建模式填写自己管理的同网中继。
+1. 在第一台设备打开「设置 → 配对与网络」或从首页点「前往配对」，创建网络。仅局域网模式使用本地发现。社区模式填写运营者开放的共享种子。自建模式填写自己管理的同网中继。
 2. 将配对码私下传给第二台设备，在同一页面粘贴加入。二维码会在 60 秒后隐藏，剪贴板仍为原配对码时会在约 30 秒后清除。
-3. 在被控设备上打开「允许被 DirectLink 同网控制」，在主控端点击在线设备卡片。首次连接使用原生 RustDesk 密码或本机确认。关闭受控开关会拒绝新连接，「强制断开」可终止已有会话。
-4. 在「网络诊断」查看网关、Wi-Fi、代理、中继与隧道状态并导出脱敏报告。「退出并切换网络」会删除当前 DirectLink 配置和对应凭据。
+3. 在被控设备的「设置 → 安全与访问」中打开「允许被 DirectLink 同网控制」。在主控端的「远程控制」或「我的设备」中点击设备卡片。首次连接使用原生 RustDesk 密码或本机确认。关闭受控开关会拒绝新连接，「强制断开」可终止已有会话。
+4. 在「设置 → 网络诊断」查看网关、Wi-Fi、代理、中继与隧道状态并导出脱敏报告。「退出并切换网络」会删除当前 DirectLink 配置和对应凭据。
+
+首页最多展示四台已配对设备，优先显示可连接的设备。「我的设备」提供完整列表和通讯录。右键点击卡片或点「⋯」可以启动 SSH、编辑该设备的 SSH 用户名或让在线助手代发唤醒包。免密授权需在被控端的「设置 → 安全与访问 → 同网设备信任」中单独启用并核对设备公钥。
 
 设备卡片和远程桌面工具栏的「显示质量监测」会显示当前链路。直连时，徽章中的 UDP 或 TCP 表示 EasyTier 选中的底层连接。中继时，延迟为路由估算，缺少端到端丢包数据时显示「—」。质量监测还显示会话帧率、目标码率和协商的编码格式。操作响应还受采集、编解码和显示影响。
 
-如果设备显示「等待直连」，说明已发现对端，当前模式只允许直连。打洞成功后即可打开桌面和 SSH。若两端无法直连且有可用的同网中继，可分别在「代理与加速 → 本机信令模式」选择「自建 / 自营中继」并填写地址。应用更改会重启本机隧道并断开现有会话，配对与信任设置会保留。后续邀请请重新复制配对码。
+如果设备显示「等待直连」，说明已发现对端，当前模式只允许直连。打洞成功后即可打开桌面和 SSH。若两端无法直连且有可用的同网中继，可分别在「设置 → 代理与加速 → 本机信令模式」选择「自建 / 自营中继」并填写地址。应用更改会重启本机隧道并断开现有会话，配对与信任设置会保留。后续邀请请重新复制配对码。
 
 | 连接模式 | 信令与数据路径 |
 | --- | --- |
@@ -69,7 +74,7 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 目标电脑需接通电源，固件和有线网卡应支持并开启 Wake-on-LAN。先核对目标有线网卡的 MAC 地址。
 
-- **同一局域网**。打开桌面端「设备 → 远程开机 → 唤醒本地局域网电脑」，输入目标 MAC 并发送。无需先配对。
+- **同一局域网**。打开桌面端「我的设备 → 远程开机 → 唤醒本地局域网电脑」，输入目标 MAC 并发送。无需先配对。
 - **跨网**。目标电脑所在局域网需有一台在线的 DirectDesk 桌面端作为助手。将发起电脑与助手配对。在发起电脑的信任面板复制本机设备公钥。在助手的「远程开机」中，找到发起电脑，点「允许它请求本机代发」，核对公钥并登记目标 MAC。之后从发起电脑选择助手，点「通过此助手唤醒」。助手可随时「撤销代发」。
 
 「已发送唤醒包」表示已发出广播。等目标电脑和远控服务上线再输入 ID 连接。每个助手为每台发起设备登记一个固定目标。唤醒和登录分别授权，免密控制可以保持关闭。
@@ -80,7 +85,7 @@ ARM64 测试包使用独立应用标识 `org.directdesk.client`。核对摘要�
 
 ### 校园网直连
 
-两台设备位于同一校园网、分别接入不同路由器时，在两端新版桌面客户端打开「代理与加速 → 校内 UPnP 加速」。路由器需要支持 UPnP IGD 且允许限时租约。每端从 41112–41127 选择一个空闲端口，映射 EasyTier 的 TCP 和 UDP 加密入口。旧 EasyTier 可继续使用 11010。两端通过已连通的私网交换经过认证的映射地址。设备卡显示「P2P 直连」时，远控流量走设备间链路。路由器显示「已映射」仅表示已取得本端租约。
+两台设备位于同一校园网、分别接入不同路由器时，在两端新版桌面客户端打开「设置 → 代理与加速 → 校内 UPnP 加速」。路由器需要支持 UPnP IGD 且允许限时租约。每端从 41112–41127 选择一个空闲端口，映射 EasyTier 的 TCP 和 UDP 加密入口。旧 EasyTier 可继续使用 11010。两端通过已连通的私网交换经过认证的映射地址。设备卡显示「P2P 直连」时，远控流量走设备间链路。路由器显示「已映射」仅表示已取得本端租约。
 
 自建模式可以先通过中继交换信息，再自动切到直连。社区仅直连模式需要先有可用的数据路径才能交换校内地址。Linux x64 开启「绑定出站网卡」后，IPv4 UDP 的 STUN 与打洞会优先使用活动物理出口。校园网隔离或出口防火墙可能阻止直连。
 
@@ -101,13 +106,17 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Video.** Balanced and high-quality direct sessions can negotiate up to 60 FPS. A blocked writer first cuts bitrate on an adjustable encoder, then limits FPS if necessary. Live preview discards stale prediction chains and requests a keyframe. Linux sessions with a single texture consumer recycle decoded pixel buffers and keep only the newest frame waiting for display. Use **Show quality monitor** to check the negotiated format and delivered frame rate.
 
-**Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, expand **远程开机** in Devices and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **允许它请求本机代发**. Verify its device public key from its trust panel and register one fixed target MAC. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
+**Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **允许它请求本机代发**. Verify its device public key from its trust panel and register one fixed target MAC. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
 
 **Android preview.** Install the verified ARM64 test APK and enter, paste or select a recent computer ID. Complete the host's normal approval or password challenge. Both devices must use the same ID server. This preview covers outgoing ID sessions, video and touch input. Pairing and wake helpers use the desktop application. An APK signed by another key requires removing the test build with the same application ID first.
 
 **Campus connections.** In the desktop application, enable campus UPnP on both upgraded devices behind separate routers. Each IGD must allow temporary mappings. DirectDesk chooses one available TCP and UDP port in 41112–41127 for EasyTier. It exchanges signed endpoint information over the existing overlay. A self-hosted relay can bootstrap this exchange. Community P2P-only mode requires an existing direct path. Check the selected path on the peer card. A local lease alone cannot guarantee peer reachability. On Linux x64 the outbound device setting also applies to IPv4 UDP STUN and hole punching.
 
-**Connect by ID.** Copy the remote device's ID from the Devices tab, enter it on your computer and press Enter. The host can approve the request or require a password. Both devices need the same RustDesk ID service. Use the history icon inside the ID field to reopen a recent device. The Home tab also provides ID access and shows the temporary password when enabled. Pairing is optional. The Devices tab opens a session in the same window. When both updated devices share a private network and the host allows incoming control, DirectDesk can switch to a direct LAN or P2P route before login. It checks the same ID and signing key on both connections. Previously pinned controllers may then use trusted access. Entering the same ID or selecting its matched card returns to the open session.
+**Connect by ID.** Copy the host ID on **远程控制** (Remote control). Enter or paste it in the same view on the controller and press Enter. Both computers must use the same RustDesk ID service. The host can approve the request or require a password. Pairing is optional. The eye icon reveals the one-time password for 15 seconds. The edit icon opens the native approval and password settings.
+
+Sessions open as tabs in the same window. Select **最近连接** (Recent connections) to reconnect, checking the ID below the device name. The menu beside **连接** (Connect) offers file transfer, camera, terminal, TCP tunneling and approval requests.
+
+When both updated devices share a private network and the host allows incoming control, DirectDesk can switch to a direct LAN or P2P route before login. It checks the same ID and signing key on both connections. Previously pinned controllers may then use trusted access. Entering the same ID or selecting its matched card returns to the open session.
 
 **Guest connections.** When native UDP and TCP attempts run together, an encrypted relay that finishes first allows up to 400 ms for the other attempt to establish a direct connection to the same verified host. If it fails or takes longer, login proceeds on the ready relay. Forced relay takes precedence.
 
@@ -115,7 +124,7 @@ DirectDesk tries the private path for up to three seconds before login. If the f
 
 Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
 
-**Pair and connect.** On the first device, open the DirectLink pairing page and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control on the destination, then select its card on the controller. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
+**Pair and connect.** On the first device, open **设置 → 配对与网络** (Settings → Pairing and network) and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control under **设置 → 安全与访问** (Settings → Security and access) on the destination, then select its card on the controller. Home shows up to four paired devices with reachable peers first. Open **我的设备** (My devices) for the full list and contacts. Right-click a device or use its menu for SSH, the saved SSH username and wake requests. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
 
 The device card and **Show quality monitor** display the selected EasyTier carrier on direct paths. Relayed latency is a routing estimate. A dash indicates unavailable measurements, including end-to-end relay loss. The monitor also shows FPS, target bitrate and the codec negotiated by both endpoints.
 
@@ -123,4 +132,4 @@ The device card and **Show quality monitor** display the selected EasyTier carri
 
 ## Source and releases
 
-The source button in the DirectLink sidebar opens the release build's Git revision. Clone that revision recursively to obtain the RustDesk and DirectLink sources and apply the checked-in overlays. Rust 1.89.0 and the Cargo lockfile are shared across the desktop targets. The native jobs generate FRB with Flutter 3.22.3 and build the desktop bundle with Flutter 3.24.5. [Build and release steps](docs/releasing.md) · [Integration decisions](docs/ADR-003-directdesk-m2-embedded-runtime.md) · [Project plan](docs/directdesk_route1_plan.md) · [AGPL-3.0](LICENSE)
+The **项目源码** button in **设置** (Settings) opens the release build's Git revision. Clone that revision recursively to obtain the RustDesk and DirectLink sources and apply the checked-in overlays. Rust 1.89.0 and the Cargo lockfile are shared across the desktop targets. The native jobs generate FRB with Flutter 3.22.3 and build the desktop bundle with Flutter 3.24.5. [Build and release steps](docs/releasing.md) · [Integration decisions](docs/ADR-003-directdesk-m2-embedded-runtime.md) · [Project plan](docs/directdesk_route1_plan.md) · [AGPL-3.0](LICENSE)

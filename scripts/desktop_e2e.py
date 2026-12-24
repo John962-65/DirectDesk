@@ -186,7 +186,9 @@ class Screen:
     def timeout_summary(self):
         # Only log recognized UI labels. An arbitrary accessible name can contain an invite or password.
         labels = ("Password required", "Remember password", "Wrong password", "Logging in",
-                  "Connection error", "DirectLink", "Cancel", "OK", "Continue",
+                  "Connection error", "Home", "Cancel", "OK", "Continue",
+                  "远程控制", "我的设备", "连接设置", "输入对方 ID", "设置", "前往配对",
+                  "已配对设备", "安全与访问", "复制本机 ID", "最近连接",
                   "等待私网直连", "测试直连速度", "验证直连画面", "直连延迟较高",
                   "试帧往返", "画面传输较慢", "稍后重试直连", "隧道延迟")
         try:
@@ -427,9 +429,14 @@ def private(binary, bundle, managed, id_mode, outage, video):
         run(
             ["xdotool", "windowsize", win, "1100", "800", "windowmove", win, "10", "10"]
         )
-        screen.see("尚未加入私有网络")
+        screen.see("前往配对")
         check_activation_bus(client)
         screen.see("输入对方 ID")
+        assert sum("输入对方 ID" in (node.name or "") for node in screen.nodes()) == 1
+        assert screen.find("DirectLink", exact=True) is None
+        assert screen.find("代理与加速") is None
+        assert not any("directlink-" in (node.name or "").lower() for node in screen.nodes())
+        print("PASS single home, one ID field and no internal targets", flush=True)
         if not managed:
             # SelectableText exposes the number through AT-SPI Text, not its name.
             def displays_fixture_id():
@@ -487,7 +494,15 @@ def private(binary, bundle, managed, id_mode, outage, video):
 
         if id_mode in ("guest", "native"):
             if id_mode == "native":
-                screen.click("最近连接")
+                screen.see("最近连接")
+                screen.see("test")
+                screen.click("显示一次性密码")
+                screen.see("隐藏一次性密码")
+                screen.click("ID 访问与密码")
+                screen.click("Home", exact=True)
+                screen.see("显示一次性密码")
+                assert screen.find("隐藏一次性密码") is None
+                print("PASS native security settings tab hides the one-time password", flush=True)
                 screen.click("123 456 789")
                 print("PASS recent device selected without retyping its ID", flush=True)
             else:
@@ -541,8 +556,9 @@ def private(binary, bundle, managed, id_mode, outage, video):
             # Reopening the real Flutter runner must attach to the same profile and child.
             client = background(stack, [app / "rustdesk"], env)
             screen = Screen(client)
-            screen.see("后台服务托管")
+            screen.see("私有网在线")
             check_activation_bus(client)
+            screen.click("设置", exact=True)
             screen.click("配对与网络")
             screen.see("退出并切换网络")
             assert int(pidfile.read_text()) == pid
@@ -611,7 +627,7 @@ def private(binary, bundle, managed, id_mode, outage, video):
                 tcp = re.search(r'"tcp://0\.0\.0\.0:(\d+)"', profile.read_text())[1]
                 host.cli(bins, "connector", "add", f"tcp://127.0.0.1:{tcp}")
 
-        screen.click("设备")
+        screen.click("远程控制", exact=True)
         expected_carrier = "udp" if use_udp else "tcp"
         path_label = "局域网 · " + expected_carrier.upper()
         if not late:
@@ -622,9 +638,12 @@ def private(binary, bundle, managed, id_mode, outage, video):
             add_private_path()
             screen.see(path_label)
         if id_mode in ("paired", "trusted"):
+            screen.click("设置", exact=True)
+            screen.click("安全与访问")
             screen.click("同网设备信任")
             screen.click("查看本机设备公钥")
             screen.click("复制公钥")
+            screen.click("远程控制", exact=True)
             key = clipboard().strip().decode()
             assert re.fullmatch(r"[A-Za-z0-9_-]{43}", key)
             host.call("set_trust_mode", enabled=True)
@@ -811,7 +830,7 @@ def private(binary, bundle, managed, id_mode, outage, video):
             flush=True,
         )
 
-        screen.click("DirectLink", exact=True)
+        screen.click("Home", exact=True)
         if id_mode in ("paired", "trusted") or late:
             ports = desktop_ports()
             assert len(ports) == 1
@@ -820,7 +839,7 @@ def private(binary, bundle, managed, id_mode, outage, video):
                 screen.wait("same desktop from ID or card", lambda: frame(FRAME_COLORS[1]), timeout=15)
                 assert not screen.find("Insecure connection") and windows() == [win]
                 assert not relay_active() and desktop_ports() == ports
-                screen.click("DirectLink", exact=True)
+                screen.click("Home", exact=True)
             print("PASS repeated ID and card share one private desktop and stable forward", flush=True)
         if managed:
             assert agent.poll() is None and service.poll() is None
@@ -842,11 +861,13 @@ def private(binary, bundle, managed, id_mode, outage, video):
             release_check(hostfd)
             print("PASS signed ID across two service owners, GUI exit releases the desktop forward and keeps the tunnel", flush=True)
             return
+        screen.click("设置", exact=True)
         screen.click("代理与加速")
         screen.see("控制器 · HTTP")
         screen.click("本机信令模式")
         screen.see("应用并重启隧道")
         screen.click("取消", exact=True)
+        screen.click("返回设置")
         screen.click("网络诊断")
         screen.click("开始体检")
         screen.see("代理节点命中 · 1")
@@ -892,6 +913,7 @@ def private(binary, bundle, managed, id_mode, outage, video):
             "PASS controller and four layers, both redacted exports and clipboard expiry",
             flush=True,
         )
+        screen.click("返回设置")
         screen.click("配对与网络")
         screen.click("退出并切换网络")
         screen.click("退出并切换", exact=True)

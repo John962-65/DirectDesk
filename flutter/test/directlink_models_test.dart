@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
 import 'package:flutter_hbb/directlink/wake_panel.dart';
 import 'package:flutter_hbb/directlink/backend.dart';
 import 'package:flutter_hbb/directlink/controller.dart';
@@ -200,7 +201,216 @@ class EventBackend extends FakeBackend {
   }
 }
 
+Future<void> tapText(WidgetTester tester, String text) async {
+  final item = find.text(text).first;
+  await tester.ensureVisible(item);
+  await tester.tap(item);
+  await tester.pumpAndSettle();
+}
+
+Future<void> openAccess(WidgetTester tester) async {
+  await tapText(tester, '设置');
+  await tapText(tester, '安全与访问');
+}
+
+Future<void> expectSshEnabled(WidgetTester tester, bool enabled) async {
+  await tester.tap(find.byTooltip('设备操作'));
+  await tester.pumpAndSettle();
+  final ssh = find.ancestor(
+      of: find.text('打开 SSH'),
+      matching: find.byWidgetPredicate((widget) => widget is PopupMenuItem));
+  expect(tester.widget<PopupMenuItem>(ssh).enabled, enabled);
+  await tester.tapAt(const Offset(20, 20));
+  await tester.pumpAndSettle();
+}
+
 void main() {
+  testWidgets('desktop password hides on rotation, timeout, and refresh',
+      (tester) async {
+    var refreshes = 0;
+    Future<void> show(String value) => tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: TemporaryAccess(
+                password: value,
+                onRefresh: () {
+                  refreshes++;
+                }))));
+    await show('fixture-a');
+    expect(find.text('fixture-a'), findsNothing);
+    await tester.tap(find.byTooltip('显示一次性密码'));
+    await tester.pump();
+    expect(find.text('fixture-a'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 15));
+    expect(find.text('fixture-a'), findsNothing);
+    await tester.tap(find.byTooltip('显示一次性密码'));
+    await tester.pump();
+    await show('fixture-b');
+    expect(find.text('fixture-b'), findsNothing);
+    await tester.tap(find.byTooltip('显示一次性密码'));
+    await tester.pump();
+    await tester.tap(find.byTooltip('刷新一次性密码'));
+    await tester.pump();
+    expect(find.text('fixture-b'), findsNothing);
+    expect(refreshes, 1);
+  });
+
+  testWidgets(
+      'one compact connection page, device library and protected access',
+      (tester) async {
+    final api = FakeBackend()..paired = true;
+    final controller = DirectLinkController(api: api);
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(540, 540));
+    var opened = '';
+    await tester.pumpWidget(MaterialApp(
+        theme: ThemeData.dark(),
+        home: DirectLinkPage(
+          controller: controller,
+          idConnect: IdConnect(
+              localId: '321654987',
+              ready: true,
+              access: TemporaryAccess(password: 'fixture-a', onRefresh: () {}),
+              onConnect: (id) async => opened = id),
+          contacts: const Text('Peer directory'),
+          openSession: (alias, _) => opened = alias,
+          onLeave: () {},
+        )));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsOneWidget);
+    expect(find.text('代理与加速'), findsNothing);
+    expect(find.text('允许被 DirectLink 同网控制'), findsNothing);
+    expect(find.text('fixture-a'), findsNothing);
+    await tapText(tester, '我的设备');
+    expect(find.byType(TextField), findsNothing);
+    await tapText(tester, 'Fixture peer');
+    expect(opened, 'directlink-device');
+    await tapText(tester, '通讯录');
+    expect(find.text('Peer directory'), findsOneWidget);
+    await tapText(tester, '返回我的设备');
+    await tapText(tester, '远程开机');
+    expect(find.text('唤醒本地局域网电脑'), findsOneWidget);
+    await tapText(tester, '远程控制');
+    expect(find.byType(TextField), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '123456789');
+    await tapText(tester, '连接');
+    expect(opened, '123456789');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets('desktop temporary access is hidden on blur or navigation',
+      (tester) async {
+    final controller = DirectLinkController(api: FakeBackend());
+    await tester.pumpWidget(MaterialApp(
+      home: DirectLinkPage(
+        controller: controller,
+        idConnect: IdConnect(
+          localId: '123456789',
+          ready: true,
+          access: TemporaryAccess(password: 'fixture-a', onRefresh: () {}),
+          onConnect: (_) async {},
+        ),
+        openSession: (_, __) {},
+        onLeave: () {},
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('显示一次性密码'));
+    await tester.pumpAndSettle();
+    expect(find.text('fixture-a'), findsOneWidget);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(find.text('fixture-a'), findsNothing);
+    await tester.tap(find.byTooltip('显示一次性密码'));
+    await tester.pumpAndSettle();
+    await tapText(tester, '设置');
+    await tapText(tester, '远程控制');
+    expect(find.text('fixture-a'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets('other session types use the same guarded target field',
+      (tester) async {
+    final submitted = <(String, ConnectionAction)>[];
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: IdConnect(
+          localId: '123456789',
+          ready: true,
+          onConnect: (_) async => fail('unexpected normal session'),
+          onAction: (id, action) async => submitted.add((id, action)),
+        ),
+      ),
+    ));
+    for (final (target, action) in [
+      ('123456789', '传输文件'),
+      ('directlink-fixture', '请求对方确认'),
+      ('987 654 321', '请求对方确认'),
+      ('Test-PC', '传输文件'),
+    ]) {
+      await tester.enterText(find.byType(TextField), target);
+      await tester.tap(find.byTooltip('更多连接方式'));
+      await tester.pumpAndSettle();
+      await tapText(tester, action);
+    }
+    expect(submitted, [
+      ('987654321', ConnectionAction.approve),
+      ('Test-PC', ConnectionAction.files),
+    ]);
+  });
+
+  test('recent names never expose private routing keys or substitute for IDs',
+      () {
+    expect(
+        recentDeviceName('123456', ' Workstation ', 'fixture'), 'Workstation');
+    expect(recentDeviceName('123456', '123 456', 'fixture'), 'fixture');
+    expect(recentDeviceName('123456', 'directlink-device', '...'), isNull);
+    expect(recentDeviceName('123456', 'user@pc', 'fixture\nlabel'), isNull);
+    expect(recentDeviceName('123456', '::1', '192.0.2.1'), isNull);
+    expect(recentDeviceName('123456', 'a\u202ehost', ''), isNull);
+  });
+
+  test('home shows available paths first without shuffling by latency', () {
+    final controller = DirectLinkController(api: FakeBackend());
+    addTearDown(controller.dispose);
+    controller.devices = [
+      for (final (index, path)
+          in ['pending', 'relay', 'p2p', 'lan', 'lan'].indexed)
+        DirectLinkDevice.fromJson(
+            {'id': 'peer$index', 'name': 'same', 'link': path}),
+    ];
+    expect(controller.homeDevices.map((d) => d.id),
+        ['peer1', 'peer2', 'peer3', 'peer4']);
+    expect(controller.devices.first.id, 'peer0');
+  });
+
+  testWidgets('navigation during an older refresh loads only the final panel',
+      (tester) async {
+    final api = EventBackend()..paired = true;
+    final controller = DirectLinkController(api: api);
+    addTearDown(api.stream.close);
+    final reply = Completer<List<Json>>();
+    api.deferred = reply;
+    controller.initialize();
+    await tester.pump();
+    expect(api.reads, 1);
+    controller.select(DirectLinkSection.access);
+    controller.select(DirectLinkSection.settings);
+    controller.select(DirectLinkSection.acceleration);
+    reply.complete([
+      {'id': 'old', 'name': 'Old entry', 'link': 'lan'}
+    ]);
+    await tester.pump();
+    expect(controller.devices, isEmpty);
+    expect(controller.trustLoaded, isFalse);
+    expect(controller.acceleration?.mode, 'lan');
+    expect(controller.parent, DirectLinkSection.settings);
+    controller.dispose();
+  });
+
   testWidgets('mobile paste validates IDs without initiating a session',
       (tester) async {
     tester.view.physicalSize = const Size(320, 640);
@@ -305,6 +515,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('321 654 987'), findsOneWidget);
     expect(find.text('前往配对'), findsOneWidget);
+    expect(find.text('尚未加入私有网络'), findsNothing);
+    await tapText(tester, '前往配对');
+    await tapText(tester, '返回远程控制');
+    await tapText(tester, '远程开机');
+    await tapText(tester, '返回远程控制');
     expect(find.byType(Switch), findsNothing);
     final field = find.byType(TextField);
     await tester.enterText(field, '321654987');
@@ -376,7 +591,7 @@ void main() {
           child: IdConnect(localId: local, ready: false, onConnect: open),
         )));
     await tester.pumpWidget(card('654321', null));
-    expect(find.text('本机 ID 服务未就绪'), findsOneWidget);
+    expect(find.text('服务未就绪'), findsOneWidget);
     expect(find.byType(TextField), findsNothing);
     final opened = <String>[];
     await tester.pumpWidget(card(null, (id) async {
@@ -405,9 +620,7 @@ void main() {
         home: DirectLinkPage(
             controller: controller, openSession: (_, __) {}, onLeave: () {})));
     await tester.pumpAndSettle();
-    IconButton ssh() => tester
-        .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.terminal));
-    expect(ssh().onPressed, isNull);
+    await expectSshEnabled(tester, false);
     expect(api.reads, 1);
     var updates = 0;
     controller.sessionPeers.addListener(() => updates++);
@@ -415,13 +628,13 @@ void main() {
     await tester.pump();
     expect(find.text('P2P 直连 · UDP'), findsOneWidget);
     expect(find.textContaining('17.5 ms'), findsOneWidget);
-    expect(ssh().onPressed, isNotNull);
+    await expectSshEnabled(tester, true);
     await api.send('p2p');
     await tester.pump(const Duration(seconds: 4));
     expect(updates, 1);
     await api.send('pending');
     await tester.pump();
-    expect(ssh().onPressed, isNull);
+    await expectSshEnabled(tester, false);
     expect(controller.sessionPeers.value['directlink-device']!.usable, isFalse);
     await api.send(null);
     await tester.pumpAndSettle();
@@ -600,11 +813,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('等待直连'), findsOneWidget);
     expect(find.textContaining('仅允许直连'), findsOneWidget);
-    expect(
-        tester
-            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.terminal))
-            .onPressed,
-        isNull);
+    await expectSshEnabled(tester, false);
     await tester.tap(find.text('Fixture peer'));
     await tester.pumpAndSettle();
     expect(opened, isNull);
@@ -612,11 +821,7 @@ void main() {
     await controller.refresh();
     await tester.pumpAndSettle();
     expect(find.text('P2P 直连 · UDP'), findsOneWidget);
-    expect(
-        tester
-            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.terminal))
-            .onPressed,
-        isNotNull);
+    await expectSshEnabled(tester, true);
     await tester.tap(find.text('Fixture peer'));
     await tester.pumpAndSettle();
     expect(opened, 'directlink-device');
@@ -639,6 +844,7 @@ void main() {
       onLeave: () {},
     )));
     await tester.pumpAndSettle();
+    await tapText(tester, '设置');
     await tester.tap(find.text('代理与加速'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('本机信令模式'));
@@ -747,6 +953,7 @@ void main() {
     await tester.tap(find.text('Fixture peer'));
     await tester.pumpAndSettle();
     expect(opened, 'directlink-device');
+    await tapText(tester, '设置');
     await tester.tap(find.text('代理与加速'));
     await tester.pumpAndSettle();
     expect(find.text('控制器 · pipe'), findsOneWidget);
@@ -762,7 +969,8 @@ void main() {
     expect(api.options['upnp'], isTrue);
     expect(find.textContaining('端口 41121'), findsOneWidget);
     expect(find.textContaining('地址交换 · 已核实'), findsOneWidget);
-    await tester.tap(find.text('网络诊断').first);
+    await tapText(tester, '返回设置');
+    await tapText(tester, '网络诊断');
     await tester.pumpAndSettle();
     await tester.tap(find.text('开始体检'));
     await tester.pumpAndSettle();
@@ -782,6 +990,8 @@ void main() {
         home: DirectLinkPage(
             controller: c, openSession: (_, __) {}, onLeave: () {})));
     await tester.pumpAndSettle();
+    expect(find.byType(Switch), findsNothing);
+    await openAccess(tester);
     expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
     await tester.tap(find.byType(Switch));
     await tester.pumpAndSettle();
@@ -797,13 +1007,18 @@ void main() {
     await tester.tap(find.text('重启隧道'));
     await tester.pumpAndSettle();
     expect(api.calls, contains('force'));
-    await tester.tap(find.byTooltip('编辑 SSH 用户名'));
+    await tapText(tester, '远程控制');
+    await tester.tap(find.byTooltip('设备操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑 SSH 用户名'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextFormField), 'fixture');
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(api.usernames, {'device': 'fixture'});
-    await tester.tap(find.byTooltip('打开 SSH'));
+    await tester.tap(find.text('Fixture peer'), buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('打开 SSH'));
     await tester.pumpAndSettle();
     expect(api.calls, contains('ssh-device'));
     await tester.pumpWidget(const SizedBox());
@@ -818,6 +1033,7 @@ void main() {
         home: DirectLinkPage(
             controller: c, openSession: (_, __) {}, onLeave: () {})));
     await tester.pumpAndSettle();
+    await openAccess(tester);
     await tester.ensureVisible(find.text('同网设备信任'));
     await tester.tap(find.text('同网设备信任'));
     await tester.pumpAndSettle();

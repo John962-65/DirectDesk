@@ -1,4 +1,19 @@
-enum DirectLinkSection { devices, pairing, acceleration, diagnostics }
+enum DirectLinkSection {
+  devices,
+  library,
+  contacts,
+  settings,
+  access,
+  pairing,
+  acceleration,
+  diagnostics,
+  wake;
+
+  bool get needsPeers => switch (this) {
+        devices || library || access || wake => true,
+        _ => false,
+      };
+}
 
 typedef Json = Map<String, dynamic>;
 

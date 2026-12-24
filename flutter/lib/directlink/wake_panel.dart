@@ -5,7 +5,28 @@ import 'models.dart';
 
 class WakePanel extends StatelessWidget {
   final DirectLinkController controller;
-  const WakePanel({super.key, required this.controller});
+  final bool expanded;
+  const WakePanel({super.key, required this.controller, this.expanded = false});
+
+  static Future<void> via(BuildContext context, DirectLinkController controller,
+      DirectLinkDevice device) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text('通过 ${device.name} 唤醒？'),
+        content: const Text('助手将向预先登记的目标网卡发送唤醒包。'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('发送唤醒包')),
+        ],
+      ),
+    );
+    if (ok != true || !context.mounted) return;
+    await _send(context, controller, () => controller.api.wakeVia(device.id));
+  }
 
   Future<void> _configure(BuildContext context,
       [DirectLinkDevice? device]) async {
@@ -20,11 +41,13 @@ class WakePanel extends StatelessWidget {
         failure: '登记失败，请检查公钥和目标网卡地址。',
       );
     } else {
-      await _send(context, () => controller.api.wakeLocal(result.$1));
+      await _send(
+          context, controller, () => controller.api.wakeLocal(result.$1));
     }
   }
 
-  Future<void> _send(BuildContext context, Future<void> Function() send) async {
+  static Future<void> _send(BuildContext context,
+      DirectLinkController controller, Future<void> Function() send) async {
     final ok = await controller.run(send, failure: '唤醒包发送失败，请检查局域网、授权或稍后重试。');
     if (!context.mounted || !ok) return;
     ScaffoldMessenger.of(context)
@@ -39,6 +62,7 @@ class WakePanel extends StatelessWidget {
     final names = {for (final d in c.devices) d.id: d.name};
     return Card(
       child: ExpansionTile(
+        initiallyExpanded: expanded,
         leading: const Icon(Icons.power_settings_new),
         title: const Text('远程开机'),
         childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -63,7 +87,7 @@ class WakePanel extends StatelessWidget {
                   TextButton.icon(
                     onPressed: c.busy || !device.path.usable
                         ? null
-                        : () => _send(context, () => c.api.wakeVia(device.id)),
+                        : () => via(context, c, device),
                     icon: const Icon(Icons.bolt),
                     label: const Text('通过此助手唤醒'),
                   ),

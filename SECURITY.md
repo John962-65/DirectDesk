@@ -2,7 +2,7 @@
 
 ## Access and credentials
 
-The Devices tab starts ID requests through the configured RustDesk ID service. A reachable ID permits a login request. The host controls access through native approval and password settings. The private incoming-control switch only governs DirectLink access. Disabling it still permits native ID requests under the host’s native policy.
+The Remote control page starts ID requests through the configured RustDesk ID service. A reachable ID permits a login request. The host controls access through native approval and password settings. The one-time password is masked by default. Revealing it lasts up to 15 seconds. A recent device name is a display hint. Its ID determines the requested destination. The private incoming-control switch only governs DirectLink access. Disabling it still permits native ID requests under the host’s native policy.
 
 When the native UDP and TCP desktop attempts race without WebRTC, a ready encrypted relay can yield to a direct path for up to 400 ms. Both handshakes must establish encryption and verify the same ID signing key. A directory entry alone cannot displace the relay. This choice happens before the login prompt. All native approval and password requirements still apply.
 

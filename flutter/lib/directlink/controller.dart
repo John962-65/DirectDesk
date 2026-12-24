@@ -11,7 +11,16 @@ class DirectLinkController extends ChangeNotifier {
       : api = api ?? DirectLinkBackend();
 
   DirectLinkSection section = DirectLinkSection.devices;
+  DirectLinkSection? parent;
   List<DirectLinkDevice> devices = [];
+
+  // Keep the native ordering within each group. Never rank by latency, which
+  // could move a card under the mouse between a press and a release.
+  Iterable<DirectLinkDevice> get homeDevices => devices
+      .where((device) => device.path.usable)
+      .followedBy(devices.where((device) => !device.path.usable))
+      .take(4);
+
   // The quality monitor shares the main window's single native event stream.
   final _sessionPeers = ValueNotifier<Map<String, DirectLinkPath>>(const {});
   ValueListenable<Map<String, DirectLinkPath>> get sessionPeers =>
@@ -36,7 +45,7 @@ class DirectLinkController extends ChangeNotifier {
       final previous = _sessionPeers.value;
       _snapshot(value);
       if (!identical(previous, _sessionPeers.value) &&
-          section == DirectLinkSection.devices &&
+          section.needsPeers &&
           _needDetails &&
           !_loading) {
         unawaited(refresh());
@@ -78,12 +87,13 @@ class DirectLinkController extends ChangeNotifier {
       devices = _liveDevices(devices);
     }
     if (!next.online) {
+      trustLoaded = false;
       devices = [];
     }
     if (next.phase == 'unpaired' && changed) {
       _clearNetwork();
     }
-    if (changed || pathsChanged && section == DirectLinkSection.devices) {
+    if (changed || pathsChanged && section.needsPeers) {
       notifyListeners();
     }
   }
@@ -115,7 +125,7 @@ class DirectLinkController extends ChangeNotifier {
       final snapshot = await api.status();
       if (!current()) return;
       if (_eventCount == events) _snapshot(snapshot);
-      if (status.online && section == DirectLinkSection.devices) {
+      if (status.online && section.needsPeers) {
         if (readNames || _needDetails || snapshot['runtime']['peers'] == null) {
           final paths = _sessionPeers.value;
           final list = (await api.listPeers()).map(DirectLinkDevice.fromJson);
@@ -126,13 +136,16 @@ class DirectLinkController extends ChangeNotifier {
               ? list.toList()
               : _liveDevices(list);
         }
-        final policy = await api.trustStatus();
-        if (current() && status.online) {
-          trustEnabled = policy['enabled'] == true;
-          trustedDevices = (policy['devices'] as List).cast<String>();
-          wakeControllers =
-              (policy['wake_controllers'] as List? ?? const []).cast<String>();
-          trustLoaded = true;
+        if (section == DirectLinkSection.access ||
+            section == DirectLinkSection.wake) {
+          final policy = await api.trustStatus();
+          if (current() && status.online) {
+            trustEnabled = policy['enabled'] == true;
+            trustedDevices = (policy['devices'] as List).cast<String>();
+            wakeControllers = (policy['wake_controllers'] as List? ?? const [])
+                .cast<String>();
+            trustLoaded = true;
+          }
         }
       } else if (status.online && section == DirectLinkSection.acceleration) {
         final result = await api.acceleration();
@@ -246,7 +259,25 @@ class DirectLinkController extends ChangeNotifier {
 
   void select(DirectLinkSection value) {
     if (section == value) return;
+    parent = switch (value) {
+      DirectLinkSection.devices ||
+      DirectLinkSection.library ||
+      DirectLinkSection.settings =>
+        null,
+      DirectLinkSection.contacts => DirectLinkSection.library,
+      DirectLinkSection.wake ||
+      DirectLinkSection.pairing =>
+        section == DirectLinkSection.devices ||
+                section == DirectLinkSection.library
+            ? section
+            : DirectLinkSection.settings,
+      _ => DirectLinkSection.settings,
+    };
     section = value;
+    _revision++;
+    if (value == DirectLinkSection.access || value == DirectLinkSection.wake) {
+      trustLoaded = false;
+    }
     hideInvite();
     notifyListeners();
     unawaited(refresh());

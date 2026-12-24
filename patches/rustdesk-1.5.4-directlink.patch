@@ -113,8 +113,96 @@ index 77d445f..819a588 100644
        whitelist(),
        idWhitelist(),
        ...autoDisconnect(context),
+diff --git a/flutter/lib/desktop/pages/connection_page.dart b/flutter/lib/desktop/pages/connection_page.dart
+index e552a77..900e301 100644
+--- a/flutter/lib/desktop/pages/connection_page.dart
++++ b/flutter/lib/desktop/pages/connection_page.dart
+@@ -189,7 +189,8 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
+ 
+ /// Connection page for connecting to a remote peer.
+ class ConnectionPage extends StatefulWidget {
+-  const ConnectionPage({Key? key}) : super(key: key);
++  final Widget? workspace;
++  const ConnectionPage({Key? key, this.workspace}) : super(key: key);
+ 
+   @override
+   State<ConnectionPage> createState() => _ConnectionPageState();
+@@ -219,6 +220,10 @@ class _ConnectionPageState extends State<ConnectionPage>
+   @override
+   void initState() {
+     super.initState();
++    if (widget.workspace != null) {
++      windowManager.addListener(this);
++      return;
++    }
+     _allPeersLoader.init(setState);
+     _idFocusNode.addListener(onFocusChanged);
+     if (_idController.text.isEmpty) {
+@@ -240,15 +245,17 @@ class _ConnectionPageState extends State<ConnectionPage>
+   void dispose() {
+     _idController.dispose();
+     windowManager.removeListener(this);
+-    _allPeersLoader.clear();
++    if (widget.workspace == null) _allPeersLoader.clear();
+     _idFocusNode.removeListener(onFocusChanged);
+     _idFocusNode.dispose();
+     _idEditingController.dispose();
+-    if (Get.isRegistered<IDTextEditingController>()) {
+-      Get.delete<IDTextEditingController>();
+-    }
+-    if (Get.isRegistered<TextEditingController>()) {
+-      Get.delete<TextEditingController>();
++    if (widget.workspace == null) {
++      if (Get.isRegistered<IDTextEditingController>()) {
++        Get.delete<IDTextEditingController>();
++      }
++      if (Get.isRegistered<TextEditingController>()) {
++        Get.delete<TextEditingController>();
++      }
+     }
+     super.dispose();
+   }
+@@ -303,6 +310,7 @@ class _ConnectionPageState extends State<ConnectionPage>
+ 
+   @override
+   Widget build(BuildContext context) {
++    if (widget.workspace != null) return widget.workspace!;
+     final isOutgoingOnly = bind.isOutgoingOnly();
+     return Column(
+       children: [
+diff --git a/flutter/lib/desktop/pages/desktop_home_page.dart b/flutter/lib/desktop/pages/desktop_home_page.dart
+index 71e3ede..5c8db8a 100644
+--- a/flutter/lib/desktop/pages/desktop_home_page.dart
++++ b/flutter/lib/desktop/pages/desktop_home_page.dart
+@@ -23,6 +23,7 @@ import 'package:provider/provider.dart';
+ import 'package:url_launcher/url_launcher.dart';
+ import 'package:window_manager/window_manager.dart';
+ import 'package:window_size/window_size.dart' as window_size;
++import '../../directlink/tabs.dart' show directDeskHome;
+ import '../widgets/button.dart';
+ 
+ class DesktopHomePage extends StatefulWidget {
+@@ -59,6 +60,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
+   Widget build(BuildContext context) {
+     super.build(context);
+     final isIncomingOnly = bind.isIncomingOnly();
++    if (isDesktop && !isIncomingOnly) {
++      // Keep native desktop lifecycle, installation and permission handling.
++      final showHere = !isLinux || systemError.isNotEmpty;
++      final help = Obx(() => buildHelpCards(stateGlobal.updateUrl.value));
++      return _buildBlock(child: ConnectionPage(workspace: directDeskHome(
++        notices: Column(children: [
++          if (!bind.isOutgoingOnly()) buildPresetPasswordWarning(),
++          if (showHere) help,
++        ]),
++        permissions: showHere ? const SizedBox.shrink() : help,
++      )));
++    }
+     return _buildBlock(
+         child: Row(
+       crossAxisAlignment: CrossAxisAlignment.start,
 diff --git a/flutter/lib/desktop/pages/desktop_tab_page.dart b/flutter/lib/desktop/pages/desktop_tab_page.dart
-index 6440e55..f56c1a4 100644
+index 6440e55..b89f693 100644
 --- a/flutter/lib/desktop/pages/desktop_tab_page.dart
 +++ b/flutter/lib/desktop/pages/desktop_tab_page.dart
 @@ -11,6 +11,7 @@ import 'package:window_manager/window_manager.dart';
@@ -129,11 +217,11 @@ index 6440e55..f56c1a4 100644
          }
        };
      }
-+    installDirectLinkTab(tabController);
++    installDirectDeskTabs(tabController);
    }
  
    @override
-@@ -91,11 +93,12 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
+@@ -91,13 +93,14 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
  
    @override
    Widget build(BuildContext context) {
@@ -145,8 +233,11 @@ index 6440e55..f56c1a4 100644
                controller: tabController,
 +              tabBuilder: directLinkTabLabel,
                tail: Offstage(
-                 offstage: bind.isIncomingOnly() || bind.isDisableSettings(),
+-                offstage: bind.isIncomingOnly() || bind.isDisableSettings(),
++                offstage: isDesktop || bind.isIncomingOnly() || bind.isDisableSettings(),
                  child: ActionIcon(
+                   message: 'Settings',
+                   icon: IconFont.menu,
 @@ -105,7 +108,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
                    isClose: false,
                  ),
@@ -156,6 +247,47 @@ index 6440e55..f56c1a4 100644
      return isMacOS || kUseCompatibleUiMode
          ? tabWidget
          : Obx(
+diff --git a/flutter/lib/models/peer_model.dart b/flutter/lib/models/peer_model.dart
+index 3171b37..3d50ff1 100644
+--- a/flutter/lib/models/peer_model.dart
++++ b/flutter/lib/models/peer_model.dart
+@@ -259,6 +259,11 @@ class Peers extends ChangeNotifier {
+       restPeerIds = (evt['ids'] as String).split(',');
+     }
+ 
++    // Internal session keys are never remote IDs, including in old history.
++    if (loadEvent == 'load_recent_peers' || loadEvent == 'load_fav_peers') {
++      peers.removeWhere((p) => p.id.toLowerCase().startsWith('directlink-'));
++      restPeerIds.removeWhere((id) => id.toLowerCase().startsWith('directlink-'));
++    }
+     for (var peer in peers) {
+       final state = onlineStates[peer.id];
+       peer.online = state != null && state != false;
+diff --git a/flutter/lib/models/server_model.dart b/flutter/lib/models/server_model.dart
+index 384962a..74c8507 100644
+--- a/flutter/lib/models/server_model.dart
++++ b/flutter/lib/models/server_model.dart
+@@ -18,6 +18,7 @@ import '../mobile/pages/server_page.dart';
+ import '../mobile/widgets/android_file_transfer_setup.dart';
+ import '../utils/android_documents.dart';
+ import 'model.dart';
++import 'state_model.dart' show stateGlobal;
+ 
+ const kLoginDialogTag = "LOGIN";
+ 
+@@ -153,6 +154,12 @@ class ServerModel with ChangeNotifier {
+       final connectionStatus =
+           jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
+       final statusNum = connectionStatus['status_num'] as int;
++      // The embedded desktop replaces OnlineStatusWidget. Keep the native
++      // settings lock informed of incoming video sessions on the same poll.
++      if (isDesktop && desktopType == DesktopType.main) {
++        final connections = connectionStatus['video_conn_count'];
++        if (connections is int) stateGlobal.videoConnCount.value = connections;
++      }
+       if (statusNum != _connectStatus) {
+         _connectStatus = statusNum;
+         notifyListeners();
 diff --git a/flutter/lib/models/peer_tab_model.dart b/flutter/lib/models/peer_tab_model.dart
 index e5fa7fb..4cee840 100644
 --- a/flutter/lib/models/peer_tab_model.dart
