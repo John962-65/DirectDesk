@@ -1,6 +1,7 @@
 """Build one x64 MSI and an offline EXE wrapping the very same MSI with WiX 4."""
 import argparse
 import hashlib
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,13 +9,20 @@ import sys
 import tempfile
 from xml.etree import ElementTree as ET
 
-from pe_imports import inspect
 from release_files import DESKTOP, DIST, PACKAGING, check_payload, digest, stage_licenses, version
 
 WIX = "http://wixtoolset.org/schemas/v4/wxs"
 
 
-def harvest(payload, path):
+def build_date(version_file):
+    match = re.search(r'^pub const BUILD_DATE: &str = "([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})";$',
+                      version_file.read_text(encoding="utf-8"), re.MULTILINE)
+    if not match:
+        raise ValueError("Missing native build date")
+    return match.group(1)
+
+
+def harvest(payload, path, date):
     """Use stable identifiers; one file and one key path per component."""
     source = ET.Element("Wix", xmlns=WIX)
     fragment = ET.SubElement(source, "Fragment")
@@ -31,8 +39,10 @@ def harvest(payload, path):
         if relative == Path("DirectDesk.exe"):
             ET.SubElement(row, "Shortcut", Id="StartMenu", Name="DirectDesk", Directory="ProgramMenuFolder",
                           Advertise="yes", WorkingDirectory="INSTALLDIR")
-            ET.SubElement(component, "RegistryValue", Root="HKLM", Key=r"Software\DirectDesk\InstallState\DirectDesk",
-                          Name="InstallLocation", Type="string", Value="[INSTALLDIR]")
+            for name, value in (("InstallLocation", "[INSTALLDIR]"), ("BuildDate", date)):
+                ET.SubElement(component, "RegistryValue", Root="HKLM",
+                              Key=r"Software\DirectDesk\InstallState\DirectDesk",
+                              Name=name, Type="string", Value=value)
             ET.SubElement(component, "ServiceInstall", Name="DirectDesk", DisplayName="DirectDesk",
                           Type="ownProcess", Start="auto", ErrorControl="normal", Arguments="--service")
             ET.SubElement(component, "ServiceControl", Name="DirectDesk", Start="install", Stop="both",
@@ -56,6 +66,8 @@ def verified_embedded_msi(exe, msi):
 
 
 def main():
+    from pe_imports import inspect
+
     parser = argparse.ArgumentParser()
     parser.add_argument("tag")
     args = parser.parse_args()
@@ -80,7 +92,11 @@ def main():
         shutil.copytree(source, payload, ignore=shutil.ignore_patterns("*.pdb", "*.ilk", "*.lib", "*.exp"))
         (payload / "rustdesk.exe").rename(payload / "DirectDesk.exe")
         stage_licenses(payload / "licenses")
-        harvest(payload, work / "files.wxs")
+        # A test build can regenerate version.rs after the release DLL was linked.
+        date = build_date(DESKTOP.parent / "windows-version.rs")
+        if date.encode() not in (payload / "librustdesk.dll").read_bytes():
+            raise ValueError("Build date differs from the packaged desktop library")
+        harvest(payload, work / "files.wxs", date)
         defs = ["-arch", "x64", "-d", f"Version={product}", "-d", f"Icon={DESKTOP / 'res/icon.ico'}"]
         subprocess.run(["wix", "build", *defs, "-pdbtype", "none", PACKAGING / "windows/installer.wxs",
                         work / "files.wxs", "-o", msi], cwd=work, check=True)

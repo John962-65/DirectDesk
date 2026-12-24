@@ -1,5 +1,6 @@
 """Offline regression tests for the release bundle and codec checks."""
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import hashlib
 import json
 import os
@@ -9,11 +10,45 @@ import tempfile
 from threading import Barrier
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree as ET
 import zipfile
 
 import build_backend
+import configure_id_msi
 import package_linux
+import package_windows
 import stage_sidecar
+
+
+class WindowsInstallState(unittest.TestCase):
+    def test_profile_only_accepts_an_id_server_and_its_public_key(self):
+        profile = {"server": "id.example.org:22116", "key": base64.b64encode(bytes(range(32))).decode()}
+        self.assertEqual(json.loads(configure_id_msi.profile_text(json.dumps(profile))), profile)
+        for extra in ({"password": "test"}, {"server": "name@example.org:22"}, {"server": "id.example.org:65535"},
+                      {"server": "x.example.org:99\\n"}, {"server": "[HOST]:1234"},
+                      {"key": base64.b64encode(bytes(range(64))).decode()}, {"key": 11}):
+            with self.subTest(fields=list(extra)), self.assertRaises(ValueError):
+                configure_id_msi.profile_text(json.dumps({**profile, **extra}))
+
+    def test_install_stamp_matches_native_library(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "version.rs"
+            source.write_text('pub const BUILD_DATE: &str = "2026-05-21 16:32";\n')
+            payload = root / "payload"
+            payload.mkdir()
+            (payload / "DirectDesk.exe").touch()
+            xml = root / "files.wxs"
+            package_windows.harvest(payload, xml, package_windows.build_date(source))
+            registry = ET.parse(xml).findall(".//{*}RegistryValue")
+            self.assertEqual({r.get("Name"): r.get("Value") for r in registry},
+                             {"InstallLocation": "[INSTALLDIR]", "BuildDate": "2026-05-21 16:32"})
+            for row in registry:
+                self.assertEqual(row.get("Root"), "HKLM")
+                self.assertEqual(row.get("Key"), r"Software\DirectDesk\InstallState\DirectDesk")
+            source.write_text("missing")
+            with self.assertRaises(ValueError):
+                package_windows.build_date(source)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX package modes")

@@ -32,6 +32,8 @@ def main(src=None, stage=None, features="flutter"):
         # build.py builds this workspace member separately before it assembles the bundle.
         run("cargo", "build", "--locked", "--release", "-p", "dylib_virtual_display", cwd=src, env=cargo_env)
     run("cargo", "build", "--locked", "--lib", "--release", "--features", features, cwd=src, env=cargo_env)
+    if stage and target == "windows":
+        shutil.copyfile(src / "src/version.rs", src.parent / "windows-version.rs")
     if target == "macos":
         run("cargo", "build", "--locked", "--bin", "service", "--release", "--features", features, cwd=src, env=cargo_env)
         shutil.copy2(src / "target/release/liblibrustdesk.dylib", src / "target/release/librustdesk.dylib")

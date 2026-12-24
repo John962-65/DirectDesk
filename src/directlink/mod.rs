@@ -3,6 +3,7 @@ mod attached;
 pub(crate) mod channel;
 mod clipboard;
 mod desktop;
+pub(crate) mod directory;
 pub(crate) mod listener;
 pub(crate) mod proxy;
 pub(crate) mod route;

@@ -327,10 +327,12 @@ class _IdConnectState extends State<IdConnect> {
                 action
               ]);
             }),
-            if (widget.mobile) ...[
-              const SizedBox(height: 8),
-              Text('输入电脑的设备 ID，等待对方确认或输入密码。', style: theme.textTheme.bodySmall),
-            ],
+            const SizedBox(height: 8),
+            Text(
+                widget.mobile
+                    ? '输入电脑的设备 ID，等待对方确认或输入密码。'
+                    : 'ID 连接无需配对。双方使用同一 ID 服务，由对方确认或输入访问密码。',
+                style: theme.textTheme.bodySmall),
           ],
         ]),
       ),

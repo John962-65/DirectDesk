@@ -1,0 +1,38 @@
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1809,7 +1809,11 @@
+     }
+ }
+ 
+-const PEERS: &str = "peers";
++pub static DIRECTDESK_PEERS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++
++fn peers_directory() -> &'static str {
++    DIRECTDESK_PEERS.get().map(String::as_str).unwrap_or("peers")
++}
+ static PEER_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+ 
+ impl PeerConfig {
+@@ -1918,11 +1922,11 @@
+             } else {
+                 id.to_string()
+             };
+-            path = [PEERS, id_encoded.as_str()].iter().collect();
++            path = [peers_directory(), id_encoded.as_str()].iter().collect();
+         } else {
+             log::warn!("Regex create failed: {:?}", forbidden_paths.err());
+             // fallback for failing to create this regex.
+-            path = [PEERS, id.replace(":", "_").as_str()].iter().collect();
++            path = [peers_directory(), id.replace(":", "_").as_str()].iter().collect();
+         }
+         Config::with_extension(Config::path(path))
+     }
+@@ -1936,7 +1940,7 @@
+     pub fn get_vec_id_modified_time_path(
+         id_filters: &Option<Vec<String>>,
+     ) -> Vec<(String, SystemTime, PathBuf)> {
+-        if let Ok(peers) = Config::path(PEERS).read_dir() {
++        if let Ok(peers) = Config::path(peers_directory()).read_dir() {
+             let mut vec_id_modified_time_path = peers
+                 .into_iter()
+                 .filter_map(|res| match res {

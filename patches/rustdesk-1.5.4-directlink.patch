@@ -2739,3 +2739,12 @@ index 12916ab..cd1db6a 100644
      log::info!("Testing nat ...");
      let start = std::time::Instant::now();
      let server1 = Config::get_rendezvous_server();
+@@ -2533,5 +2535,8 @@ pub fn load_custom_client() {
+             return;
+         };
+         read_custom_client(&data.trim());
++    } else {
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        crate::directlink::directory::load();
+     }
+ }

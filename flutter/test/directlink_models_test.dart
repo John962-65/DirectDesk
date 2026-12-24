@@ -514,6 +514,7 @@ void main() {
     )));
     await tester.pumpAndSettle();
     expect(find.text('321 654 987'), findsOneWidget);
+    expect(find.textContaining('ID 连接无需配对'), findsOneWidget);
     expect(find.text('前往配对'), findsOneWidget);
     expect(find.text('尚未加入私有网络'), findsNothing);
     await tapText(tester, '前往配对');

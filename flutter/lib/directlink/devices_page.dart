@@ -54,7 +54,7 @@ class DevicesPage extends StatelessWidget {
         if (library || c.status.paired)
           Row(children: [
             Expanded(
-              child: Text(library ? '我的设备' : '已配对设备',
+              child: Text(library ? '我的设备' : '我的私网设备',
                   style: theme.textTheme.titleMedium
                       ?.copyWith(fontSize: 17, fontWeight: FontWeight.w600)),
             ),

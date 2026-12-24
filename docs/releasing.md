@@ -119,3 +119,13 @@ git push origin refs/tags/v0.1.0-rc.1
 ```
 
 The release has seven binary packages, a license ZIP and `SHA256SUMS.txt`. From an empty directory run `gh release download v0.1.0-rc.1 -R John962-65/DirectDesk` followed by `sha256sum --strict -c SHA256SUMS.txt`. The Windows package is unsigned. The macOS bundle uses an ad-hoc signature. Native installation, platform permissions and real cross-machine sessions are the RC acceptance tests.
+
+## Optional guest ID deployment
+
+Run an independent RustDesk OSS directory and relay with one signing key. Set both services to require the server key (the literal option `-k _`). For an ID port of 22116, allow TCP 22115–22117 and UDP 22116. Use a working directory private to the services. Keep the private signing key there.
+
+Prepare an external JSON file with exactly two string fields. Set `server` to the directory DNS name or IPv4 address including the port and `key` to the Base64 public key from `id_ed25519.pub`. Anyone with the installer can read both fields. Keep deployment files outside the public source and CI artifacts.
+
+* On Linux, install the file at `/etc/directdesk/id.json` with root ownership. Make the directory and file readable but writable only by root. Restart DirectDesk when idle.
+* On Linux with msitools, run `python3 scripts/configure_id_msi.py original.msi /path/to/id.json guest.msi` on the unsigned Windows installer. The tool assigns fresh package and product codes, preserves the upgrade code, and verifies the embedded cabinet and the installer tables. Hash the resulting MSI and distribute that file to guests. The original EXE contains the generic MSI.
+* A manually configured ID server, relay, API or key takes precedence as a set. With the deployment active, DirectDesk uses the next port for the relay, isolates saved peer settings by server key, and suppresses cached public account credentials. The host still requires normal approval or a password. Removing the managed configuration restores the previous directory on restart.
