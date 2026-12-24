@@ -279,7 +279,7 @@ impl Host {
         &mut self,
         data: &[u8],
         hash: &Hash,
-        reply: impl FnOnce(Message) + Send + 'static,
+        reply: impl FnMut(Message) + Send + 'static,
     ) {
         if self.pending.is_none() {
             self.guest.answer(data, &hash.directdesk_guest, reply);
@@ -510,7 +510,8 @@ pub(crate) struct Progress(Option<Step>);
 
 enum Step {
     Offer(guest::Offer),
-    GuestUnavailable,
+    Signal(Message),
+    GuestUnavailable(guest::Failure),
     Candidate(Path),
     Verified(Path),
     Slow(u32),
@@ -520,7 +521,7 @@ enum Step {
 
 enum Status {
     Ice,
-    IceFailed,
+    IceFailed(guest::Failure),
     Waiting,
     Probing,
     Verifying,
@@ -539,7 +540,7 @@ impl Target {
         };
         let (label, ms) = match status {
             Status::Ice => ("ice", None),
-            Status::IceFailed => ("ice_failed", None),
+            Status::IceFailed(reason) => (reason.label(), None),
             Status::Waiting => ("waiting", None),
             Status::Probing => ("probing", None),
             Status::Verifying => ("verifying", None),
@@ -568,7 +569,7 @@ type Work = Pin<Box<dyn Future<Output = Progress> + Send>>;
 pub(crate) struct Client {
     target: Option<Arc<Target>>,
     work: Option<Work>,
-    offer: Option<guest::Offer>,
+    exchange: Option<guest::Exchange>,
     failures: usize,
 }
 
@@ -585,7 +586,7 @@ impl Client {
     }
 
     fn schedule(&mut self, target: Arc<Target>, after: Duration) {
-        self.offer = None;
+        self.exchange = None;
         self.work = Some(Box::pin(async move {
             sleep(after).await;
             let try_guest = target.guest.is_some() && guest::enabled();
@@ -608,10 +609,10 @@ impl Client {
                 }
                 if try_guest {
                     target.report(Status::Ice);
-                    let offer = timeout(MAX_PROBE, guest::Offer::start()).await;
+                    let offer = timeout(MAX_PROBE, guest::Offer::start(target.trickle)).await;
                     return Progress(Some(match offer {
                         Ok(Ok(offer)) => Step::Offer(offer),
-                        _ => Step::GuestUnavailable,
+                        _ => Step::GuestUnavailable(guest::Failure::Setup),
                     }));
                 }
                 if target.tag.len() != HINT_SIZE || found.is_err() {
@@ -627,7 +628,7 @@ impl Client {
     }
 
     pub(crate) fn receive(&mut self, bytes: &[u8]) -> bool {
-        if self.offer.is_none() || bytes.len() > 32 * 1024 + 16 {
+        if self.exchange.is_none() || bytes.len() > 32 * 1024 + 16 {
             return false;
         }
         let Some(message::Union::DirectdeskIce(data)) = Message::parse_from_bytes(bytes)
@@ -636,33 +637,30 @@ impl Client {
         else {
             return false;
         };
-        if !self.offer.as_ref().is_some_and(|o| o.matches(&data)) {
-            return true;
-        }
-        if let (Some(offer), Some(target)) = (self.offer.take(), self.target.clone()) {
-            self.work = Some(Box::pin(async move {
-                let result = timeout(Duration::from_secs(14), offer.finish(&data, &target)).await;
-                Progress(Some(match result {
-                    Ok(Ok(path)) => Step::Candidate(path),
-                    _ => Step::GuestUnavailable,
-                }))
-            }));
+        if let Some(exchange) = &mut self.exchange {
+            exchange.receive(&data);
         }
         true
     }
 
     pub(crate) fn cancel(&mut self) {
         self.work = None;
-        self.offer = None;
+        self.exchange = None;
         if let Some(target) = self.target.take() {
             target.report(Status::Clear);
         }
     }
 
     pub(crate) async fn next(&mut self) -> Progress {
-        match &mut self.work {
-            Some(future) => future.await,
-            None => pending().await,
+        let Some(work) = &mut self.work else {
+            return pending().await;
+        };
+        let Some(exchange) = &mut self.exchange else {
+            return work.await;
+        };
+        hbb_common::tokio::select! {
+            progress = work => progress,
+            signal = exchange.next() => Progress(Some(Step::Signal(signal))),
         }
     }
 
@@ -672,22 +670,32 @@ impl Client {
         old: &mut Stream,
         dispatch: impl AsyncFnMut(&[u8], &mut Stream) -> bool,
     ) -> ResultType<Option<(Option<Uuid>, Stream)>> {
-        self.work = None;
+        if !matches!(step.0, Some(Step::Signal(_))) {
+            self.work = None;
+            self.exchange = None;
+        }
         let Some(target) = self.target.clone() else {
             return Ok(None);
         };
         match step.0 {
             Some(Step::Offer(mut offer)) => {
                 old.send(&std::mem::take(&mut offer.request)).await?;
-                self.offer = Some(offer);
-                self.work = Some(Box::pin(async {
-                    sleep(Duration::from_secs(9)).await;
-                    Progress(Some(Step::GuestUnavailable))
+                let (exchange, trial) = offer.exchange(target);
+                self.exchange = Some(exchange);
+                self.work = Some(Box::pin(async move {
+                    Progress(Some(match trial.await {
+                        Ok(path) => Step::Candidate(path),
+                        Err(reason) => Step::GuestUnavailable(reason),
+                    }))
                 }));
                 return Ok(None);
             }
-            Some(Step::GuestUnavailable) => {
-                target.report(Status::IceFailed);
+            Some(Step::Signal(signal)) => {
+                old.send(&signal).await?;
+                return Ok(None);
+            }
+            Some(Step::GuestUnavailable(reason)) => {
+                target.report(Status::IceFailed(reason));
                 self.failures = self.failures.max(1);
             }
             Some(Step::Candidate(path)) => {

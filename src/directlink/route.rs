@@ -234,6 +234,7 @@ pub(super) struct Target {
     key: sign::PublicKey,
     tag: Vec<u8>,
     guest: Option<Uuid>,
+    trickle: bool,
 }
 
 pub(crate) async fn upgrade(
@@ -278,6 +279,7 @@ pub(crate) async fn upgrade(
                 key,
                 tag,
                 guest,
+                trickle: hash.directdesk_trickle,
             });
         }
     }

@@ -1,24 +1,69 @@
+diff --git a/util/Cargo.toml b/util/Cargo.toml
+index fe09dab5..5d0e9378 100644
+--- a/util/Cargo.toml
++++ b/util/Cargo.toml
+@@ -45,6 +45,7 @@ nix = "0.26.2"
+ libc = "0.2.126"
+ 
+ [target.'cfg(windows)'.dependencies]
++windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }
+ bitflags = "1.3"
+ winapi = { version = "0.3.9", features = [
+     "basetsd",
 diff --git a/util/src/vnet/net.rs b/util/src/vnet/net.rs
-index 7378e711..248140e0 100644
+index 7378e711..5f4d7429 100644
 --- a/util/src/vnet/net.rs
 +++ b/util/src/vnet/net.rs
-@@ -396,6 +396,8 @@ pub struct NetConfig {
+@@ -391,11 +391,42 @@ pub struct NetConfig {
+     pub static_ip: String,
+ }
+ 
++#[cfg(windows)]
++pub type IceUplink = u32;
++#[cfg(not(windows))]
++pub type IceUplink = String;
++
++#[cfg(windows)]
++fn set_ipv4_interface(socket: &UdpSocket, index: u32) -> std::io::Result<()> {
++    use std::os::windows::io::AsRawSocket;
++    use windows_sys::Win32::Networking::WinSock::{
++        setsockopt, WSAGetLastError, IPPROTO_IP, IP_UNICAST_IF, SOCKET_ERROR,
++    };
++
++    // Winsock expects the IPv4 adapter index in network byte order.
++    let bytes = index.to_be_bytes();
++    // SAFETY: the socket and the four-byte option both outlive this synchronous call.
++    unsafe {
++        if setsockopt(
++            socket.as_raw_socket() as _,
++            IPPROTO_IP,
++            IP_UNICAST_IF,
++            bytes.as_ptr(),
++            bytes.len() as i32,
++        ) == SOCKET_ERROR {
++            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
++        }
++    }
++    Ok(())
++}
++
+ // Net represents a local network stack equivalent to a set of layers from NIC
+ // up to the transport (UDP / TCP) layer.
  pub enum Net {
      VNet(Arc<Mutex<VNet>>),
      Ifs(Vec<Interface>),
-+    /// Keep a trial's server-reflexive UDP sockets on its chosen Linux uplink.
-+    BoundIfs(Vec<Interface>, String),
++    /// Opt in to bounded STUN retries and an optional IPv4 uplink.
++    DirectIfs(Vec<Interface>, Option<IceUplink>, bool),
  }
  
  impl Net {
-@@ -467,6 +469,14 @@ impl Net {
+@@ -467,6 +498,13 @@ impl Net {
          }
      }
  
-+    #[cfg(target_os = "linux")]
-+    pub fn with_ipv4_uplink(self, name: String) -> Self {
++    pub fn for_direct_ice(self, uplink: Option<IceUplink>, trickle: bool) -> Self {
 +        match self {
-+            Net::Ifs(ifs) => Net::BoundIfs(ifs, name),
++            Net::Ifs(ifs) => Net::DirectIfs(ifs, uplink, trickle),
 +            other => other,
 +        }
 +    }
@@ -26,55 +71,58 @@ index 7378e711..248140e0 100644
      // Interfaces returns a list of the system's network interfaces.
      pub async fn get_interfaces(&self) -> Vec<Interface> {
          match self {
-@@ -474,7 +484,7 @@ impl Net {
+@@ -474,7 +512,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.get_interfaces().to_vec()
              }
 -            Net::Ifs(ifs) => ifs.clone(),
-+            Net::Ifs(ifs) | Net::BoundIfs(ifs, _) => ifs.clone(),
++            Net::Ifs(ifs) | Net::DirectIfs(ifs, ..) => ifs.clone(),
          }
      }
  
-@@ -485,7 +495,7 @@ impl Net {
+@@ -485,7 +523,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.get_interface(ifc_name).await
              }
 -            Net::Ifs(ifs) => {
-+            Net::Ifs(ifs) | Net::BoundIfs(ifs, _) => {
++            Net::Ifs(ifs) | Net::DirectIfs(ifs, ..) => {
                  for ifc in ifs {
                      if ifc.name == ifc_name {
                          return Some(ifc.clone());
-@@ -500,7 +510,7 @@ impl Net {
+@@ -500,7 +538,7 @@ impl Net {
      pub fn is_virtual(&self) -> bool {
          match self {
              Net::VNet(_) => true,
 -            Net::Ifs(_) => false,
-+            Net::Ifs(_) | Net::BoundIfs(_, _) => false,
++            Net::Ifs(_) | Net::DirectIfs(..) => false,
          }
      }
  
-@@ -510,7 +520,7 @@ impl Net {
+@@ -510,7 +548,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.resolve_addr(use_ipv4, address).await
              }
 -            Net::Ifs(_) => Ok(conn::lookup_host(use_ipv4, address).await?),
-+            Net::Ifs(_) | Net::BoundIfs(_, _) => Ok(conn::lookup_host(use_ipv4, address).await?),
++            Net::Ifs(_) | Net::DirectIfs(..) => Ok(conn::lookup_host(use_ipv4, address).await?),
          }
      }
  
-@@ -520,7 +530,18 @@ impl Net {
+@@ -520,7 +558,21 @@ impl Net {
                  let net = vnet.lock().await;
                  net.bind(addr).await
              }
 -            Net::Ifs(_) => Ok(Arc::new(UdpSocket::bind(addr).await?)),
-+            Net::Ifs(_) | Net::BoundIfs(_, _) => {
++            Net::Ifs(_) | Net::DirectIfs(..) => {
 +                let socket = UdpSocket::bind(addr).await?;
 +                // Only wildcard IPv4 binds are used for STUN and its peer
 +                // checks. Host candidates keep their individual interfaces.
-+                #[cfg(target_os = "linux")]
-+                if let Net::BoundIfs(_, name) = self {
++                #[cfg(any(windows, target_os = "linux"))]
++                if let Net::DirectIfs(_, Some(uplink), _) = self {
 +                    if addr.ip() == Ipv4Addr::UNSPECIFIED {
-+                        socket.bind_device(Some(name.as_bytes()))?;
++                        #[cfg(target_os = "linux")]
++                        socket.bind_device(Some(uplink.as_bytes()))?;
++                        #[cfg(windows)]
++                        set_ipv4_interface(&socket, *uplink)?;
 +                    }
 +                }
 +                Ok(Arc::new(socket))
@@ -82,21 +130,21 @@ index 7378e711..248140e0 100644
          }
      }
  
-@@ -534,7 +555,7 @@ impl Net {
+@@ -534,7 +586,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.dail(use_ipv4, remote_addr).await
              }
 -            Net::Ifs(_) => {
-+            Net::Ifs(_) | Net::BoundIfs(_, _) => {
++            Net::Ifs(_) | Net::DirectIfs(..) => {
                  let any_ip = if use_ipv4 {
                      Ipv4Addr::new(0, 0, 0, 0).into()
                  } else {
-@@ -553,7 +574,7 @@ impl Net {
+@@ -553,7 +605,7 @@ impl Net {
      pub fn get_nic(&self) -> Result<Arc<Mutex<dyn Nic + Send + Sync>>> {
          match self {
              Net::VNet(vnet) => Ok(Arc::clone(vnet) as Arc<Mutex<dyn Nic + Send + Sync>>),
 -            Net::Ifs(_) => Err(Error::ErrVnetDisabled),
-+            Net::Ifs(_) | Net::BoundIfs(_, _) => Err(Error::ErrVnetDisabled),
++            Net::Ifs(_) | Net::DirectIfs(..) => Err(Error::ErrVnetDisabled),
          }
      }
  }

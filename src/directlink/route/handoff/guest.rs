@@ -7,6 +7,7 @@ use hbb_common::{
     config::{use_ws, Config},
     tokio::{
         self,
+        sync::oneshot,
         time::{timeout, Instant},
     },
     webrtc::WebRTCStream,
@@ -14,6 +15,8 @@ use hbb_common::{
 };
 use std::time::Duration;
 use uuid::Uuid;
+
+mod trickle;
 
 const GATHER: Duration = Duration::from_millis(1800);
 const CONNECT_MS: u64 = 9000;
@@ -38,12 +41,8 @@ pub(crate) fn session(data: &[u8]) -> Option<Uuid> {
 }
 
 fn endpoint(data: &[u8]) -> Option<(Uuid, &str)> {
-    if !(17..=SIGNAL_LIMIT).contains(&data.len()) {
-        return None;
-    }
-    let id = session(&data[..16])?;
-    let description = std::str::from_utf8(&data[16..]).ok()?;
-    WebRTCStream::endpoint_declares_all_ice(description).then_some((id, description))
+    let (id, description, trickle) = parse_offer(data)?;
+    (!trickle).then_some((id, description))
 }
 
 fn signal(id: Uuid, description: &str) -> ResultType<Message> {
@@ -60,13 +59,13 @@ fn signal(id: Uuid, description: &str) -> ResultType<Message> {
     Ok(msg)
 }
 
-async fn direct_stream(remote: &str) -> ResultType<WebRTCStream> {
-    #[cfg(target_os = "linux")]
+async fn direct_stream(remote: &str, trickle: bool) -> ResultType<WebRTCStream> {
+    #[cfg(any(windows, target_os = "linux"))]
     let uplink = crate::directlink::proxy::ice_uplink().await;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let uplink = None;
     ensure!(enabled(), "direct trial disabled");
-    WebRTCStream::new_direct(remote, CONNECT_MS, uplink).await
+    WebRTCStream::new_direct(remote, CONNECT_MS, uplink, trickle).await
 }
 
 async fn gather(rtc: &WebRTCStream) -> ResultType<String> {
@@ -91,16 +90,90 @@ async fn connected(stream: &mut Stream) -> ResultType<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    Setup,
+    Signaling,
+    LocalMapping,
+    PeerMapping,
+    BothMappings,
+    Unreachable,
+    Handshake,
+    Identity,
+}
+
+impl Failure {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Setup => "ice_failed",
+            Self::Signaling => "ice_signal",
+            Self::LocalMapping => "ice_local_mapping",
+            Self::PeerMapping => "ice_peer_mapping",
+            Self::BothMappings => "ice_no_mapping",
+            Self::Unreachable => "ice_unreachable",
+            Self::Handshake => "ice_handshake",
+            Self::Identity => "ice_identity",
+        }
+    }
+
+    fn connectivity(local: bool, peer: bool) -> Self {
+        match (local, peer) {
+            (true, true) => Self::Unreachable,
+            (false, true) => Self::LocalMapping,
+            (true, false) => Self::PeerMapping,
+            (false, false) => Self::BothMappings,
+        }
+    }
+}
+
 pub(super) struct Offer {
     id: Uuid,
     stream: Stream,
     pub request: Message,
 }
+
+// One answer and a bounded number of candidates. Only the desktop loop may
+// send on its current relay. The trial future owns and drops the new stream.
+pub(super) struct Exchange {
+    id: Uuid,
+    answer: Option<oneshot::Sender<String>>,
+    incoming: Option<trickle::Inbox>,
+    outgoing: Option<trickle::Local>,
+}
+
+impl Exchange {
+    pub fn receive(&mut self, data: &[u8]) {
+        if data.get(..16) != Some(self.id.as_bytes()) {
+            return;
+        }
+        if let Some((_, answer)) = endpoint(data) {
+            if let Some(tx) = self.answer.take() {
+                let _ = tx.send(answer.to_owned());
+            }
+        } else if let Some(incoming) = &mut self.incoming {
+            incoming.accept(data);
+        }
+    }
+
+    pub async fn next(&mut self) -> Message {
+        match &mut self.outgoing {
+            Some(local) => local.next().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 impl Offer {
-    pub async fn start() -> ResultType<Self> {
+    pub async fn start(trickle: bool) -> ResultType<Self> {
         let id = Uuid::new_v4();
-        let mut stream = Stream::WebRTC(direct_stream("").await?);
-        let request = signal(id, &gather(rtc(&mut stream)?).await?)?;
+        let mut stream = Stream::WebRTC(direct_stream("", trickle).await?);
+        let rtc = rtc(&mut stream)?;
+        let description = if trickle {
+            format!("{}{}", trickle::PREFIX, rtc.local_endpoint())
+        } else {
+            gather(rtc).await?
+        };
+        let request = signal(id, &description)?;
         Ok(Self {
             id,
             stream,
@@ -108,18 +181,83 @@ impl Offer {
         })
     }
 
-    pub fn matches(&self, data: &[u8]) -> bool {
-        data.get(..16) == Some(self.id.as_bytes())
+    pub fn exchange(
+        mut self,
+        target: std::sync::Arc<Target>,
+    ) -> (
+        Exchange,
+        impl std::future::Future<Output = Result<Path, Failure>> + Send,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        let mut exchange = Exchange {
+            id: self.id,
+            answer: Some(tx),
+            incoming: None,
+            outgoing: None,
+        };
+        let mut remote = None;
+        if target.trickle {
+            if let Stream::WebRTC(rtc) = &mut self.stream {
+                let (inbox, received) = trickle::channel(self.id);
+                exchange.incoming = Some(inbox);
+                exchange.outgoing = Some(trickle::Local::new(self.id, rtc));
+                remote = Some(received);
+            }
+        }
+        (exchange, async move {
+            let answer = timeout(Duration::from_secs(9), rx)
+                .await
+                .map_err(|_| Failure::Signaling)?
+                .map_err(|_| Failure::Signaling)?;
+            timeout(
+                Duration::from_secs(14),
+                self.finish(&answer, &target, remote),
+            )
+            .await
+            .map_err(|_| Failure::Handshake)?
+        })
     }
 
-    pub async fn finish(mut self, data: &[u8], target: &Target) -> ResultType<Path> {
-        let (id, answer) = endpoint(data).context("invalid answer")?;
-        ensure!(self.id == id && enabled(), "expired trial");
-        let session = target.guest.context("missing guest session")?;
-        rtc(&mut self.stream)?.set_remote_endpoint(answer).await?;
-        connected(&mut self.stream).await?;
-        verify_target(&target.id, target.key, &mut self.stream).await?;
-        measure(self.stream, None, session).await
+    async fn finish(
+        mut self,
+        answer: &str,
+        target: &Target,
+        remote: Option<trickle::Remote>,
+    ) -> Result<Path, Failure> {
+        let session = target.guest.filter(|_| enabled()).ok_or(Failure::Setup)?;
+        let rtc = rtc(&mut self.stream).map_err(|_| Failure::Setup)?;
+        rtc.set_remote_endpoint(answer)
+            .await
+            .map_err(|_| Failure::Signaling)?;
+        if let Some(mut remote) = remote {
+            let receiver = rtc.clone();
+            let wait = connected(&mut self.stream);
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    result = &mut wait => {
+                        if result.is_err() {
+                            if receiver.has_direct_pair().await {
+                                return Err(Failure::Handshake);
+                            }
+                            return Err(Failure::connectivity(receiver.has_stun_mapping().await, remote.mapped));
+                        }
+                        break;
+                    }
+                    result = remote.add(&receiver) => result.map_err(|_| Failure::Signaling)?,
+                }
+            }
+        } else {
+            connected(&mut self.stream)
+                .await
+                .map_err(|_| Failure::Setup)?;
+        }
+        verify_target(&target.id, target.key, &mut self.stream)
+            .await
+            .map_err(|_| Failure::Identity)?;
+        measure(self.stream, None, session)
+            .await
+            .map_err(|_| Failure::Handshake)
     }
 }
 
@@ -129,6 +267,7 @@ impl Offer {
 pub(super) struct Responder {
     task: Option<tokio::task::JoinHandle<()>>,
     last: Option<Instant>,
+    incoming: Option<trickle::Inbox>,
 }
 
 impl Drop for Responder {
@@ -144,38 +283,92 @@ impl Responder {
         &mut self,
         data: &[u8],
         nonce: &[u8],
-        reply: impl FnOnce(Message) + Send + 'static,
+        reply: impl FnMut(Message) + Send + 'static,
     ) {
         let Some(session) = session(nonce) else {
             return;
         };
+        if data.get(16) == Some(&b'{') {
+            if let Some(inbox) = &mut self.incoming {
+                inbox.accept(data);
+            }
+            return;
+        }
         if self.task.as_ref().is_some_and(|t| !t.is_finished())
             || self.last.is_some_and(|at| at.elapsed() < MIN_RETRY)
             || !enabled()
         {
             return;
         }
-        let Some((trial, description)) = endpoint(data) else {
+        let Some((trial, offer, trickle)) = parse_offer(data) else {
             return;
         };
-        let offer = description.to_owned();
+        let remote = if trickle {
+            let (incoming, remote) = trickle::channel(trial);
+            self.incoming = Some(incoming);
+            Some(remote)
+        } else {
+            self.incoming = None;
+            None
+        };
+        let offer = offer.to_owned();
         self.last = Some(Instant::now());
         self.task = Some(tokio::spawn(async move {
-            let _ = timeout(TRIAL_TIMEOUT, respond(session, trial, offer, reply)).await;
+            let _ = timeout(TRIAL_TIMEOUT, respond(session, trial, offer, remote, reply)).await;
         }));
     }
+}
+
+fn parse_offer(data: &[u8]) -> Option<(Uuid, &str, bool)> {
+    if !(17..=SIGNAL_LIMIT).contains(&data.len()) {
+        return None;
+    }
+    let id = session(&data[..16])?;
+    let body = std::str::from_utf8(&data[16..]).ok()?;
+    let offer = body.strip_prefix(trickle::PREFIX);
+    let description = offer.unwrap_or(body);
+    WebRTCStream::endpoint_declares_all_ice(description).then_some((
+        id,
+        description,
+        offer.is_some(),
+    ))
 }
 
 async fn respond(
     session: Uuid,
     trial: Uuid,
     offer: String,
-    reply: impl FnOnce(Message),
+    remote: Option<trickle::Remote>,
+    mut reply: impl FnMut(Message),
 ) -> ResultType<()> {
-    let mut stream = Stream::WebRTC(direct_stream(&offer).await?);
-    let answer = gather(rtc(&mut stream)?).await?;
-    reply(signal(trial, &answer)?);
-    connected(&mut stream).await?;
+    let mut stream = Stream::WebRTC(direct_stream(&offer, remote.is_some()).await?);
+    if let Some(mut remote) = remote {
+        let receiver = rtc(&mut stream)?.clone();
+        let mut local = trickle::Local::new(trial, &receiver);
+        reply(signal(trial, receiver.local_endpoint())?);
+        // Keep ingestion pinned while sending local candidates. Adding a
+        // remote candidate can yield after the inbox has already consumed it.
+        let receive = async {
+            loop {
+                if let Err(error) = remote.add(&receiver).await {
+                    break error;
+                }
+            }
+        };
+        let wait = connected(&mut stream);
+        tokio::pin!(wait, receive);
+        loop {
+            tokio::select! {
+                result = &mut wait => break result?,
+                error = &mut receive => return Err(error),
+                candidate = local.next() => reply(candidate),
+            }
+        }
+    } else {
+        let answer = gather(rtc(&mut stream)?).await?;
+        reply(signal(trial, &answer)?);
+        connected(&mut stream).await?;
+    }
     crate::server::identity_handshake(&mut stream, true).await?;
     ensure!(
         stream.is_secured() && enabled(),
@@ -187,6 +380,14 @@ async fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_connectivity_separately_from_missing_mappings() {
+        assert_eq!(Failure::connectivity(true, true), Failure::Unreachable);
+        assert_eq!(Failure::connectivity(false, true), Failure::LocalMapping);
+        assert_eq!(Failure::connectivity(true, false), Failure::PeerMapping);
+        assert_eq!(Failure::connectivity(false, false), Failure::BothMappings);
+    }
 
     #[test]
     fn guest_nonces_and_ice_messages_are_bounded() {
@@ -220,15 +421,42 @@ pub(crate) async fn nat_fixture(
             let stun = request["stun"].as_str().context("isolated STUN")?;
             Config::set_option("ice-servers".into(), format!("stun:{stun}:3478"));
             let remote = request["endpoint"].as_str().unwrap_or_default();
-            let mut stream = Stream::WebRTC(direct_stream(remote).await?);
-            let endpoint = gather(rtc(&mut stream)?).await?;
+            let trickle = request["trickle"] == true;
+            let mut stream = Stream::WebRTC(direct_stream(remote, trickle).await?);
+            let rtc = rtc(&mut stream)?;
+            let endpoint = if trickle {
+                rtc.local_endpoint().to_owned()
+            } else {
+                gather(rtc).await?
+            };
             *state = Some(stream);
             json!(endpoint)
+        }
+        "late_mapping" => {
+            let stream = state.as_mut().context("no trial")?;
+            let mut candidates = rtc(stream)?
+                .take_local_ice_rx()
+                .context("missing candidates")?;
+            let mut first = None;
+            loop {
+                let json = candidates.recv().await.context("no replacement mapping")?;
+                if trickle::candidate(&json) != Some(true) {
+                    continue;
+                }
+                if let Some(initial) = &first {
+                    ensure!(initial != &json, "repeated mapping");
+                    break json!(json);
+                }
+                first = Some(json);
+            }
         }
         "connect" => {
             let stream = state.as_mut().context("no ICE offer")?;
             let endpoint = request["endpoint"].as_str().context("answer")?;
             rtc(stream)?.set_remote_endpoint(endpoint).await?;
+            if let Some(candidate) = request["candidate"].as_str() {
+                rtc(stream)?.add_remote_ice_candidate(candidate).await?;
+            }
             connected(stream).await?;
             let challenge = Uuid::new_v4();
             super::send_nonce(stream, challenge).await?;
@@ -241,6 +469,11 @@ pub(crate) async fn nat_fixture(
         }
         "echo" => {
             let mut stream = state.take().context("no ICE answer")?;
+            if let Some(candidate) = request["candidate"].as_str() {
+                rtc(&mut stream)?
+                    .add_remote_ice_candidate(candidate)
+                    .await?;
+            }
             connected(&mut stream).await?;
             let challenge = super::read_nonce(&mut stream).await?;
             super::send_nonce(&mut stream, challenge).await?;

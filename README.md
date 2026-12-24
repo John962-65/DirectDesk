@@ -41,7 +41,11 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 新版访客通过 ID 登录后，若首帧来自中继，双方启用 WebRTC 且允许直连时，DirectDesk 会在原会话中再次尝试 UDP 打洞。访客只需通过原有的密码或点击确认。试连期间可以继续操作，成功后标签显示「直连」。两端都需升级。严格的 NAT、UDP 封锁或候选线路质量差时，会继续使用中继。
 
-Linux 上已开启「代理协同」和「绑定出站网卡」的设备，会让这次试连的 IPv4 STUN 探测和后续打洞使用同一默认出口。代理协同还会为本机 ID 服务器、手动指定的中继和默认 STUN 服务增量添加直连排除。使用显式代理或强制中继时会遵守原连接策略。
+双方支持增量协商时，每发现一条候选线路就立即交换。STUN 丢包后会用同一个本地端口重试。若尚未连通，应用会分批尝试新的本地端口。与旧版协商时仍可交换完整的线路信息。只要试连还在进行，当前桌面和输入就继续走中继。
+
+如果一直显示「中继」，在工具栏打开「显示质量监测」。没有公网映射时，检查对应一端的 UDP 连通性。「已有映射，直连未通」表示双方都获得了地址，数据还没打通。直连成功后核对标签页和实际操作延迟。
+
+Windows 和 Linux 用户使用系统 TUN 时，可在「设置 → 常规 → WebRTC」下选择「ID 直连优先使用出口网卡」。该选项默认关闭，开启后 IPv4 STUN 探测和由此建立的直连可能绕过系统 TUN。Windows 仅在检测到唯一可用的有线或无线 IPv4 网关时指定出口。Linux 选择可用的默认网关，已开启「代理协同」和「绑定出站网卡」的私网设备沿用原有策略。显式应用代理和强制中继优先。
 
 登录时最多用 3 秒尝试私网连接。若桌面先通过 ID 中继打开，双方都支持会话切换时，DirectDesk 会在后台继续等候已配对设备的直连。它会复核对方身份，测量三次往返延迟，再通过候选线路试传一张当前桌面的关键帧。通过后，原标签页沿用本次登录，自动切到直连并释放原中继。取消登录或关闭最后一个会话后，后台自动回收临时转发，下次连接可复用原端口。
 
@@ -126,7 +130,9 @@ When both updated devices share a private network and the host allows incoming c
 
 After a relayed first frame, compatible desktops with WebRTC enabled can retry direct UDP inside the authorized ID session. This works for unpaired guests. The existing relay carries video and input during the trial. A verified switch changes the badge to **Direct**. Restricted NAT, blocked UDP or poor trial quality can keep the session on the relay.
 
-On Linux, enabling both proxy coordination and outbound device binding keeps the IPv4 STUN mapping and subsequent ICE checks on the same default uplink. Proxy coordination can add the local ID server, configured relay and default STUN addresses to the TUN exclusion list.
+Compatible peers exchange ICE candidates as they appear. The app retries lost STUN requests on the original socket and tries fresh local ports in small batches while a direct path is pending. Older peers can still exchange complete descriptions. **Show quality monitor** distinguishes missing mappings on each side, unreachable peers, and handshake or identity failures.
+
+On Windows and Linux, the local **Settings → General → WebRTC** uplink option is off by default. Enabling it can route IPv4 STUN and subsequent direct traffic outside a system TUN. Windows requires a single eligible Ethernet or Wi-Fi gateway. Linux uses a live default gateway and also honors the original paired profile with proxy coordination and outbound binding enabled. Explicit application proxies and forced relay take precedence. Proxy coordination can add the local ID server, configured relay and default STUN addresses to the TUN exclusion list.
 
 DirectDesk tries the private path for up to three seconds before login. If the first frame arrives over an ID relay, two compatible peers can still switch to an available paired LAN or P2P path in the same tab. The controller verifies the host again. The host measures three round trips and sends a copy of a fresh keyframe over the candidate path. The relay carries input and video throughout the trial. It closes on a successful switch, preserving the existing login. A slow trial or missing frame keeps the relay active and schedules a retry. Hover over the relay badge to see the trial status. **Show quality monitor** distinguishes the trial latency and video delivery time from the current connection metrics.
 

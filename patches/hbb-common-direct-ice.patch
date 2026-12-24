@@ -1,13 +1,27 @@
 diff --git a/src/webrtc.rs b/src/webrtc.rs
-index f33f914..0cebf61 100644
+index f33f914..5483767 100644
 --- a/src/webrtc.rs
 +++ b/src/webrtc.rs
-@@ -573,12 +573,32 @@ impl WebRTCStream {
+@@ -258,6 +258,13 @@ impl Clone for WebRTCStream {
+     }
+ }
+ 
++use webrtc::util::vnet::net::IceUplink;
++
++struct DirectTrial {
++    uplink: Option<IceUplink>,
++    trickle: bool,
++}
++
+ impl WebRTCStream {
+     #[inline]
+     fn get_remote_offer(endpoint: &str) -> ResultType<String> {
+@@ -573,12 +580,33 @@ impl WebRTCStream {
          remote_endpoint: &str,
          force_relay: bool,
          ms_timeout: u64,
 +    ) -> ResultType<Self> {
-+        Self::open(remote_endpoint, force_relay, ms_timeout, false, None).await
++        Self::open(remote_endpoint, force_relay, ms_timeout, None).await
 +    }
 +
 +    /// A post-login trial belongs to one authenticated desktop. Never share
@@ -15,60 +29,67 @@ index f33f914..0cebf61 100644
 +    pub async fn new_direct(
 +        remote_endpoint: &str,
 +        ms_timeout: u64,
-+        uplink: Option<String>,
++        uplink: Option<IceUplink>,
++        trickle: bool,
 +    ) -> ResultType<Self> {
-+        Self::open(remote_endpoint, false, ms_timeout, true, uplink).await
++        let direct = DirectTrial { uplink, trickle };
++        Self::open(remote_endpoint, false, ms_timeout, Some(direct)).await
 +    }
 +
 +    async fn open(
 +        remote_endpoint: &str,
 +        force_relay: bool,
 +        ms_timeout: u64,
-+        trial: bool,
-+        uplink: Option<String>,
++        direct: Option<DirectTrial>,
      ) -> ResultType<Self> {
          let Some(rt) = WEBRTC_RT.as_ref() else {
              return Err(anyhow::anyhow!("WebRTC I/O runtime unavailable"));
          };
          let remote_endpoint = remote_endpoint.to_owned();
 -        rt.spawn(Self::new_inner(remote_endpoint, force_relay, ms_timeout))
-+        rt.spawn(Self::new_inner(remote_endpoint, force_relay, ms_timeout, trial, uplink))
++        rt.spawn(Self::new_inner(remote_endpoint, force_relay, ms_timeout, direct))
              .await
              .map_err(|err| anyhow::anyhow!("WebRTC setup task failed: {}", err))??
              .into_inner()
-@@ -589,6 +609,8 @@ impl WebRTCStream {
+@@ -589,6 +617,7 @@ impl WebRTCStream {
          remote_endpoint: String,
          force_relay: bool,
          ms_timeout: u64,
-+        trial: bool,
-+        uplink: Option<String>,
++        direct: Option<DirectTrial>,
      ) -> ResultType<NewStreamHandoff> {
          // The endpoint contains a Base64-encoded SDP with host addresses and live ICE
          // credentials. Log only its size so debug logs cannot disclose that information.
-@@ -604,7 +626,7 @@ impl WebRTCStream {
+@@ -604,7 +633,8 @@ impl WebRTCStream {
  
          let mut key = Self::get_key_for_sdp_json(&remote_offer)?;
          let start_local_offer = remote_offer.is_empty();
 -        if !key.is_empty() {
++        let trial = direct.is_some();
 +        if !trial && !key.is_empty() {
              // Claim inside the lock: `close_if_abandoned` commits under it too, so this hit
              // either registers in time to call that close off, or finds the entry already rejected.
              let cached = {
-@@ -631,6 +653,13 @@ impl WebRTCStream {
+@@ -631,12 +661,15 @@ impl WebRTCStream {
          }
          // Create a SettingEngine and enable Detach
          let mut s = SettingEngine::default();
-+        #[cfg(target_os = "linux")]
-+        if let Some(name) = uplink {
-+            let network = webrtc::util::vnet::net::Net::new(None).with_ipv4_uplink(name);
++        if let Some(mode) = direct {
++            let network = webrtc::util::vnet::net::Net::new(None)
++                .for_direct_ice(mode.uplink, mode.trickle);
 +            s.set_vnet(Some(Arc::new(network)));
 +        }
-+        #[cfg(not(target_os = "linux"))]
-+        let _ = uplink;
          s.detach_data_channels();
          s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
-         // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
-@@ -656,8 +685,14 @@ impl WebRTCStream {
+-        // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
+-        // desktop controller keeps the crate default so it stays an unchanged comparison
+-        // point while the persistence experiment runs on the controlled side.
+-        if !remote_endpoint.is_empty() {
++        // Keep both sides checking throughout the authenticated trial.
++        if trial || !remote_endpoint.is_empty() {
+             s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
+         }
+         // fe80::/10 can only be bound together with a scope id, which `IpAddr` cannot carry, so
+@@ -656,8 +689,14 @@ impl WebRTCStream {
          let api = APIBuilder::new().with_setting_engine(s).build();
  
          // Prepare the configuration, get ICE servers from config
@@ -84,7 +105,7 @@ index f33f914..0cebf61 100644
              ice_transport_policy: if force_relay {
                  RTCIceTransportPolicy::Relay
              } else {
-@@ -850,7 +885,7 @@ impl WebRTCStream {
+@@ -850,7 +889,7 @@ impl WebRTCStream {
                      endpoint.len()
                  );
                  let k = Self::get_key_for_sdp(&sdp)?;
@@ -93,7 +114,7 @@ index f33f914..0cebf61 100644
                  Ok((k, endpoint))
              } else {
                  let sdp = serde_json::from_str::<RTCSessionDescription>(&remote_offer)?;
-@@ -864,7 +899,7 @@ impl WebRTCStream {
+@@ -864,7 +903,7 @@ impl WebRTCStream {
                      endpoint.len()
                  );
                  let k = Self::get_key_for_sdp(&sdp)?;
@@ -102,7 +123,7 @@ index f33f914..0cebf61 100644
                  Ok((k, endpoint))
              }
          }
-@@ -907,6 +942,9 @@ impl WebRTCStream {
+@@ -907,6 +946,9 @@ impl WebRTCStream {
              disconnected,
              max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
          };
@@ -112,7 +133,7 @@ index f33f914..0cebf61 100644
          // Insert into the session cache, but never `await pc.close()` while holding this lock:
          // `close()` fires the peer-connection-state handler inline, which itself locks SESSIONS,
          // self-deadlocking the whole process. Resolve any duplicate off-lock.
-@@ -951,6 +989,12 @@ impl WebRTCStream {
+@@ -951,6 +993,12 @@ impl WebRTCStream {
          // gathered host/srflx/relay candidates.
          let mut gather_complete = self.pc.gathering_complete_promise().await;
          let _gathering_channel_closed = gather_complete.recv().await;
@@ -125,21 +146,42 @@ index f33f914..0cebf61 100644
          let Some(local_desc) = self.pc.local_description().await else {
              return Err(anyhow::anyhow!("Local desc is not set"));
          };
-@@ -2539,7 +2583,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
+@@ -1088,6 +1136,20 @@ impl WebRTCStream {
+         )
+     }
+ 
++    /// Used for a coarse failure category, never expose the addresses in SDP.
++    pub async fn has_stun_mapping(&self) -> bool {
++        self.pc.local_description().await.is_some_and(|description| {
++            description.sdp.lines().any(|line| {
++                line.starts_with("a=candidate:") && line.contains(" typ srflx ")
++            })
++        })
++    }
++
++    /// Separate connectivity failures from a later DTLS or SCTP timeout.
++    pub async fn has_direct_pair(&self) -> bool {
++        self.pc.sctp().transport().ice_transport().get_selected_candidate_pair().await.is_some()
++    }
++
+     /// Whether the nominated pair reaches the peer over IPv6 — `None` before one is selected.
+     /// The remote side on purpose: it is the address the peer is actually reached at, which the
+     /// rendezvous-observed address the session is otherwise identified by cannot report.
+@@ -2539,7 +2601,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
          let builder = WEBRTC_RT
              .as_ref()
              .expect("WebRTC I/O runtime")
 -            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
-+            .spawn(WebRTCStream::new_inner(String::new(), false, 20000, false, None))
++            .spawn(WebRTCStream::new_inner(String::new(), false, 20000, None))
              .await
              .expect("setup task")
              .expect("offerer builds");
-@@ -2579,7 +2623,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
+@@ -2579,7 +2641,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
          let builder = WEBRTC_RT
              .as_ref()
              .expect("WebRTC I/O runtime")
 -            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
-+            .spawn(WebRTCStream::new_inner(String::new(), false, 20000, false, None))
++            .spawn(WebRTCStream::new_inner(String::new(), false, 20000, None))
              .await
              .expect("setup task")
              .expect("offerer builds");

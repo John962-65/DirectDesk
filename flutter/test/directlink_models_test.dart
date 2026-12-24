@@ -703,6 +703,20 @@ void main() {
     expect(find.text('99 ms'), findsNothing);
     await show('ice_failed', '');
     expect(find.text('ID 打洞未成功，稍后重试'), findsOneWidget);
+    for (final item in {
+      'ice_signal': '直连协商未完成',
+      'ice_local_mapping': '本机未获得公网映射',
+      'ice_peer_mapping': '未收到对端公网映射',
+      'ice_no_mapping': '双方均无公网映射',
+      'ice_unreachable': '已有映射，直连未通',
+      'ice_handshake': '直连握手未完成',
+      'ice_identity': '直连身份验证未通过',
+    }.entries) {
+      await show(item.key, '234');
+      expect(find.text(item.value), findsOneWidget);
+      expect(find.text('中继'), findsOneWidget);
+      expect(find.text('234 ms'), findsNothing);
+    }
     await show('waiting', '');
     expect(find.text('等待私网直连'), findsOneWidget);
     expect(find.text('中继'), findsOneWidget);

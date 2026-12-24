@@ -243,10 +243,13 @@ def private(binary, bundle, managed, id_mode, outage, video):
     if ice:
         if str(os.stat("/proc/self/ns/net").st_ino) == os.environ.get("DIRECTDESK_LAB_PARENT_NET", "") or not os.environ.get("DIRECTDESK_LAB_PARENT_NET"):
             raise RuntimeError("isolated ICE network required")
-        if id_mode != "ice-blocked":
+        def enable_direct():
             run(["ip", "link", "add", "ice0", "type", "dummy"])
             run(["ip", "addr", "add", "192.0.2.21/24", "dev", "ice0"])
             run(["ip", "link", "set", "ice0", "up"])
+
+        if id_mode != "ice-blocked":
+            enable_direct()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
     run(
@@ -548,7 +551,13 @@ def private(binary, bundle, managed, id_mode, outage, video):
             if ice:
                 assert relay_active(), "signed relay must deliver the first frame"
                 started = time.monotonic()
-                if id_mode == "ice":
+                if id_mode == "ice-blocked":
+                    screen.wait("missing mappings leave relay active", lambda: screen.find("双方均无公网映射"), timeout=28)
+                    assert relay_active() and windows() == [win]
+                    enable_direct()
+                    started = time.monotonic()
+                    print("PASS missing mappings diagnosed, restoring UDP without reauthentication", flush=True)
+                if id_mode in ("ice", "ice-blocked"):
                     def switched():
                         assert not screen.find("Remember password", exact=True)
                         if not relay_active():
@@ -558,9 +567,6 @@ def private(binary, bundle, managed, id_mode, outage, video):
                     screen.wait("unpaired live WebRTC switch", switched, timeout=32)
                     screen.see("直连")
                     print(f"PASS unpaired ID switched from relay to WebRTC in {time.monotonic() - started:.2f}s", flush=True)
-                elif id_mode == "ice-blocked":
-                    screen.wait("failed ICE keeps the original desktop", lambda: screen.find("ID 打洞未成功"), timeout=28)
-                    assert relay_active()
                 else:
                     screen.see("中继")
                     time.sleep(5)
@@ -570,7 +576,7 @@ def private(binary, bundle, managed, id_mode, outage, video):
                 check_pointer()
                 assert not screen.find("Remember password", exact=True)
                 assert windows() == [win] and not (root / "client.pid").exists()
-                assert relay_active() == (id_mode != "ice")
+                assert relay_active() == (id_mode == "ice-forced")
                 print(f"PASS {id_mode} keeps real video and mouse input in the original guest session", flush=True)
             elif id_mode == "native":
                 assert not relay_active(), "a faster relay displaced the signed direct connection"

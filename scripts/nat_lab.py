@@ -14,6 +14,7 @@ from spike_node import identity, lab
 # All three routes are RFC 5737 documentation prefixes. There is no external uplink.
 WAN = "192.0.2.1"
 OTHER = "192.0.2.2"
+LOSSY_STUN = "192.0.2.3"
 GATEWAYS = {"host": "192.0.2.10", "client": "192.0.2.20"}
 
 
@@ -80,13 +81,14 @@ def start_stun(stack):
     # The clients only need a Binding success response with their mapped
     # address. Requests for a changed source would fail the inbound filter.
     listeners = []
-    for address in (WAN, OTHER):
+    for address in (WAN, OTHER, LOSSY_STUN):
         sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         sock.bind((address, 3478))
         listeners.append(sock)
     stop = threading.Event()
 
     def serve():
+        attempts = {}
         while not stop.is_set():
             for sock in select.select(listeners, [], [], 0.2)[0]:
                 packet, src = sock.recvfrom(2048)
@@ -98,7 +100,21 @@ def start_stun(stack):
                     continue
                 ipv4 = int.from_bytes(socket.inet_aton(src[0]), "big")
                 mapped = struct.pack("!HHHHI", 0x20, 8, 1, src[1] ^ 0x2112, ipv4 ^ 0x2112A442)
-                sock.sendto(b"\x01\x01\x00\x0c" + packet[4:20] + mapped, src)
+                response = b"\x01\x01\x00\x0c" + packet[4:20] + mapped
+                if sock.getsockname()[0] == LOSSY_STUN:
+                    # Drop the first packet. Then use a stale transaction,
+                    # a Binding Error, and a valid reply from a different
+                    # source. Only the third request gets a usable reply.
+                    key = (src, packet[8:20])
+                    attempts[key] = attempts.get(key, 0) + 1
+                    if attempts[key] == 1:
+                        continue
+                    if attempts[key] == 2:
+                        sock.sendto(response[:8] + bytes(12) + mapped, src)
+                        sock.sendto(b"\x01\x11" + response[2:], src)
+                        listeners[0].sendto(response, src)
+                        continue
+                sock.sendto(response, src)
 
     worker = threading.Thread(target=serve)
     worker.start()
@@ -119,7 +135,7 @@ def setup(stack, bins):
     os.environ["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().strip()
     subprocess.run(["ip", "link", "add", "wan", "type", "bridge"], check=True)
     subprocess.run(["ip", "link", "set", "wan", "up"], check=True)
-    for address in (WAN, OTHER):
+    for address in (WAN, OTHER, LOSSY_STUN):
         subprocess.run(["ip", "addr", "add", address + "/24", "dev", "wan"], check=True)
     gateway("host", "198.51.100")
     gateway("client", "203.0.113")
@@ -160,14 +176,23 @@ def guest_ice(host, client):
     for name in GATEWAYS:
         route = subprocess.check_output(["ip", "-n", name, "-j", "route", "get", WAN, "ipproto", "udp"])
         assert json.loads(route)[0]["dev"] == "test-tun"
-    offer = client.call("fixture_guest_ice", stage="offer", stun=WAN)
-    answer = host.call("fixture_guest_ice", stage="answer", endpoint=offer, stun=WAN)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        server = pool.submit(host.call, "fixture_guest_ice", stage="echo")
-        assert client.call("fixture_guest_ice", stage="connect", endpoint=answer)
-        assert server.result(timeout=18)
-    host.call("fixture_guest_ice", stage="close")
-    print("PASS ID WebRTC ICE and bidirectional data through two port-restricted NATs with TUN policy", flush=True)
+    for trickle in (False, True):
+        started = time.monotonic()
+        offer = client.call("fixture_guest_ice", stage="offer", stun=LOSSY_STUN, trickle=trickle)
+        answer = host.call("fixture_guest_ice", stage="answer", endpoint=offer, stun=LOSSY_STUN, trickle=trickle)
+        local = remote = None
+        if trickle:
+            # Signal only fresh mappings, discarding the first set and every host address.
+            local = client.call("fixture_guest_ice", stage="late_mapping")
+            remote = host.call("fixture_guest_ice", stage="late_mapping")
+        assert time.monotonic() - started >= 2.8, "accepted stale STUN response"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            server = pool.submit(host.call, "fixture_guest_ice", stage="echo", candidate=local)
+            assert client.call("fixture_guest_ice", stage="connect", endpoint=answer, candidate=remote)
+            assert server.result(timeout=18)
+        host.call("fixture_guest_ice", stage="close")
+        mode = "late mappings only" if trickle else "legacy SDP"
+        print(f"PASS ID WebRTC echo through dual NAT and TUN after lost and stale STUN responses ({mode})", flush=True)
 
 
 def verify(host, client, seed, bins, wait):

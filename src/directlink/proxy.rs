@@ -114,21 +114,61 @@ async fn local_request(request: Native) -> Option<serde_json::Value> {
     }
 }
 
-// Only a local profile can opt in. Never install routes for addresses
-// advertised by guests. Re-evaluate the main route for each new trial.
+// A local desktop can opt in without creating a private network. An
+// authenticated guest can supply candidates, never an interface or a route.
+#[cfg(any(windows, target_os = "linux"))]
+fn id_uplink_enabled() -> bool {
+    // The local user may toggle this in a GUI separate from the server.
+    hbb_common::config::LocalConfig::get_option_from_file("allow-directdesk-id-uplink") == "Y"
+}
+
+#[cfg(windows)]
+pub(crate) async fn ice_uplink() -> Option<u32> {
+    if Config::is_proxy() || use_ws() || !id_uplink_enabled() {
+        return None;
+    }
+    let interfaces = tokio::task::spawn_blocking(default_net::get_interfaces);
+    let interfaces = tokio::time::timeout(Duration::from_millis(600), interfaces)
+        .await
+        .ok()?
+        .ok()?;
+    single_ipv4_gateway(interfaces)
+}
+
+#[cfg(any(windows, test))]
+fn single_ipv4_gateway(interfaces: Vec<default_net::Interface>) -> Option<u32> {
+    use default_net::interface::InterfaceType;
+    let mut choices = interfaces.into_iter().filter(|iface| {
+        matches!(
+            iface.if_type,
+            InterfaceType::Ethernet | InterfaceType::Wireless80211
+        ) && iface.is_up()
+            && iface.index != 0
+            && !iface.ipv4.is_empty()
+            && iface.gateway.as_ref().is_some_and(|gateway| {
+                gateway.ip_addr.is_ipv4() && !gateway.ip_addr.is_unspecified()
+            })
+    });
+    // Multiple live gateways are ambiguous. Keep the system route in that case.
+    let index = choices.next()?.index;
+    choices.next().is_none().then_some(index)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) async fn ice_uplink() -> Option<String> {
     if Config::is_proxy() || use_ws() {
         return None;
     }
-    let flag = tokio::time::timeout(
-        Duration::from_millis(400),
-        local_request(Native::IceBinding),
-    )
-    .await
-    .ok()??;
-    if flag.as_bool() != Some(true) {
-        return None;
+    if !id_uplink_enabled() {
+        let flag = tokio::time::timeout(
+            Duration::from_millis(400),
+            local_request(Native::IceBinding),
+        )
+        .await
+        .ok()??;
+        if flag.as_bool() != Some(true) {
+            return None;
+        }
     }
     let routes = std::fs::read_to_string("/proc/net/route").ok()?;
     default_uplink(&routes, |name| {
@@ -222,6 +262,31 @@ pub(super) async fn watch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_binding_requires_one_live_lan_gateway() {
+        use default_net::{interface::InterfaceType, ip::Ipv4Net, Gateway, Interface};
+        let mut wifi = Interface::dummy();
+        wifi.index = 7;
+        wifi.flags = 1;
+        wifi.if_type = InterfaceType::Wireless80211;
+        wifi.ipv4.push(Ipv4Net::new([192, 0, 2, 8].into(), 24));
+        wifi.gateway = Some(Gateway {
+            ip_addr: IpAddr::from([192, 0, 2, 1]),
+            ..Gateway::new()
+        });
+        let mut second = wifi.clone();
+        second.index = 12;
+        second.if_type = InterfaceType::Ethernet;
+        assert_eq!(
+            single_ipv4_gateway(vec![wifi.clone(), second.clone()]),
+            None
+        );
+        second.flags = 0;
+        assert_eq!(single_ipv4_gateway(vec![wifi.clone(), second]), Some(7));
+        wifi.gateway = None;
+        assert_eq!(single_ipv4_gateway(vec![wifi]), None);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

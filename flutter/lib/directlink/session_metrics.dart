@@ -45,6 +45,13 @@ class RouteTrial {
     final label = switch (status) {
       'ice' => '正在尝试 ID 直连',
       'ice_failed' => 'ID 打洞未成功，稍后重试',
+      'ice_signal' => '直连协商未完成',
+      'ice_local_mapping' => '本机未获得公网映射',
+      'ice_peer_mapping' => '未收到对端公网映射',
+      'ice_no_mapping' => '双方均无公网映射',
+      'ice_unreachable' => '已有映射，直连未通',
+      'ice_handshake' => '直连握手未完成',
+      'ice_identity' => '直连身份验证未通过',
       'waiting' => '等待私网直连',
       'probing' => '测试直连速度',
       'verifying' => '验证直连画面',

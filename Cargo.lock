@@ -10105,7 +10105,6 @@ dependencies = [
 [[package]]
 name = "webrtc-ice"
 version = "0.13.0"
-source = "git+https://github.com/rustdesk-org/webrtc?rev=49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63#49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -10207,6 +10206,7 @@ dependencies = [
  "thiserror 1.0.61",
  "tokio",
  "winapi 0.3.9",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

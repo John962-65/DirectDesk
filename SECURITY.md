@@ -16,9 +16,13 @@ An unpaired guest can try direct WebRTC after the first frame when both endpoint
 
 For either path, an expiring single-use ticket binds the trial to its session and path type. The original authenticated session must claim the ticket before any preview. A fresh keyframe receipt on the candidate path and a matching commit on the original stream authorize the switch. Existing login permissions carry over. Private-network membership and trusted-device grants require separate enrollment.
 
+With incremental signaling, each trial has a random identifier and accepts at most 24 candidate messages of up to 1 KiB each. DirectDesk filters address families, UDP transport, component and candidate type before adding a candidate. The original authenticated, encrypted session carries all trial messages. Retransmissions use the original socket, check the STUN server address and transaction ID, and require a Binding Success response. A pending trial can allocate up to four additional IPv4 STUN sockets in two batches. Selection or closure stops outstanding direct STUN attempts. Older clients use a bounded SDP exchange.
+
 Failed trials release the candidate and keep the relay. A committed switch closes the original relay. A later loss of guest WebRTC connectivity can require reconnection. Private recovery depends on the overlay policy and route convergence. A self-hosted overlay may use its own relay. LAN-only and community P2P-only modes require a working direct path.
 
 When proxy coordination is enabled, the local user agent can add public addresses for the locally configured ID service, relay and default STUN servers to Mihomo's TUN exclusions. Entries affect system routing to these addresses. Guest-provided ICE candidates never supply exclusion rules. On Linux a profile with both proxy coordination and device binding enabled can bind the trial's IPv4 STUN sockets to the selected uplink.
+
+Windows and Linux users can also allow the ID trial to use a local gateway without pairing. This separate local option defaults to off. It may bypass a system TUN and reveal the uplink address to the selected STUN servers and the authenticated remote desktop peer. It applies to the trial's IPv4 STUN sockets and direct data on those sockets. The peer cannot select a network adapter or change routing policy. Windows keeps system routing when multiple eligible gateways are present.
 
 Each private desktop socket holds an independent lease on the stable loopback port. In service mode the protected IPC connection owns that lease. Cancelling login, closing the last session or exiting the controller releases its claim. The daemon reclaims unused forwards during its health check. The background tunnel and other active clients keep their own leases.
 

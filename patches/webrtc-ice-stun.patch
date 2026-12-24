@@ -1,0 +1,245 @@
+diff --git a/ice/Cargo.toml b/ice/Cargo.toml
+index 18324538..9e912965 100644
+--- a/ice/Cargo.toml
++++ b/ice/Cargo.toml
+@@ -11,9 +11,9 @@ repository = "https://github.com/webrtc-rs/webrtc/tree/master/ice"
+ 
+ [dependencies]
+ util = { version = "0.11.0", path = "../util", package = "webrtc-util", default-features = false, features = ["conn", "vnet", "sync"] }
+-turn = { version = "0.10.0", path = "../turn" }
+-stun = { version = "0.8.0", path = "../stun" }
+-mdns = { version = "0.9.0", path = "../mdns", package = "webrtc-mdns" }
++turn = { version = "0.10.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
++stun = { version = "0.8.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
++mdns = { version = "0.9.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63", package = "webrtc-mdns" }
+ 
+ arc-swap = "1"
+ async-trait = "0.1"
+diff --git a/ice/src/agent/agent_gather.rs b/ice/src/agent/agent_gather.rs
+index 899908ad..3aac41fe 100644
+--- a/ice/src/agent/agent_gather.rs
++++ b/ice/src/agent/agent_gather.rs
+@@ -616,7 +616,19 @@ impl Agent {
+                 continue;
+             }
+ 
+-            for url in &urls {
++            // Only a trickle-capable ID peer can use a late mapping. Two
++            // small waves give restrictive NATs fresh local ports while the
++            // authenticated relay stays active. Never guess a remote port.
++            let retry =
++                network_type.is_ipv4() && matches!(net.as_ref(), Net::DirectIfs(_, _, true));
++            let extra = if retry { urls.len().min(4) } else { 0 };
++            let immediate = urls.iter().map(|url| (url, 0));
++            let delayed = urls
++                .iter()
++                .take(extra)
++                .enumerate()
++                .map(|(i, url)| (url, if i < 2 { 2000 } else { 4400 }));
++            for (url, delay_ms) in immediate.chain(delayed) {
+                 let network = network_type.to_string();
+                 let is_ipv4 = network_type.is_ipv4();
+                 let url = url.clone();
+@@ -627,6 +639,18 @@ impl Agent {
+                 tokio::spawn(async move {
+                     let _d = w;
+ 
++                    let mut stop = agent_internal2.direct_stop.as_ref().map(|s| s.subscribe());
++                    if let Some(stop) = &mut stop {
++                        if *stop.borrow() {
++                            return Ok(());
++                        }
++                        if delay_ms > 0 {
++                            tokio::select! {
++                                _ = stop.changed() => return Ok(()),
++                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
++                            }
++                        }
++                    }
+                     let host_port = format!("{}:{}", url.host, url.port);
+                     let server_addr = match net2.resolve_addr(is_ipv4, &host_port).await {
+                         Ok(addr) => addr,
+@@ -665,7 +689,16 @@ impl Agent {
+                         }
+                     };
+ 
+-                    let xoraddr =
++                    let xoraddr = if let Some(stop) = &mut stop {
++                        tokio::select! {
++                            biased;
++                            _ = stop.changed() => return Ok(()),
++                            result = direct_mapping(&conn, server_addr) => match result {
++                                Ok(address) => address,
++                                Err(_) => return Ok(()),
++                            }
++                        }
++                    } else {
+                         match get_xormapped_addr(&conn, server_addr, STUN_GATHER_TIMEOUT).await {
+                             Ok(xoraddr) => xoraddr,
+                             Err(err) => {
+@@ -678,7 +711,11 @@ impl Agent {
+                                 );
+                                 return Ok(());
+                             }
+-                        };
++                        }
++                    };
++                    if stop.as_ref().is_some_and(|stop| *stop.borrow()) {
++                        return Ok(());
++                    }
+ 
+                     let (ip, port) = (xoraddr.ip, xoraddr.port);
+ 
+diff --git a/ice/src/agent/agent_internal.rs b/ice/src/agent/agent_internal.rs
+index 6532f7f7..25f0d5b9 100644
+--- a/ice/src/agent/agent_internal.rs
++++ b/ice/src/agent/agent_internal.rs
+@@ -66,6 +66,8 @@ pub struct AgentInternal {
+     // the following variables won't be changed after init_with_defaults()
+     pub(crate) insecure_skip_verify: bool,
+     pub(crate) max_binding_requests: u16,
++    // One-shot ID agents can cancel delayed and in-flight STUN workers.
++    pub(super) direct_stop: Option<tokio::sync::watch::Sender<bool>>,
+     pub(crate) host_acceptance_min_wait: Duration,
+     pub(crate) srflx_acceptance_min_wait: Duration,
+     pub(crate) prflx_acceptance_min_wait: Duration,
+@@ -127,6 +129,8 @@ impl AgentInternal {
+ 
+             //won't change after init_with_defaults()
+             max_binding_requests: 0,
++            direct_stop: matches!(config.net.as_deref(), Some(Net::DirectIfs(..)))
++                .then(|| tokio::sync::watch::Sender::new(false)),
+             host_acceptance_min_wait: Duration::from_secs(0),
+             srflx_acceptance_min_wait: Duration::from_secs(0),
+             prflx_acceptance_min_wait: Duration::from_secs(0),
+@@ -338,6 +342,9 @@ impl AgentInternal {
+         if let Some(p) = p {
+             p.nominated.store(true, Ordering::SeqCst);
+             self.agent_conn.selected_pair.store(Some(p));
++            if let Some(stop) = &self.direct_stop {
++                stop.send_replace(true);
++            }
+ 
+             self.update_connection_state(ConnectionState::Connected)
+                 .await;
+@@ -376,6 +383,10 @@ impl AgentInternal {
+                     self.get_name(),
+                 );
+             }
++            let direct_ms = self
++                .direct_stop
++                .as_ref()
++                .map(|_| self.start_time.lock().elapsed().as_millis() as u64);
+             for p in &mut *checklist {
+                 let p_state = p.state.load(Ordering::SeqCst);
+                 if p_state == CandidatePairState::Waiting as u8 {
+@@ -394,6 +405,17 @@ impl AgentInternal {
+                     p.state
+                         .store(CandidatePairState::Failed as u8, Ordering::SeqCst);
+                 } else {
++                    if let Some(now) = direct_ms {
++                        // New candidates wake every pair. Pace retries by time,
++                        // not by how many adapters or STUN replies there are.
++                        if now < p.next_direct_check_ms.load(Ordering::Relaxed) {
++                            continue;
++                        }
++                        let attempt = p.binding_request_count.load(Ordering::Relaxed);
++                        let backoff = 200u64 << attempt.min(3);
++                        p.next_direct_check_ms
++                            .store(now + backoff, Ordering::Relaxed);
++                    }
+                     p.binding_request_count.fetch_add(1, Ordering::SeqCst);
+                     let local = p.local.clone();
+                     let remote = p.remote.clone();
+@@ -566,6 +588,12 @@ impl AgentInternal {
+         let network_type = c.network_type();
+         {
+             let mut local_candidates = self.local_candidates.lock().await;
++            // A STUN response may race with close(). Check while holding
++            // the same lock as delete_all_candidates, after starting the
++            // reader so that the normal caller can close it on rejection.
++            if self.direct_stop.as_ref().is_some_and(|stop| *stop.borrow()) {
++                return Err(Error::ErrClosed);
++            }
+             if let Some(cands) = local_candidates.get(&network_type) {
+                 for cand in cands {
+                     if cand.equal(&**c) {
+@@ -619,6 +647,9 @@ impl AgentInternal {
+                 return Err(Error::ErrClosed);
+             }
+             done_tx.take();
++            if let Some(stop) = &self.direct_stop {
++                stop.send_replace(true);
++            }
+         };
+         self.delete_all_candidates().await;
+         {
+diff --git a/ice/src/candidate/mod.rs b/ice/src/candidate/mod.rs
+index dbc814d6..12a4fc41 100644
+--- a/ice/src/candidate/mod.rs
++++ b/ice/src/candidate/mod.rs
+@@ -232,6 +232,7 @@ pub struct CandidatePair {
+     pub remote: Arc<dyn Candidate + Send + Sync>,
+     pub local: Arc<dyn Candidate + Send + Sync>,
+     pub(crate) binding_request_count: AtomicU16,
++    pub(crate) next_direct_check_ms: portable_atomic::AtomicU64,
+     pub(crate) state: AtomicU8, // convert it to CandidatePairState,
+     pub(crate) nominated: AtomicBool,
+     pub(crate) nominate_on_binding_success: AtomicBool,
+@@ -245,6 +246,7 @@ impl Default for CandidatePair {
+             local: Arc::new(CandidateBase::default()),
+             state: AtomicU8::new(CandidatePairState::Waiting as u8),
+             binding_request_count: AtomicU16::new(0),
++            next_direct_check_ms: portable_atomic::AtomicU64::new(0),
+             nominated: AtomicBool::new(false),
+             nominate_on_binding_success: AtomicBool::new(false),
+         }
+@@ -298,6 +300,7 @@ impl CandidatePair {
+             local,
+             state: AtomicU8::new(CandidatePairState::Waiting as u8),
+             binding_request_count: AtomicU16::new(0),
++            next_direct_check_ms: portable_atomic::AtomicU64::new(0),
+             nominated: AtomicBool::new(false),
+             nominate_on_binding_success: AtomicBool::new(false),
+         }
+diff --git a/ice/src/util/mod.rs b/ice/src/util/mod.rs
+index 58cdfd03..a30bb620 100644
+--- a/ice/src/util/mod.rs
++++ b/ice/src/util/mod.rs
+@@ -66,6 +66,36 @@ pub async fn get_xormapped_addr(
+ 
+ const MAX_MESSAGE_SIZE: usize = 1280;
+ 
++// Retry a lost STUN binding on the same socket. Only a matching response
++// from the selected server can advertise a mapping to the authenticated peer.
++pub(crate) async fn direct_mapping(
++    conn: &Arc<dyn Conn + Send + Sync>,
++    server: SocketAddr,
++) -> Result<XorMappedAddress> {
++    let mut request = Message::new();
++    request.build(&[Box::new(BINDING_REQUEST), Box::new(TransactionId::new())])?;
++    let mut buf = [0u8; MAX_MESSAGE_SIZE];
++    for delay in [500, 1000, 2000] {
++        conn.send_to(&request.raw, server).await?;
++        let until = tokio::time::Instant::now() + Duration::from_millis(delay);
++        while let Ok(received) = tokio::time::timeout_at(until, conn.recv_from(&mut buf)).await {
++            let (size, source) = received?;
++            if source != server || size < 20 || buf[4..20] != request.raw[4..20] {
++                continue;
++            }
++            let mut response = Message::new();
++            response.raw = buf[..size].to_vec();
++            if response.decode().is_err() || response.typ != BINDING_SUCCESS {
++                continue;
++            }
++            let mut address = XorMappedAddress::default();
++            address.get_from(&response)?;
++            return Ok(address);
++        }
++    }
++    Err(Error::Other("STUN binding timed out".into()))
++}
++
+ pub async fn stun_request(
+     conn: &Arc<dyn Conn + Send + Sync>,
+     server_addr: SocketAddr,

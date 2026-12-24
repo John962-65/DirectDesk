@@ -98,7 +98,24 @@ diff --git a/flutter/lib/desktop/pages/desktop_setting_page.dart b/flutter/lib/d
 index 77d445f..819a588 100644
 --- a/flutter/lib/desktop/pages/desktop_setting_page.dart
 +++ b/flutter/lib/desktop/pages/desktop_setting_page.dart
-@@ -1463,9 +1463,11 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
+@@ -953,6 +953,16 @@
+         isServer: false,
+         update: (_) => setState(() {}),
+       ),
++      if (!isWeb && (isWindows || isLinux) &&
++          mainGetLocalBoolOptionSync(kOptionEnableWebrtc))
++        Tooltip(
++          message: '仅用于 ID 会话的 IPv4 直连试测和直连数据，可能绕过系统 TUN。显式代理和强制中继优先。',
++          child: _OptionCheckBox(
++            context,
++            'ID 直连优先使用出口网卡（可能绕过 TUN）',
++            'allow-directdesk-id-uplink',
++            isServer: false,
++          )),
+       () {
+         final enabled = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
+         final isOptFixed = isOptionFixed(kOptionRelayFallbackDelay);
+@@ -1463,9 +1473,11 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
      bool enabled = !locked;
      return _Card(title: 'Security', children: [
        shareRdp(context, enabled),
@@ -408,7 +425,7 @@ index 5f920bc..c51b046 100644
  }
  
  message Terminal {
-@@ -333,6 +334,11 @@ message CursorPosition {
+@@ -333,6 +334,12 @@ message CursorPosition {
  message Hash {
    string salt = 1;
    string challenge = 2;
@@ -417,10 +434,11 @@ index 5f920bc..c51b046 100644
 +  bool directdesk_handoff = 5;
 +  // Per-session capability for a fresh ICE trial after a signed ID login.
 +  bytes directdesk_guest = 6;
++  bool directdesk_trickle = 7;
  }
  
  enum ClipboardFormat {
-@@ -1003,6 +1009,7 @@ message PortForwardChannel {
+@@ -1003,6 +1010,7 @@ message PortForwardChannel {
  }
  
  message Message {
@@ -428,7 +446,7 @@ index 5f920bc..c51b046 100644
    oneof union {
      SignedId signed_id = 3;
      PublicKey public_key = 4;
-@@ -1037,5 +1044,12 @@ message Message {
+@@ -1037,5 +1045,12 @@ message Message {
      PortForwardChannel port_forward_channel = 33;
      // Auto Login: the peer types the password only if it is at its logon or lock screen.
      OSLogin os_login = 34;
@@ -436,7 +454,7 @@ index 5f920bc..c51b046 100644
 +    bytes directdesk_commit = 37;
 +    bytes directdesk_switched = 38;
 +    uint32 directdesk_slow_ms = 39;
-+    // A 16-byte trial ID followed by a bounded native WebRTC endpoint.
++    // A 16-byte trial ID followed by a bounded endpoint or trickled candidate.
 +    bytes directdesk_ice = 40;
 +    bytes directdesk_guest_prepare = 41;
    }
@@ -1074,12 +1092,14 @@ diff --git a/src/server/connection.rs b/src/server/connection.rs
 index f830852..984d23f 100644
 --- a/src/server/connection.rs
 +++ b/src/server/connection.rs
-@@ -587,6 +587,20 @@ impl Connection<'_> {
+@@ -587,6 +587,22 @@ impl Connection<'_> {
          let hash = Hash {
              salt,
              challenge: Config::get_auto_password(6),
 +            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
 +            directdesk_session_challenge: crate::directlink::channel::challenge().await.into(),
++            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++            directdesk_trickle: true,
 +            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
 +            directdesk_guest: crate::directlink::route::handoff::guest_capability(
 +                !crate::directlink::channel::on_overlay() && stream.is_secured()
