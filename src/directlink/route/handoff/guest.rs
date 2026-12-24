@@ -3,7 +3,7 @@
 use super::{measure, serve_trial, verify_target, Path, Target};
 use base::message_proto::Message;
 use hbb_common::{
-    anyhow::{ensure, Context},
+    anyhow::ensure,
     config::{use_ws, Config},
     tokio::{
         self,
@@ -412,7 +412,7 @@ pub(crate) async fn nat_fixture(
     state: &mut Option<Stream>,
     request: &serde_json::Value,
 ) -> ResultType<serde_json::Value> {
-    use hbb_common::config::LocalConfig;
+    use hbb_common::{anyhow::Context, config::LocalConfig};
     use serde_json::json;
     let stage = request["stage"].as_str().context("trial stage")?;
     let result = match stage {

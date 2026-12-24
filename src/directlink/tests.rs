@@ -428,7 +428,7 @@ mod isolated {
     // Exercise the real signed-ID exchange inside the private desktop fixture.
     // In the native race the relay connects first. Only then release
     // the other, signed TCP result from the same ID service.
-    fn id_service(race: bool) -> ResultType<Value> {
+    fn id_service(race: bool, nat: bool) -> ResultType<Value> {
         use hbb_common::{
             config::Config,
             rendezvous_proto::{IdPk, RelayResponse, RendezvousMessage},
@@ -442,8 +442,10 @@ mod isolated {
             pk: Config::get_key_pair().1.into(),
             ..Default::default()
         };
-        let directory = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let relay = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        // The dual-NAT fixture has a TCP-only link for the ID service.
+        let bind = if nat { "198.18.0.1" } else { "127.0.0.1" };
+        let directory = std::net::TcpListener::bind((bind, 0))?;
+        let relay = std::net::TcpListener::bind((bind, 0))?;
         let endpoint = relay.local_addr()?;
         let direct = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let direct_port = direct.local_addr()?.port();
@@ -540,6 +542,9 @@ mod isolated {
                 conn = relay.accept() => (conn?, false),
             };
             let (socket, addr) = accepted;
+            // Production relay clients use TCP_NODELAY on both legs.
+            // Model that here so small frames do not wait for an ACK.
+            socket.set_nodelay(true)?;
             let server = server.clone();
             let reply = reply.clone();
             let punch = punch.clone();
@@ -719,13 +724,23 @@ mod isolated {
                     .port())),
                 Some("fixture_id_service") => {
                     use hbb_common::config::{Config, LocalConfig};
+                    let nat = q["nat"] == true;
                     if q["ice"] == true {
                         LocalConfig::set_option("enable-webrtc".into(), "Y".into());
-                        Config::set_option("ice-servers".into(), "stun:127.0.0.1:3478".into());
+                        let stun = if nat {
+                            LocalConfig::set_option(
+                                "allow-directdesk-id-uplink".into(),
+                                "Y".into(),
+                            );
+                            "192.0.2.3"
+                        } else {
+                            "127.0.0.1"
+                        };
+                        Config::set_option("ice-servers".into(), format!("stun:{stun}:3478"));
                     } else {
                         LocalConfig::set_option("enable-webrtc".into(), "N".into());
                     }
-                    id_service(q["race"] == true)
+                    id_service(q["race"] == true, nat)
                 }
                 Some("fixture_hold_preview") => {
                     HOLD_PREVIEW.store(q["enabled"] == true, std::sync::atomic::Ordering::Relaxed);

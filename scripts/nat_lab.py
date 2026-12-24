@@ -18,7 +18,7 @@ LOSSY_STUN = "192.0.2.3"
 GATEWAYS = {"host": "192.0.2.10", "client": "192.0.2.20"}
 
 
-def gateway(name, lan):
+def gateway(name, lan, *, tun=True):
     router = f"gw-{name}"
     outside = f"to-{name}"
 
@@ -39,13 +39,14 @@ def gateway(name, lan):
     ip("-n", name, "addr", "add", f"{lan}.2/24", "dev", "eth0")
     ip("-n", name, "link", "set", "eth0", "up")
     ip("-n", name, "route", "add", "default", "via", f"{lan}.1")
-    # Reproduce a TUN policy which takes unbound IPv4 UDP, including STUN.
-    # A socket bound to eth0 skips the fake default and reaches the real NAT.
-    ip("-n", name, "link", "add", "test-tun", "type", "dummy")
-    ip("-n", name, "link", "set", "test-tun", "up")
-    ip("-n", name, "route", "add", "default", "dev", "test-tun", "table", "211")
-    ip("-n", name, "rule", "add", "pref", "90", "ipproto", "udp", "lookup", "211")
-    for extra, expected in (([], "test-tun"), (["oif", "eth0"], "eth0")):
+    if tun:
+        # Reproduce a TUN policy which takes unbound IPv4 UDP, including STUN.
+        # A socket bound to eth0 skips the fake default and reaches the real NAT.
+        ip("-n", name, "link", "add", "test-tun", "type", "dummy")
+        ip("-n", name, "link", "set", "test-tun", "up")
+        ip("-n", name, "route", "add", "default", "dev", "test-tun", "table", "211")
+        ip("-n", name, "rule", "add", "pref", "90", "ipproto", "udp", "lookup", "211")
+    for extra, expected in (([], "test-tun" if tun else "eth0"), (["oif", "eth0"], "eth0")):
         route = subprocess.check_output(["ip", "-n", name, "-j", "route", "get", WAN,
                                          "ipproto", "udp", *extra])
         if json.loads(route)[0]["dev"] != expected:
@@ -122,7 +123,7 @@ def start_stun(stack):
     stack.callback(stop.set)
 
 
-def setup(stack, bins):
+def setup_network(stack, *, client_tun=True):
     parent = os.environ.get("DIRECTDESK_LAB_PARENT_NET")
     if not parent or parent == str(os.stat("/proc/self/ns/net").st_ino) or socket.if_nameindex() != [(1, "lo")]:
         raise RuntimeError("a fresh private network namespace is required")
@@ -138,14 +139,58 @@ def setup(stack, bins):
     for address in (WAN, OTHER, LOSSY_STUN):
         subprocess.run(["ip", "addr", "add", address + "/24", "dev", "wan"], check=True)
     gateway("host", "198.51.100")
-    gateway("client", "203.0.113")
+    gateway("client", "203.0.113", tun=client_tun)
     start_stun(stack)
+
+
+def setup(stack, bins):
+    setup_network(stack)
     # The seed has an unrelated credential and only participates as shared infrastructure.
     start = stack.enter_context(lab())
     seed = start(bins, identity(), "198.18.0.1", "fixture-seed", private=False,
                  listen=f"tcp://{WAN}:11010", extra_flags={"relay_all_peer_rpc": True})
     seed.ready()
     return seed
+
+
+def allow_peer_traffic():
+    for name in GATEWAYS:
+        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "flush", "chain", "ip", "fixture", "direct"],
+                       check=True)
+
+
+def desktop_network(stack, client_tun):
+    setup_network(stack, client_tun=client_tun)
+    # Separate TCP-only wire for the signed directory and relay. Neither
+    # ICE nor a host candidate may short-circuit the two NATs on this link.
+    subprocess.run(["ip", "link", "add", "id0", "netns", "host", "type", "veth",
+                    "peer", "name", "id0", "netns", "client"], check=True)
+    for name, address, other in (("host", "198.18.0.1", "client"), ("client", "198.18.0.2", "host")):
+        subprocess.run(["ip", "-n", name, "addr", "add", address + "/30", "dev", "id0"], check=True)
+        subprocess.run(["ip", "-n", name, "link", "set", "id0", "up"], check=True)
+        subprocess.run(["ip", "netns", "exec", name, "nft", "-f", "-"], check=True, text=True,
+                       input="""table inet lab {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname "id0" meta l4proto != tcp drop
+    }
+}
+""")
+        # Count only incoming UDP that has traversed the other gateway.
+        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "insert", "rule", "ip",
+                        "fixture", "forward", "iifname", "wan0", "ip", "saddr", GATEWAYS[other],
+                        "ip", "protocol", "udp", "ct", "state", "established", "counter"], check=True)
+
+
+def peer_udp_packets():
+    counts = []
+    for name in GATEWAYS:
+        raw = subprocess.check_output(["ip", "netns", "exec", "gw-" + name, "nft", "-j",
+                                       "list", "chain", "ip", "fixture", "forward"])
+        count, = [expr["counter"]["packets"] for item in json.loads(raw)["nftables"]
+                  for expr in item.get("rule", {}).get("expr", []) if "counter" in expr]
+        counts.append(count)
+    return counts
 
 
 def punched(node, other, bins):
@@ -223,9 +268,7 @@ def verify(host, client, seed, bins, wait):
         raise AssertionError("unexpected relay in community mode")
     print("PASS both port-restricted NATs, seed-only discovery and blocked data path", flush=True)
     started = time.monotonic()
-    for name in GATEWAYS:
-        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "flush", "chain", "ip", "fixture", "direct"],
-                       check=True)
+    allow_peer_traffic()
     wait("automatic bidirectional UDP hole punching", connected, timeout=80, on_timeout=summary)
     elapsed = round((time.monotonic() - started) * 1000)
     print(f"PASS automatic UDP P2P in {elapsed} ms after permitting peer traffic", flush=True)

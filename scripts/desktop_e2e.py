@@ -26,6 +26,8 @@ from backend_e2e import (
 )
 
 HERE = Path(__file__).resolve()
+NAT_MODES = ("ice-nat", "ice-nat-tun")
+ICE_MODES = ("ice", *NAT_MODES, "ice-blocked", "ice-forced")
 
 
 def run(args, **kwargs):
@@ -190,6 +192,8 @@ class Screen:
                   "远程控制", "我的设备", "连接设置", "输入对方 ID", "设置", "前往配对",
                   "已配对设备", "安全与访问", "复制本机 ID", "最近连接",
                   "等待私网直连", "测试直连速度", "验证直连画面", "直连延迟较高",
+                  "正在尝试 ID 直连", "直连协商未完成", "双方均无公网映射", "已有映射，直连未通",
+                  "本机未获得公网映射", "未收到对端公网映射", "直连握手未完成", "直连身份验证未通过",
                   "试帧往返", "画面传输较慢", "稍后重试直连", "隧道延迟")
         try:
             tree = []
@@ -237,9 +241,32 @@ class Screen:
         )
 
 
-def private(binary, bundle, managed, id_mode, outage, video):
+def delay_id_relay(port, one_way_ms, nat):
+    # Delay only the signed TCP relay in the isolated network. The client
+    # and host share lo in the simple test and use separate NICs with NAT.
+    tc = shutil.which("tc", path="/usr/sbin:/usr/bin:/sbin:/bin")
+    if not tc:
+        raise RuntimeError("iproute2 tc is required for relay delay")
+    checks = []
+    dev = "id0" if nat else "lo"
+    for namespace in (["client", "host"] if nat else [None]):
+        cmd = ["ip", "netns", "exec", namespace, tc] if namespace else [tc]
+        run([*cmd, "qdisc", "add", "dev", dev, "root", "handle", "1:", "prio",
+             "bands", "3", "priomap", *(["0"] * 16)])
+        run([*cmd, "qdisc", "add", "dev", dev, "parent", "1:3", "handle", "30:",
+             "netem", "delay", f"{one_way_ms}ms"])
+        for field in ("sport", "dport"):
+            run([*cmd, "filter", "add", "dev", dev, "protocol", "ip", "parent", "1:",
+                 "prio", "1", "u32", "match", "ip", "protocol", "6", "0xff",
+                 "match", "ip", field, str(port), "0xffff", "flowid", "1:3"])
+        checks.append([*cmd, "-s", "-j", "qdisc", "show", "dev", dev])
+    return checks
+
+
+def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
-    ice = id_mode in ("ice", "ice-blocked", "ice-forced")
+    ice = id_mode in ICE_MODES
+    nat = id_mode in NAT_MODES
     if ice:
         if str(os.stat("/proc/self/ns/net").st_ino) == os.environ.get("DIRECTDESK_LAB_PARENT_NET", "") or not os.environ.get("DIRECTDESK_LAB_PARENT_NET"):
             raise RuntimeError("isolated ICE network required")
@@ -248,26 +275,30 @@ def private(binary, bundle, managed, id_mode, outage, video):
             run(["ip", "addr", "add", "192.0.2.21/24", "dev", "ice0"])
             run(["ip", "link", "set", "ice0", "up"])
 
-        if id_mode != "ice-blocked":
+        if not nat and id_mode != "ice-blocked":
             enable_direct()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
-    run(
-        ["gnome-keyring-daemon", "--unlock", "--components=secrets"],
-        input=secrets.token_bytes(20).hex().encode(),
-    )
-    run(
-        [
-            "gsettings",
-            "set",
-            "org.gnome.desktop.interface",
-            "toolkit-accessibility",
-            "true",
-        ]
-    )
     with tempfile.TemporaryDirectory(
         dir="/tmp"
     ) as tmp, contextlib.ExitStack() as stack:
+        if nat:
+            import nat_lab
+            nat_lab.desktop_network(stack, client_tun=id_mode == "ice-nat-tun")
+        client_ns = ["ip", "netns", "exec", "client"] if nat else []
+        run(
+            ["gnome-keyring-daemon", "--unlock", "--components=secrets"],
+            input=secrets.token_bytes(20).hex().encode(),
+        )
+        run(
+            [
+                "gsettings",
+                "set",
+                "org.gnome.desktop.interface",
+                "toolkit-accessibility",
+                "true",
+            ]
+        )
         root = Path(tmp)
         bins = bundle / "sidecar"
         background(stack, ["openbox"])
@@ -294,26 +325,27 @@ def private(binary, bundle, managed, id_mode, outage, video):
                 host = Instance(stack, root, "host", binary, bins, "receiver-service")
                 display = Instance(stack, root, "display", binary, bins, "receiver-agent")
             else:
-                host = display = Instance(stack, root, "host", binary, bins, manual_routes=outage)
+                host = display = Instance(stack, root, "host", binary, bins, manual_routes=outage, nat=nat)
             run(["xsetroot", "-solid", "#cc269c"])
         finally:
             os.environ["DISPLAY"] = local_display
 
-        invite = host.call(
-            "pair_create",
-            network={
-                "network_name": "ui-private-lab",
-                "signaling": "lan",
-                "relay_urls": [],
-            },
-            name="FixtureReceiver",
-        )
-        wait(
-            "receiver online",
-            lambda: host.call("status")["runtime"]["phase"] == "online",
-        )
-        config = (host.dir / "profile/config.toml").read_text()
-        host.uuid = re.search(r'^node_id = "([a-f0-9-]+)"', config, re.M)[1]
+        if not nat:
+            invite = host.call(
+                "pair_create",
+                network={
+                    "network_name": "ui-private-lab",
+                    "signaling": "lan",
+                    "relay_urls": [],
+                },
+                name="FixtureReceiver",
+            )
+            wait(
+                "receiver online",
+                lambda: host.call("status")["runtime"]["phase"] == "online",
+            )
+            config = (host.dir / "profile/config.toml").read_text()
+            host.uuid = re.search(r'^node_id = "([a-f0-9-]+)"', config, re.M)[1]
         if outage:
             relay = Instance(stack, root, "relay", binary, bins, manual_routes=True)
             relay.call("pair_join", code=invite, name="FixtureRelay")
@@ -330,8 +362,9 @@ def private(binary, bundle, managed, id_mode, outage, video):
             invite = host.call("pair_code")
         if not ice:
             host.call("set_controlled", enabled=True)
-        hostfd = os.pidfd_open(host.node()[0])
-        stack.callback(os.close, hostfd)
+        if not nat:
+            hostfd = os.pidfd_open(host.node()[0])
+            stack.callback(os.close, hostfd)
 
         # A copy of the exact runner resolves the bundle relative to its real path.
         # Exercise the installed Linux agent's LAN listener policy in a private mount.
@@ -372,19 +405,28 @@ def private(binary, bundle, managed, id_mode, outage, video):
             # No physical adapter exists in this namespace to generate an ID.
             (defaults.parent / "DirectDesk.toml").write_text('id = "321654987"\n')
         if id_mode:
-            authority = display.call("fixture_id_service", race=id_mode == "native", ice=ice)
+            authority = display.call("fixture_id_service", race=id_mode == "native", ice=ice, nat=nat)
+            directory = "198.18.0.1" if nat else "127.0.0.1"
+            stun = nat_lab.LOSSY_STUN if nat else "127.0.0.1"
+            if id_mode == "ice":
+                # A fast local trial can finish between first paint and
+                # screenshot sampling. Hold just the candidate's preview.
+                display.call("fixture_hold_preview", enabled=True)
+            if relay_delay_ms:
+                delay_checks = delay_id_relay(authority["relay"], relay_delay_ms, nat)
             if ice:
                 (client_config / "directdesk/DirectDesk_local.toml").write_text(
                     '[options]\nenable-webrtc = "Y"\n'
+                    + ('allow-directdesk-id-uplink = "Y"\n' if id_mode == "ice-nat-tun" else '')
                 )
             if id_mode == "native":
                 (client_config / "directdesk/DirectDesk_local.toml").write_text(
                     '[options]\nenable-udp-punch = "Y"\nenable-tcp-punch = "Y"\nenable-webrtc = "N"\n'
                 )
             (client_config / "directdesk" / "DirectDesk2.toml").write_text(
-                f'[options]\ncustom-rendezvous-server = "127.0.0.1:{authority["port"]}"\n'
+                f'[options]\ncustom-rendezvous-server = "{directory}:{authority["port"]}"\n'
                 f'key = "{authority["authority"]}"\n'
-                + ('ice-servers = "stun:127.0.0.1:3478"\n' if ice else '')
+                + (f'ice-servers = "stun:{stun}:3478"\n' if ice else '')
             )
         if id_mode in ("forced", "native", "ice-forced"):
             peers = client_config / "directdesk/peers"
@@ -424,7 +466,7 @@ def private(binary, bundle, managed, id_mode, outage, video):
             # The sandbox has no logind seat to launch the display agent.
             agent = background(stack, [app / "rustdesk", "--server"], env)
             wait("display agent IPC", lambda: Path("/tmp/DirectDesk-0/ipc").is_socket())
-        client = background(stack, [app / "rustdesk"], env)
+        client = background(stack, [*client_ns, app / "rustdesk"], env)
         screen = Screen(client)
 
         def windows():
@@ -483,7 +525,8 @@ def private(binary, bundle, managed, id_mode, outage, video):
             reserve_rustdesk_ports(stack)
             print("PASS installed agent leaves both standalone RustDesk ports free", flush=True)
         def relay_active():
-            return bool(run(["ss", "-Hnt", "state", "established", "sport", "=", f':{authority["relay"]}']).strip())
+            return bool(run([*display.prefix, "ss", "-Hnt", "state", "established",
+                             "sport", "=", f':{authority["relay"]}']).strip())
 
         def connect_id():
             if id_mode in ("forced", "ice-forced"):
@@ -509,7 +552,7 @@ def private(binary, bundle, managed, id_mode, outage, video):
             run(["xdotool", "sleep", "0.2", "key", "--clearmodifiers", "Return"])
             screen.wait("password dialog closed", lambda: screen.find("Remember password", exact=True) is None, timeout=30)
 
-        def check_pointer():
+        def check_pointer(measure=None):
             # Only the fixture displays are visible in this network/mount namespace.
             # Verify two distinct mouse positions, even if the host initially happened
             # to have the cursor at one of them. Do not log window or pointer data.
@@ -521,13 +564,40 @@ def private(binary, bundle, managed, id_mode, outage, video):
             geometry = run(["xdotool", "getwindowgeometry", "--shell", win])
             width = int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1])
             height = int(re.search(rb"^HEIGHT=(\d+)$", geometry, re.M)[1])
-            for offset, direction in [(-100, -1), (100, 1)]:
-                def moved():
-                    run(["xdotool", "mousemove", "--window", win,
-                         str(width // 2 + offset), str(height // 2 + 45)])
-                    return direction * (remote_x() - 320) > 20
+            def move(direction):
+                run(["xdotool", "mousemove", "--window", win,
+                     str(width // 2 + 100 * direction), str(height // 2 + 45)])
+                return direction * (remote_x() - 320) > 20
 
-                screen.wait("pointer input on receiver", moved, timeout=8)
+            if not measure:
+                for direction in (-1, 1):
+                    screen.wait("pointer input on receiver", lambda: move(direction), timeout=8)
+                return
+
+            # Warm up once before timing. Alternate input and colors so the
+            # previous frame or cursor position cannot satisfy the next check.
+            direction = -1 if remote_x() >= 320 else 1
+            screen.wait("initial pointer movement", lambda: move(direction), timeout=8)
+            input_ms, total_ms = [], []
+            for _ in range(4):
+                direction = -direction
+                colors = screen.sample()[1]
+                color = FRAME_COLORS[1] if frame_hits(colors, FRAME_COLORS[0]) > 250 else FRAME_COLORS[0]
+                assert frame_hits(colors, color) < 250
+                started = time.monotonic()
+                move(direction)
+                while direction * (remote_x() - 320) <= 20:
+                    if time.monotonic() - started > 8:
+                        raise RuntimeError("pointer not received")
+                    time.sleep(0.005)
+                input_ms.append(round((time.monotonic() - started) * 1000))
+                run(["xsetroot", "-display", remote_display, "-solid", "#%02x%02x%02x" % color])
+                while frame_hits(screen.sample()[1], color) <= 250:
+                    if time.monotonic() - started > 12:
+                        raise RuntimeError("missing visual response to mouse input")
+                    time.sleep(0.005)
+                total_ms.append(round((time.monotonic() - started) * 1000))
+            print(f"PASS {measure} input (ms) {input_ms}, pointer to visible response (ms) {total_ms}", flush=True)
 
         if ice or id_mode in ("guest", "native"):
             if id_mode == "native":
@@ -550,14 +620,30 @@ def private(binary, bundle, managed, id_mode, outage, video):
             assert not screen.find("隧道延迟")
             if ice:
                 assert relay_active(), "signed relay must deliver the first frame"
+                if relay_delay_ms:
+                    for query in delay_checks:
+                        stats = json.loads(run(query))
+                        assert any(q["kind"] == "netem" and q["packets"] > 0 for q in stats)
+                    print(f"PASS signed relay carried desktop traffic with {relay_delay_ms} ms one-way delay", flush=True)
                 started = time.monotonic()
+                if id_mode == "ice":
+                    display.call("fixture_hold_preview", enabled=False)
                 if id_mode == "ice-blocked":
                     screen.wait("missing mappings leave relay active", lambda: screen.find("双方均无公网映射"), timeout=28)
                     assert relay_active() and windows() == [win]
                     enable_direct()
                     started = time.monotonic()
                     print("PASS missing mappings diagnosed, restoring UDP without reauthentication", flush=True)
-                if id_mode in ("ice", "ice-blocked"):
+                if nat:
+                    if relay_delay_ms:
+                        check_pointer("relay")
+                    screen.wait("both mapped but unreachable", lambda: screen.find("已有映射，直连未通"), timeout=30)
+                    assert relay_active() and windows() == [win]
+                    assert nat_lab.peer_udp_packets() == [0, 0]
+                    started = time.monotonic()
+                    nat_lab.allow_peer_traffic()
+                    print("PASS two mapped NATs kept the signed relay while UDP was blocked", flush=True)
+                if id_mode != "ice-forced":
                     def switched():
                         assert not screen.find("Remember password", exact=True)
                         if not relay_active():
@@ -571,9 +657,15 @@ def private(binary, bundle, managed, id_mode, outage, video):
                     screen.see("中继")
                     time.sleep(5)
                     assert relay_active() and not screen.find("正在尝试 ID 直连")
+                if nat:
+                    before = nat_lab.peer_udp_packets()
+                    assert min(before) > 0
                 run(["xsetroot", "-display", remote_display, "-solid", "#26c888"])
                 screen.wait("post-trial video", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[1]) > 250, timeout=15)
-                check_pointer()
+                check_pointer("direct" if nat and relay_delay_ms else None)
+                if nat:
+                    assert all(a > b for a, b in zip(nat_lab.peer_udp_packets(), before))
+                    print("PASS post-switch traffic crossed both NAT gateways in both directions", flush=True)
                 assert not screen.find("Remember password", exact=True)
                 assert windows() == [win] and not (root / "client.pid").exists()
                 assert relay_active() == (id_mode == "ice-forced")
@@ -588,7 +680,10 @@ def private(binary, bundle, managed, id_mode, outage, video):
                 screen.see("中继")
                 print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
             host.exit()
-            release_check(hostfd)
+            if nat:
+                assert not (host.dir / "node").exists()
+            else:
+                release_check(hostfd)
             return
         screen.click("前往配对")
         run(["xdotool", "windowactivate", "--sync", win])
@@ -999,13 +1094,17 @@ def main():
     p.add_argument("test_binary", type=Path)
     p.add_argument("bundle", type=Path)
     p.add_argument("--isolated", action="store_true")
-    p.add_argument("--id-mode", choices=["guest", "native", "ice", "ice-blocked", "ice-forced", "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed loopback ID service")
+    p.add_argument("--id-mode", choices=["guest", "native", *ICE_MODES, "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed isolated ID service")
     p.add_argument("--nvidia", action="store_true", help="verify rendered H.264/H.265 over UDP P2P on an NVIDIA workstation")
     p.add_argument("--service", action="store_true", help="use a service-owned tunnel and an attached desktop")
     p.add_argument("--outage", action="store_true", help="cut paired UDP and verify visible relay recovery")
     p.add_argument("--video", choices=["1920x1080", "2560x1440", "3840x2160"],
                    help="measure NVIDIA session FPS and visible changes on the release desktop")
+    p.add_argument("--relay-delay-ms", type=int, default=0,
+                   help="one-way latency for the isolated ID relay with an ICE desktop")
     args = p.parse_args()
+    if not 0 <= args.relay_delay_ms <= 1000 or (args.relay_delay_ms and args.id_mode not in ("ice", *NAT_MODES)):
+        p.error("--relay-delay-ms requires --id-mode ice, ice-nat or ice-nat-tun and a value from 0 to 1000")
     if args.video:
         if args.id_mode:
             p.error("--video runs the private device-card session")
@@ -1020,7 +1119,7 @@ def main():
         strict=True
     )
     if args.isolated:
-        private(binary, bundle, args.service, args.id_mode, args.outage, args.video)
+        private(binary, bundle, args.service, args.id_mode, args.outage, args.video, args.relay_delay_ms)
         return
     cmd = [
         "bwrap",
@@ -1053,25 +1152,27 @@ def main():
         "C.UTF-8",
         "--setenv",
         "PATH",
-        "/usr/bin:/bin",
+        "/usr/sbin:/usr/bin:/sbin:/bin",
         "--setenv",
         "TOKIO_WORKER_THREADS",
         "2",
     ]
-    if args.id_mode in ("ice", "ice-blocked", "ice-forced"):
+    if args.id_mode in ICE_MODES:
         cmd += ["--unshare-user", "--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_ADMIN",
                 "--setenv", "DIRECTDESK_LAB_PARENT_NET", str(os.stat("/proc/self/ns/net").st_ino)]
+    if args.id_mode in NAT_MODES:
+        cmd += ["--cap-add", "CAP_SYS_ADMIN"]
     if args.nvidia:
         enable_nvidia(cmd)
     if args.service:
         cmd += ["--uid", "0", "--gid", "0", "--tmpfs", "/usr/local"]
     if os.environ.get("LD_LIBRARY_PATH"):
         cmd += ["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]]
+    if args.id_mode not in NAT_MODES:
+        cmd += ["dbus-run-session", "--"]
     subprocess.run(
         cmd
         + [
-            "dbus-run-session",
-            "--",
             "xvfb-run",
             "-a",
             "-s",
@@ -1083,6 +1184,7 @@ def main():
             "--isolated",
         ] + (["--service"] if args.service else []) + (["--outage"] if args.outage else [])
         + (["--id-mode", args.id_mode] if args.id_mode else [])
+        + (["--relay-delay-ms", str(args.relay_delay_ms)] if args.relay_delay_ms else [])
         + (["--video", args.video] if args.video else []),
         check=True,
     )

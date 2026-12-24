@@ -509,7 +509,7 @@ impl Path {
 pub(crate) struct Progress(Option<Step>);
 
 enum Step {
-    Offer(guest::Offer),
+    Offer(Box<guest::Offer>),
     Signal(Message),
     GuestUnavailable(guest::Failure),
     Candidate(Path),
@@ -611,7 +611,7 @@ impl Client {
                     target.report(Status::Ice);
                     let offer = timeout(MAX_PROBE, guest::Offer::start(target.trickle)).await;
                     return Progress(Some(match offer {
-                        Ok(Ok(offer)) => Step::Offer(offer),
+                        Ok(Ok(offer)) => Step::Offer(Box::new(offer)),
                         _ => Step::GuestUnavailable(guest::Failure::Setup),
                     }));
                 }
