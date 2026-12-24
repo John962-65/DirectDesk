@@ -1,0 +1,145 @@
+diff --git a/src/webrtc.rs b/src/webrtc.rs
+index f33f914..0cebf61 100644
+--- a/src/webrtc.rs
++++ b/src/webrtc.rs
+@@ -573,12 +573,32 @@ impl WebRTCStream {
+         remote_endpoint: &str,
+         force_relay: bool,
+         ms_timeout: u64,
++    ) -> ResultType<Self> {
++        Self::open(remote_endpoint, force_relay, ms_timeout, false, None).await
++    }
++
++    /// A post-login trial belongs to one authenticated desktop. Never share
++    /// an ICE agent with an earlier offer, even on a replayed fingerprint.
++    pub async fn new_direct(
++        remote_endpoint: &str,
++        ms_timeout: u64,
++        uplink: Option<String>,
++    ) -> ResultType<Self> {
++        Self::open(remote_endpoint, false, ms_timeout, true, uplink).await
++    }
++
++    async fn open(
++        remote_endpoint: &str,
++        force_relay: bool,
++        ms_timeout: u64,
++        trial: bool,
++        uplink: Option<String>,
+     ) -> ResultType<Self> {
+         let Some(rt) = WEBRTC_RT.as_ref() else {
+             return Err(anyhow::anyhow!("WebRTC I/O runtime unavailable"));
+         };
+         let remote_endpoint = remote_endpoint.to_owned();
+-        rt.spawn(Self::new_inner(remote_endpoint, force_relay, ms_timeout))
++        rt.spawn(Self::new_inner(remote_endpoint, force_relay, ms_timeout, trial, uplink))
+             .await
+             .map_err(|err| anyhow::anyhow!("WebRTC setup task failed: {}", err))??
+             .into_inner()
+@@ -589,6 +609,8 @@ impl WebRTCStream {
+         remote_endpoint: String,
+         force_relay: bool,
+         ms_timeout: u64,
++        trial: bool,
++        uplink: Option<String>,
+     ) -> ResultType<NewStreamHandoff> {
+         // The endpoint contains a Base64-encoded SDP with host addresses and live ICE
+         // credentials. Log only its size so debug logs cannot disclose that information.
+@@ -604,7 +626,7 @@ impl WebRTCStream {
+ 
+         let mut key = Self::get_key_for_sdp_json(&remote_offer)?;
+         let start_local_offer = remote_offer.is_empty();
+-        if !key.is_empty() {
++        if !trial && !key.is_empty() {
+             // Claim inside the lock: `close_if_abandoned` commits under it too, so this hit
+             // either registers in time to call that close off, or finds the entry already rejected.
+             let cached = {
+@@ -631,6 +653,13 @@ impl WebRTCStream {
+         }
+         // Create a SettingEngine and enable Detach
+         let mut s = SettingEngine::default();
++        #[cfg(target_os = "linux")]
++        if let Some(name) = uplink {
++            let network = webrtc::util::vnet::net::Net::new(None).with_ipv4_uplink(name);
++            s.set_vnet(Some(Arc::new(network)));
++        }
++        #[cfg(not(target_os = "linux"))]
++        let _ = uplink;
+         s.detach_data_channels();
+         s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+         // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
+@@ -656,8 +685,14 @@ impl WebRTCStream {
+         let api = APIBuilder::new().with_setting_engine(s).build();
+ 
+         // Prepare the configuration, get ICE servers from config
++        let mut ice_servers = Self::get_ice_servers();
++        if trial {
++            ice_servers.retain(|server| server.urls.iter().all(|url| {
++                url.starts_with("stun:") || url.starts_with("stuns:")
++            }));
++        }
+         let config = RTCConfiguration {
+-            ice_servers: Self::get_ice_servers(),
++            ice_servers,
+             ice_transport_policy: if force_relay {
+                 RTCIceTransportPolicy::Relay
+             } else {
+@@ -850,7 +885,7 @@ impl WebRTCStream {
+                     endpoint.len()
+                 );
+                 let k = Self::get_key_for_sdp(&sdp)?;
+-                log::debug!("Start webrtc with local key: {}", k);
++                log::debug!("WebRTC local offer created");
+                 Ok((k, endpoint))
+             } else {
+                 let sdp = serde_json::from_str::<RTCSessionDescription>(&remote_offer)?;
+@@ -864,7 +899,7 @@ impl WebRTCStream {
+                     endpoint.len()
+                 );
+                 let k = Self::get_key_for_sdp(&sdp)?;
+-                log::debug!("Start webrtc with remote key: {}", k);
++                log::debug!("WebRTC remote offer accepted");
+                 Ok((k, endpoint))
+             }
+         }
+@@ -907,6 +942,9 @@ impl WebRTCStream {
+             disconnected,
+             max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
+         };
++        if trial {
++            return Ok(NewStreamHandoff::claim(webrtc_stream));
++        }
+         // Insert into the session cache, but never `await pc.close()` while holding this lock:
+         // `close()` fires the peer-connection-state handler inline, which itself locks SESSIONS,
+         // self-deadlocking the whole process. Resolve any duplicate off-lock.
+@@ -951,6 +989,12 @@ impl WebRTCStream {
+         // gathered host/srflx/relay candidates.
+         let mut gather_complete = self.pc.gathering_complete_promise().await;
+         let _gathering_channel_closed = gather_complete.recv().await;
++        self.endpoint_snapshot().await
++    }
++
++    /// A reliable, authenticated signaling stream can carry all candidates
++    /// discovered to date even if a configured STUN server never answers.
++    pub async fn endpoint_snapshot(&self) -> ResultType<String> {
+         let Some(local_desc) = self.pc.local_description().await else {
+             return Err(anyhow::anyhow!("Local desc is not set"));
+         };
+@@ -2539,7 +2583,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
+         let builder = WEBRTC_RT
+             .as_ref()
+             .expect("WebRTC I/O runtime")
+-            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
++            .spawn(WebRTCStream::new_inner(String::new(), false, 20000, false, None))
+             .await
+             .expect("setup task")
+             .expect("offerer builds");
+@@ -2579,7 +2623,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
+         let builder = WEBRTC_RT
+             .as_ref()
+             .expect("WebRTC I/O runtime")
+-            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
++            .spawn(WebRTCStream::new_inner(String::new(), false, 20000, false, None))
+             .await
+             .expect("setup task")
+             .expect("offerer builds");

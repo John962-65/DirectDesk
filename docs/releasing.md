@@ -10,7 +10,7 @@ git submodule update --init --recursive
 python3 scripts/prepare_backend.py
 ```
 
-The integrated sources are in `build/rustdesk` and `build/directlink`. Generate FRB and build the native bundle with the tool versions, dependency setup and commands from `.github/workflows/ci.yml`. Set `DIRECTDESK_RELEASE_TAG` when building a tagged distribution to embed its display version. The Xcode and MSVC jobs run on their native architecture. Ordinary main pushes compile the anonymously cloned public core and run the history scanner. The release workflow reuses the desktop jobs and takes packaging inputs from the same checkout.
+The integrated sources are in `build/rustdesk` and `build/directlink`. Preparation also checks out the pinned codec and WebRTC sources in `build/hwcodec` and `build/webrtc` and applies the local patches. Generate FRB and build the native bundle with the tool versions, dependency setup and commands from `.github/workflows/ci.yml`. Set `DIRECTDESK_RELEASE_TAG` when building a tagged distribution to embed its display version. The Xcode and MSVC jobs run on their native architecture. Ordinary main pushes compile the anonymously cloned public core and run the history scanner. The release workflow reuses the desktop jobs and takes packaging inputs from the same checkout.
 
 ## Hardware video and tunnel checks
 
@@ -29,6 +29,8 @@ The desktop builds enable `hwcodec` on all platforms and `vram` on Windows x64. 
 Run the fast packaging checks with `python3 scripts/test_build_helpers.py`. The staging step keeps its download outside the bundle, verifies both members before replacing the pair, and checks existing digests before reusing a cached pair.
 
 Use `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --id-mode native` to exercise an unpaired guest. The isolated directory answers the UDP mapping probe and offers a relay first. It releases the signed direct address 120 ms after the relay request. The test requires a password login, a rendered frame, a live TCP connection to the direct listener and a closed relay. The native preference window starts when a verified relay is ready. It is capped at 400 ms or the configured relay delay, whichever is shorter. The `guest` and `forced` cases cover relay fallback and policy enforcement.
+
+Use `--id-mode ice` for a password-authenticated guest who first receives video over a relay. The test requires a transition to WebRTC, relay closure, a fresh frame and pointer input in the original tab. Repeat with `ice-blocked` and `ice-forced` to verify relay retention with unavailable UDP and with forced relay. The separate backend `--nat` fixture exchanges the SDP via local test sockets and checks bidirectional guest data behind two port-restricted NATs while a simulated TUN captures unbound UDP.
 
 Run `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --outage` to measure visible recovery. The isolated three-node fixture keeps a connected TCP relay with 25 ms per hop and 35 ms one-way UDP. After login it blackholes the UDP path, changes the receiver desktop and requires fresh pixels in the same window within two seconds. It exercises pointer input over the standby route and then restores UDP. Only fixture Sidecars have automatic peer discovery suppressed.
 
@@ -86,6 +88,18 @@ To run the UI check, install the API 34 Google APIs x86_64 emulator image with A
 ```sh
 python3 scripts/android_e2e.py <librustdesk-test-binary> <sidecar-dir> <arm64-apk>
 ```
+
+## Windows-only test build
+
+For a branch build, choose a package version that sorts after the installed MSI. The command below builds the installers as an Actions artifact. Replace the example ref and version with the intended test inputs. Check the run commit before copying the files to another computer.
+
+```sh
+gh workflow run ci.yml --ref test/id-p2p-rc3 -f windows_only=true -f release_tag=v0.1.0-rc.3
+gh run download <run-id> -n installers-x64-windows-static -D windows-test
+(cd windows-test && sha256sum -c SHA256SUMS.txt)
+```
+
+The default manual CI matrix still tests all desktop architectures. Tag publication runs through `release.yml`.
 
 ## Candidate and tag
 

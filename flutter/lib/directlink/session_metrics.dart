@@ -43,6 +43,8 @@ class RouteTrial {
   static RouteTrial? fromEvent(Map<String, dynamic>? event) {
     final status = event?['directdesk_trial'];
     final label = switch (status) {
+      'ice' => '正在尝试 ID 直连',
+      'ice_failed' => 'ID 打洞未成功，稍后重试',
       'waiting' => '等待私网直连',
       'probing' => '测试直连速度',
       'verifying' => '验证直连画面',
@@ -76,7 +78,7 @@ class TrialMetrics extends StatelessWidget {
     if (trial == null) return const SizedBox.shrink();
     return Column(mainAxisSize: MainAxisSize.min, children: [
       row('当前线路', '中继'),
-      row('DirectLink', trial.label),
+      row('直连检测', trial.label),
       if (trial.millis != null) row(trial.metric, '${trial.millis} ms'),
     ]);
   }

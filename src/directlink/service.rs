@@ -56,6 +56,8 @@ pub(crate) enum Native {
         markdown: bool,
     },
     ProxyTargets,
+    #[cfg(target_os = "linux")]
+    IceBinding,
 }
 
 /// Identity supplied by the protected IPC transport. The account is a stable OS
@@ -108,6 +110,10 @@ fn system_display_uid(uid: u32) -> bool {
 impl Wire {
     #[cfg(unix)]
     pub(crate) fn display_operation(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if matches!(self, Self::Native(Native::IceBinding)) {
+            return true;
+        }
         matches!(
             self,
             Self::Accept
@@ -345,6 +351,11 @@ impl Backend {
                         Format::Json
                     })?));
             }
+            #[cfg(target_os = "linux")]
+            Native::IceBinding => {
+                let options = Profile::load(&self.home)?.acceleration;
+                return Ok(json!(options.proxy_guard && options.bind_device));
+            }
             Native::ProxyTargets => {
                 let home = self.home.clone();
                 return tokio::task::spawn_blocking(move || {
@@ -401,6 +412,8 @@ pub(super) fn authorize(home: &Path, peer: &Peer, wire: &Wire) -> ResultType<boo
             );
         }
         Wire::Native(Native::ProxyTargets) if peer.system_display => {}
+        #[cfg(target_os = "linux")]
+        Wire::Native(Native::IceBinding) if peer.system_display => {}
         Wire::Command(cmd) if !cmd.service_safe() => bail!("local operation required"),
         Wire::Command(Command::Status | Command::PairCreate { .. } | Command::PairJoin { .. })
             if owner.is_none() =>

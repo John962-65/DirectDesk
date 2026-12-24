@@ -237,6 +237,9 @@ async fn run_attached(home: PathBuf, mut rx: mpsc::Receiver<Work>) {
 }
 
 async fn run(mut backend: Backend, mut rx: mpsc::Receiver<Work>) {
+    if !backend.managed {
+        tokio::spawn(super::proxy::watch());
+    }
     let mut watch = backend.net.subscribe();
     let mut sink: Option<StreamSink<String>> = None;
     if backend.paired().unwrap_or(false) && backend.start().await.is_err() {

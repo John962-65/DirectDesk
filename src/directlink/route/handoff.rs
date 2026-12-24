@@ -21,8 +21,13 @@ use std::{
 };
 use uuid::Uuid;
 
+mod guest;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use guest::nat_fixture;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use guest::{capability as guest_capability, session as guest_session};
 
 pub(super) const HELLO: &[u8] = b"DirectDesk live v1";
 const OFFER_WAIT: Duration = Duration::from_secs(5);
@@ -58,12 +63,34 @@ fn frame_budget(rtt: u32) -> Duration {
     Duration::from_millis(750 + 2 * u64::from(rtt.min(300)))
 }
 
-// The controlled user can withdraw exposure or switch profiles during the trial.
-async fn still_allowed(tag: &[u8]) -> bool {
-    tag.len() == HINT_SIZE
-        && super::display_device()
-            .await
-            .is_some_and(|id| super::hint(id, &tag[..16]) == tag)
+// Keep guest trials separate from private desktop exposure. Each path
+// must remain permitted through both the preview and final commit.
+#[derive(Clone)]
+enum Binding {
+    Private(Vec<u8>),
+    Guest(Uuid),
+}
+
+impl Binding {
+    fn session(&self) -> Option<Uuid> {
+        match self {
+            Self::Private(tag) if tag.len() == HINT_SIZE => Uuid::from_slice(&tag[..16]).ok(),
+            Self::Private(_) => None,
+            Self::Guest(session) => Some(*session),
+        }
+    }
+
+    async fn allowed(&self) -> bool {
+        match self {
+            Self::Private(tag) => {
+                tag.len() == HINT_SIZE
+                    && super::display_device()
+                        .await
+                        .is_some_and(|id| super::hint(id, &tag[..16]) == *tag)
+            }
+            Self::Guest(_) => guest::enabled(),
+        }
+    }
 }
 
 async fn packet(stream: &mut Stream) -> ResultType<bytes::BytesMut> {
@@ -87,7 +114,7 @@ async fn send_nonce(stream: &mut Stream, nonce: Uuid) -> ResultType<()> {
 // The service may accept the new TCP socket on a different runtime from the
 // display server. Only the owning native session can claim a pending offer.
 // Entries are limited by RustDesk's unauthenticated admission guard.
-type OfferKey = (Uuid, Uuid);
+type OfferKey = (Uuid, Uuid, bool);
 struct Offer {
     rtt: u32,
     start: oneshot::Sender<Decision>,
@@ -108,19 +135,28 @@ enum Decision {
 
 struct Trial {
     rtt: u32,
-    tag: Vec<u8>,
+    binding: Binding,
     frame: oneshot::Receiver<Arc<Message>>,
     receipt: Uuid,
     ready: oneshot::Sender<Stream>,
 }
 
-async fn register(stream: &mut Stream) -> ResultType<(Registration, oneshot::Receiver<Decision>)> {
-    ensure!(stream.is_secured(), "private channel required");
+async fn register(
+    stream: &mut Stream,
+    guest: Option<Uuid>,
+) -> ResultType<(Registration, oneshot::Receiver<Decision>)> {
+    ensure!(stream.is_secured(), "authenticated channel required");
     stream.set_max_packet_length(128);
-    let current = advertise(true).await;
-    ensure!(current.len() == HINT_SIZE, "private desktop disabled");
-    stream.send_raw(current).await?;
+    if guest.is_none() {
+        let current = advertise(true).await;
+        ensure!(current.len() == HINT_SIZE, "private desktop disabled");
+        stream.send_raw(current).await?;
+    }
     let session = read_nonce(stream).await?;
+    ensure!(
+        guest.is_none_or(|expected| expected == session),
+        "different guest session"
+    );
     let mut samples = [0u32; 3];
     for sample in &mut samples {
         let challenge = Uuid::new_v4();
@@ -134,7 +170,7 @@ async fn register(stream: &mut Stream) -> ResultType<(Registration, oneshot::Rec
     }
     samples.sort_unstable();
     let ticket = Uuid::new_v4();
-    let registration = Registration((session, ticket));
+    let registration = Registration((session, ticket, guest.is_some()));
     let (start, trial) = oneshot::channel();
     OFFERS.lock().unwrap().insert(
         registration.0,
@@ -147,8 +183,12 @@ async fn register(stream: &mut Stream) -> ResultType<(Registration, oneshot::Rec
     Ok((registration, trial))
 }
 
-pub(crate) async fn offer(mut stream: Stream) -> ResultType<()> {
-    let (guard, start) = timeout(MAX_PROBE, register(&mut stream)).await??;
+pub(crate) async fn offer(stream: Stream) -> ResultType<()> {
+    serve_trial(stream, None).await
+}
+
+async fn serve_trial(mut stream: Stream, guest: Option<Uuid>) -> ResultType<()> {
+    let (guard, start) = timeout(MAX_PROBE, register(&mut stream, guest)).await??;
     let decision = timeout(OFFER_WAIT, start).await??;
     drop(guard);
     timeout(PREVIEW_WAIT, async {
@@ -163,7 +203,7 @@ pub(crate) async fn offer(mut stream: Stream) -> ResultType<()> {
         let frame = trial.frame.await?;
         #[cfg(all(test, target_os = "linux"))]
         crate::directlink::tests::wait_for_preview().await;
-        ensure!(still_allowed(&trial.tag).await, "private desktop disabled");
+        ensure!(trial.binding.allowed().await, "direct trial disabled");
         let started = Instant::now();
         stream.send(frame.as_ref()).await?;
         send_nonce(&mut stream, trial.receipt).await?;
@@ -190,6 +230,7 @@ pub(crate) async fn offer(mut stream: Stream) -> ResultType<()> {
 }
 
 struct Pending {
+    binding: Binding,
     send: Option<oneshot::Sender<Arc<Message>>>,
     receipt: Uuid,
     ready: oneshot::Receiver<Stream>,
@@ -198,6 +239,7 @@ struct Pending {
 
 #[derive(Default)]
 pub(crate) struct Host {
+    guest: guest::Responder,
     pending: Option<Pending>,
     relay_samples: [u32; 3],
 }
@@ -233,14 +275,26 @@ impl Host {
         }
     }
 
-    fn prepare(&mut self, tag: &[u8], ticket: &[u8], relay_ms: u32) -> Option<()> {
+    pub(crate) fn answer(
+        &mut self,
+        data: &[u8],
+        hash: &Hash,
+        reply: impl FnOnce(Message) + Send + 'static,
+    ) {
+        if self.pending.is_none() {
+            self.guest.answer(data, &hash.directdesk_guest, reply);
+        }
+    }
+
+    fn prepare(&mut self, binding: Binding, ticket: &[u8], relay_ms: u32) -> Option<()> {
         self.expire();
-        if self.pending.is_some() || tag.len() != HINT_SIZE {
+        if self.pending.is_some() {
             return None;
         }
-        let session = Uuid::from_slice(&tag[..16]).ok()?;
+        let session = binding.session()?;
         let ticket = Uuid::from_slice(ticket).ok()?;
-        let offer = OFFERS.lock().unwrap().remove(&(session, ticket))?;
+        let guest = matches!(binding, Binding::Guest(_));
+        let offer = OFFERS.lock().unwrap().remove(&(session, ticket, guest))?;
         if !acceptable(relay_ms, offer.rtt) {
             let _ = offer.start.send(Decision::Slow(offer.rtt));
             return None;
@@ -252,13 +306,14 @@ impl Host {
             .start
             .send(Decision::Preview(Trial {
                 rtt: offer.rtt,
-                tag: tag.into(),
+                binding: binding.clone(),
                 frame,
                 receipt,
                 ready,
             }))
             .ok()?;
         self.pending = Some(Pending {
+            binding,
             send: Some(send),
             receipt,
             ready: receive,
@@ -280,13 +335,16 @@ impl Host {
         }
     }
 
-    async fn commit(&mut self, receipt: &[u8]) -> Option<Stream> {
+    async fn commit(&mut self, receipt: &[u8]) -> Option<(Stream, Binding)> {
         self.expire();
         let pending = self.pending.take()?;
         if pending.send.is_some() || receipt != pending.receipt.as_bytes() {
             return None;
         }
-        timeout(FINAL_WAIT, pending.ready).await.ok()?.ok()
+        Some((
+            timeout(FINAL_WAIT, pending.ready).await.ok()?.ok()?,
+            pending.binding,
+        ))
     }
 
     pub(crate) async fn handle(
@@ -297,10 +355,20 @@ impl Host {
         send_timeout: u64,
     ) -> Outcome {
         match &msg.union {
-            Some(message::Union::DirectdeskPrepare(ticket)) => {
+            Some(
+                message::Union::DirectdeskPrepare(ticket)
+                | message::Union::DirectdeskGuestPrepare(ticket),
+            ) => {
+                let binding = if msg.has_directdesk_guest_prepare() {
+                    guest_session(&hash.directdesk_guest)
+                        .filter(|_| guest::enabled())
+                        .map(Binding::Guest)
+                } else {
+                    Some(Binding::Private(hash.directdesk_route.to_vec()))
+                };
                 if original.is_secured()
-                    && self
-                        .prepare(&hash.directdesk_route, ticket, self.relay_rtt())
+                    && binding
+                        .and_then(|path| self.prepare(path, ticket, self.relay_rtt()))
                         .is_some()
                 {
                     Outcome::Preview
@@ -309,10 +377,10 @@ impl Host {
                 }
             }
             Some(message::Union::DirectdeskCommit(receipt)) if original.is_secured() => {
-                let mut next = self.commit(receipt).await;
-                if next.is_some() && !still_allowed(&hash.directdesk_route).await {
-                    next = None;
-                }
+                let next = match self.commit(receipt).await {
+                    Some((stream, binding)) if binding.allowed().await => Some(stream),
+                    _ => None,
+                };
                 let mut marker = Message::new();
                 marker.set_directdesk_switched(if next.is_some() {
                     receipt.clone()
@@ -325,6 +393,7 @@ impl Host {
                 let Some(mut next) = next else {
                     return Outcome::Declined;
                 };
+                self.guest = guest::Responder::default();
                 next.set_send_timeout(send_timeout);
                 *original = next;
                 Outcome::Switched
@@ -335,7 +404,7 @@ impl Host {
 }
 
 struct Path {
-    device: Uuid,
+    device: Option<Uuid>,
     stream: Stream,
     nonce: Uuid,
 }
@@ -351,6 +420,10 @@ async fn probe(target: &Target, device: Uuid) -> ResultType<Path> {
         "different private desktop"
     );
     let session = Uuid::from_slice(&target.tag[..16])?;
+    measure(stream, Some(device), session).await
+}
+
+async fn measure(mut stream: Stream, device: Option<Uuid>, session: Uuid) -> ResultType<Path> {
     send_nonce(&mut stream, session).await?;
     for _ in 0..3 {
         let challenge = read_nonce(&mut stream).await?;
@@ -385,10 +458,17 @@ impl Path {
             }
             bail!("missing frame acknowledgement");
         }
-        ensure!(
-            resolve(&target.tag).await == Some(self.device),
-            "private route changed"
-        );
+        if let Some(device) = self.device {
+            ensure!(
+                resolve(&target.tag).await == Some(device),
+                "private route changed"
+            );
+        } else {
+            ensure!(
+                guest::enabled() && target.guest.is_some(),
+                "guest path disabled"
+            );
+        }
         self.stream.set_max_packet_length(usize::MAX);
         Ok(Step::Verified(self))
     }
@@ -429,6 +509,8 @@ impl Path {
 pub(crate) struct Progress(Option<Step>);
 
 enum Step {
+    Offer(guest::Offer),
+    GuestUnavailable,
     Candidate(Path),
     Verified(Path),
     Slow(u32),
@@ -437,6 +519,8 @@ enum Step {
 }
 
 enum Status {
+    Ice,
+    IceFailed,
     Waiting,
     Probing,
     Verifying,
@@ -454,6 +538,8 @@ impl Target {
             return;
         };
         let (label, ms) = match status {
+            Status::Ice => ("ice", None),
+            Status::IceFailed => ("ice_failed", None),
             Status::Waiting => ("waiting", None),
             Status::Probing => ("probing", None),
             Status::Verifying => ("verifying", None),
@@ -482,6 +568,7 @@ type Work = Pin<Box<dyn Future<Output = Progress> + Send>>;
 pub(crate) struct Client {
     target: Option<Arc<Target>>,
     work: Option<Work>,
+    offer: Option<guest::Offer>,
     failures: usize,
 }
 
@@ -498,31 +585,75 @@ impl Client {
     }
 
     fn schedule(&mut self, target: Arc<Target>, after: Duration) {
+        self.offer = None;
         self.work = Some(Box::pin(async move {
             sleep(after).await;
-            // An absent route is a local snapshot miss, not a failed dial.
-            // Keep checking while the existing EasyTier tunnel converges.
+            let try_guest = target.guest.is_some() && guest::enabled();
             let mut interval = Duration::from_millis(400);
-            let device = loop {
-                match lookup(&target.tag).await {
-                    Ok(Some(id)) => break id,
-                    Ok(None) if interval == Duration::from_millis(400) => {
-                        target.report(Status::Waiting)
+            loop {
+                let found = if target.tag.len() == HINT_SIZE {
+                    lookup(&target.tag).await
+                } else {
+                    Ok(None)
+                };
+                if let Ok(Some(device)) = found {
+                    target.report(Status::Probing);
+                    let path = timeout(MAX_PROBE, probe(&target, device)).await;
+                    if let Ok(Ok(path)) = path {
+                        return Progress(Some(Step::Candidate(path)));
                     }
-                    Ok(None) => {}
-                    Err(_) => return Progress(Some(Step::Inactive)),
+                    if !try_guest {
+                        return Progress(None);
+                    }
+                }
+                if try_guest {
+                    target.report(Status::Ice);
+                    let offer = timeout(MAX_PROBE, guest::Offer::start()).await;
+                    return Progress(Some(match offer {
+                        Ok(Ok(offer)) => Step::Offer(offer),
+                        _ => Step::GuestUnavailable,
+                    }));
+                }
+                if target.tag.len() != HINT_SIZE || found.is_err() {
+                    return Progress(Some(Step::Inactive));
+                }
+                if interval == Duration::from_millis(400) {
+                    target.report(Status::Waiting);
                 }
                 sleep(interval).await;
                 interval = (interval * 2).min(Duration::from_secs(4));
-            };
-            target.report(Status::Probing);
-            let path = timeout(MAX_PROBE, probe(&target, device)).await;
-            Progress(path.ok().and_then(Result::ok).map(Step::Candidate))
+            }
         }));
+    }
+
+    pub(crate) fn receive(&mut self, bytes: &[u8]) -> bool {
+        if self.offer.is_none() || bytes.len() > 32 * 1024 + 16 {
+            return false;
+        }
+        let Some(message::Union::DirectdeskIce(data)) = Message::parse_from_bytes(bytes)
+            .ok()
+            .and_then(|msg| msg.union)
+        else {
+            return false;
+        };
+        if !self.offer.as_ref().is_some_and(|o| o.matches(&data)) {
+            return true;
+        }
+        if let (Some(offer), Some(target)) = (self.offer.take(), self.target.clone()) {
+            self.work = Some(Box::pin(async move {
+                let result = timeout(Duration::from_secs(14), offer.finish(&data, &target)).await;
+                Progress(Some(match result {
+                    Ok(Ok(path)) => Step::Candidate(path),
+                    _ => Step::GuestUnavailable,
+                }))
+            }));
+        }
+        true
     }
 
     pub(crate) fn cancel(&mut self) {
         self.work = None;
+        self.offer = None;
         if let Some(target) = self.target.take() {
             target.report(Status::Clear);
         }
@@ -540,15 +671,33 @@ impl Client {
         step: Progress,
         old: &mut Stream,
         dispatch: impl AsyncFnMut(&[u8], &mut Stream) -> bool,
-    ) -> ResultType<Option<(Uuid, Stream)>> {
+    ) -> ResultType<Option<(Option<Uuid>, Stream)>> {
         self.work = None;
         let Some(target) = self.target.clone() else {
             return Ok(None);
         };
         match step.0 {
+            Some(Step::Offer(mut offer)) => {
+                old.send(&std::mem::take(&mut offer.request)).await?;
+                self.offer = Some(offer);
+                self.work = Some(Box::pin(async {
+                    sleep(Duration::from_secs(9)).await;
+                    Progress(Some(Step::GuestUnavailable))
+                }));
+                return Ok(None);
+            }
+            Some(Step::GuestUnavailable) => {
+                target.report(Status::IceFailed);
+                self.failures = self.failures.max(1);
+            }
             Some(Step::Candidate(path)) => {
                 let mut request = Message::new();
-                request.set_directdesk_prepare(path.nonce.as_bytes().to_vec().into());
+                let nonce = path.nonce.as_bytes().to_vec().into();
+                if path.device.is_some() {
+                    request.set_directdesk_prepare(nonce);
+                } else {
+                    request.set_directdesk_guest_prepare(nonce);
+                }
                 old.send(&request).await?;
                 target.report(Status::Verifying);
                 self.work = Some(Box::pin(async move {

@@ -697,6 +697,12 @@ void main() {
         RouteTrial.fromEvent(
             {'directdesk_trial': 'retry', 'directdesk_rtt': '222'})?.summary,
         '稍后重试直连');
+    await show('ice', '99');
+    expect(find.text('正在尝试 ID 直连'), findsOneWidget);
+    expect(find.text('中继'), findsOneWidget);
+    expect(find.text('99 ms'), findsNothing);
+    await show('ice_failed', '');
+    expect(find.text('ID 打洞未成功，稍后重试'), findsOneWidget);
     await show('waiting', '');
     expect(find.text('等待私网直连'), findsOneWidget);
     expect(find.text('中继'), findsOneWidget);

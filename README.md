@@ -39,6 +39,10 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 访客使用 ID 连接时，如果原生 UDP 和 TCP 打洞同时进行，先建立的加密中继会为直连留出最多 400 毫秒。直连只要在这段时间内完成加密握手并证明是同一台设备，就可优先使用。若直连超时或校验失败，继续通过已有中继登录。强制中继设置优先。
 
+新版访客通过 ID 登录后，若首帧来自中继，双方启用 WebRTC 且允许直连时，DirectDesk 会在原会话中再次尝试 UDP 打洞。访客只需通过原有的密码或点击确认。试连期间可以继续操作，成功后标签显示「直连」。两端都需升级。严格的 NAT、UDP 封锁或候选线路质量差时，会继续使用中继。
+
+Linux 上已开启「代理协同」和「绑定出站网卡」的设备，会让这次试连的 IPv4 STUN 探测和后续打洞使用同一默认出口。代理协同还会为本机 ID 服务器、手动指定的中继和默认 STUN 服务增量添加直连排除。使用显式代理或强制中继时会遵守原连接策略。
+
 登录时最多用 3 秒尝试私网连接。若桌面先通过 ID 中继打开，双方都支持会话切换时，DirectDesk 会在后台继续等候已配对设备的直连。它会复核对方身份，测量三次往返延迟，再通过候选线路试传一张当前桌面的关键帧。通过后，原标签页沿用本次登录，自动切到直连并释放原中继。取消登录或关闭最后一个会话后，后台自动回收临时转发，下次连接可复用原端口。
 
 将鼠标悬停在标签页的「中继」徽章上，或打开远控工具栏的「显示质量监测」，可查看试连进度。「等待私网直连」表示当前仍在走 ID 中继。「直连延迟较高」显示三次往返的中位数。「画面传输较慢」表示关键帧及其回执耗时过长。试连失败时，原中继继续传输画面和操作，应用稍后重试。切换成功后显示当前隧道的协议、延迟和丢包。
@@ -119,6 +123,10 @@ Sessions open as tabs in the same window. Select **最近连接** (Recent connec
 When both updated devices share a private network and the host allows incoming control, DirectDesk can switch to a direct LAN or P2P route before login. It checks the same ID and signing key on both connections. Previously pinned controllers may then use trusted access. Entering the same ID or selecting its matched card returns to the open session.
 
 **Guest connections.** When native UDP and TCP attempts run together, an encrypted relay that finishes first allows up to 400 ms for the other attempt to establish a direct connection to the same verified host. If it fails or takes longer, login proceeds on the ready relay. Forced relay takes precedence.
+
+After a relayed first frame, compatible desktops with WebRTC enabled can retry direct UDP inside the authorized ID session. This works for unpaired guests. The existing relay carries video and input during the trial. A verified switch changes the badge to **Direct**. Restricted NAT, blocked UDP or poor trial quality can keep the session on the relay.
+
+On Linux, enabling both proxy coordination and outbound device binding keeps the IPv4 STUN mapping and subsequent ICE checks on the same default uplink. Proxy coordination can add the local ID server, configured relay and default STUN addresses to the TUN exclusion list.
 
 DirectDesk tries the private path for up to three seconds before login. If the first frame arrives over an ID relay, two compatible peers can still switch to an available paired LAN or P2P path in the same tab. The controller verifies the host again. The host measures three round trips and sends a copy of a fresh keyframe over the candidate path. The relay carries input and video throughout the trial. It closes on a successful switch, preserving the existing login. A slow trial or missing frame keeps the relay active and schedules a retry. Hover over the relay badge to see the trial status. **Show quality monitor** distinguishes the trial latency and video delivery time from the current connection metrics.
 

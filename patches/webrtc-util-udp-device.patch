@@ -1,0 +1,102 @@
+diff --git a/util/src/vnet/net.rs b/util/src/vnet/net.rs
+index 7378e711..248140e0 100644
+--- a/util/src/vnet/net.rs
++++ b/util/src/vnet/net.rs
+@@ -396,6 +396,8 @@ pub struct NetConfig {
+ pub enum Net {
+     VNet(Arc<Mutex<VNet>>),
+     Ifs(Vec<Interface>),
++    /// Keep a trial's server-reflexive UDP sockets on its chosen Linux uplink.
++    BoundIfs(Vec<Interface>, String),
+ }
+ 
+ impl Net {
+@@ -467,6 +469,14 @@ impl Net {
+         }
+     }
+ 
++    #[cfg(target_os = "linux")]
++    pub fn with_ipv4_uplink(self, name: String) -> Self {
++        match self {
++            Net::Ifs(ifs) => Net::BoundIfs(ifs, name),
++            other => other,
++        }
++    }
++
+     // Interfaces returns a list of the system's network interfaces.
+     pub async fn get_interfaces(&self) -> Vec<Interface> {
+         match self {
+@@ -474,7 +484,7 @@ impl Net {
+                 let net = vnet.lock().await;
+                 net.get_interfaces().to_vec()
+             }
+-            Net::Ifs(ifs) => ifs.clone(),
++            Net::Ifs(ifs) | Net::BoundIfs(ifs, _) => ifs.clone(),
+         }
+     }
+ 
+@@ -485,7 +495,7 @@ impl Net {
+                 let net = vnet.lock().await;
+                 net.get_interface(ifc_name).await
+             }
+-            Net::Ifs(ifs) => {
++            Net::Ifs(ifs) | Net::BoundIfs(ifs, _) => {
+                 for ifc in ifs {
+                     if ifc.name == ifc_name {
+                         return Some(ifc.clone());
+@@ -500,7 +510,7 @@ impl Net {
+     pub fn is_virtual(&self) -> bool {
+         match self {
+             Net::VNet(_) => true,
+-            Net::Ifs(_) => false,
++            Net::Ifs(_) | Net::BoundIfs(_, _) => false,
+         }
+     }
+ 
+@@ -510,7 +520,7 @@ impl Net {
+                 let net = vnet.lock().await;
+                 net.resolve_addr(use_ipv4, address).await
+             }
+-            Net::Ifs(_) => Ok(conn::lookup_host(use_ipv4, address).await?),
++            Net::Ifs(_) | Net::BoundIfs(_, _) => Ok(conn::lookup_host(use_ipv4, address).await?),
+         }
+     }
+ 
+@@ -520,7 +530,18 @@ impl Net {
+                 let net = vnet.lock().await;
+                 net.bind(addr).await
+             }
+-            Net::Ifs(_) => Ok(Arc::new(UdpSocket::bind(addr).await?)),
++            Net::Ifs(_) | Net::BoundIfs(_, _) => {
++                let socket = UdpSocket::bind(addr).await?;
++                // Only wildcard IPv4 binds are used for STUN and its peer
++                // checks. Host candidates keep their individual interfaces.
++                #[cfg(target_os = "linux")]
++                if let Net::BoundIfs(_, name) = self {
++                    if addr.ip() == Ipv4Addr::UNSPECIFIED {
++                        socket.bind_device(Some(name.as_bytes()))?;
++                    }
++                }
++                Ok(Arc::new(socket))
++            }
+         }
+     }
+ 
+@@ -534,7 +555,7 @@ impl Net {
+                 let net = vnet.lock().await;
+                 net.dail(use_ipv4, remote_addr).await
+             }
+-            Net::Ifs(_) => {
++            Net::Ifs(_) | Net::BoundIfs(_, _) => {
+                 let any_ip = if use_ipv4 {
+                     Ipv4Addr::new(0, 0, 0, 0).into()
+                 } else {
+@@ -553,7 +574,7 @@ impl Net {
+     pub fn get_nic(&self) -> Result<Arc<Mutex<dyn Nic + Send + Sync>>> {
+         match self {
+             Net::VNet(vnet) => Ok(Arc::clone(vnet) as Arc<Mutex<dyn Nic + Send + Sync>>),
+-            Net::Ifs(_) => Err(Error::ErrVnetDisabled),
++            Net::Ifs(_) | Net::BoundIfs(_, _) => Err(Error::ErrVnetDisabled),
+         }
+     }
+ }

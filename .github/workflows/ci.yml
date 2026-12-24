@@ -2,6 +2,15 @@ name: DirectDesk backend
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      windows_only:
+        type: boolean
+        description: Use only the Windows desktop runner
+        default: false
+      release_tag:
+        type: string
+        description: Optional installer version for a build-only test (e.g. v0.1.0-rc.3)
+        default: ''
   workflow_call:
     inputs:
       release_tag:
@@ -22,6 +31,11 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with: {persist-credentials: false}
+      - name: Validate installer version
+        if: inputs.release_tag != ''
+        env:
+          PACKAGE_VERSION: ${{ inputs.release_tag }}
+        run: python3 scripts/release_files.py check-tag "$PACKAGE_VERSION"
       - name: Test packaging and codec gates
         run: python3 scripts/test_build_helpers.py
   public-core:
@@ -85,11 +99,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: windows-2022, triplet: x64-windows-static, rust: '1.89.0'}
-          - {os: ubuntu-22.04, triplet: x64-linux, rust: '1.89.0'}
-          - {os: macos-26-intel, triplet: x64-osx, rust: '1.89.0'}
-          - {os: macos-15, triplet: arm64-osx, rust: '1.89.0'}
+        os: ${{ fromJSON(inputs.windows_only && '["windows-2022"]' || '["windows-2022","ubuntu-22.04","macos-26-intel","macos-15"]') }}
+    env:
+      TRIPLET: >-
+        ${{ fromJSON('{"windows-2022":"x64-windows-static","ubuntu-22.04":"x64-linux","macos-26-intel":"x64-osx","macos-15":"arm64-osx"}')[matrix.os] }}
     runs-on: ${{ matrix.os }}
     # The Intel macOS runner needs longer for a cold release build and Rust test link.
     timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 210 || 110 }}
@@ -108,7 +121,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with: {name: directdesk-bridge, path: build/rustdesk}
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
-        with: {toolchain: '${{ matrix.rust }}'}
+        with: {toolchain: '1.89.0'}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with: {workspaces: ". -> build/rustdesk/target"}
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
@@ -147,12 +160,10 @@ jobs:
         id: codecs
         with:
           path: vcpkg/installed
-          key: hwcodecs-${{ matrix.os }}-${{ matrix.triplet }}-9e593bb-${{ hashFiles('build/rustdesk/res/vcpkg/**','build/rustdesk/vcpkg.json') }}
+          key: hwcodecs-${{ matrix.os }}-${{ env.TRIPLET }}-9e593bb-${{ hashFiles('build/rustdesk/res/vcpkg/**','build/rustdesk/vcpkg.json') }}
       - name: Build hardware and software codec libraries
         if: steps.codecs.outputs.cache-hit != 'true'
         shell: bash
-        env:
-          TRIPLET: ${{ matrix.triplet }}
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
@@ -225,7 +236,7 @@ jobs:
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --outage
           python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service
-          for mode in guest native paired trusted fallback forced late slow congested interrupted; do
+          for mode in guest native ice ice-blocked ice-forced paired trusted fallback forced late slow congested interrupted; do
             python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --id-mode "$mode"
           done
           for mode in paired trusted late; do
@@ -258,11 +269,18 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           PACKAGE_ARCH: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
         run: python3 scripts/package_macos.py "$RELEASE_TAG" "$PACKAGE_ARCH"
+      - name: Hash the audited Windows test installers
+        if: inputs.windows_only && inputs.release_tag != '' && runner.os == 'Windows'
+        shell: bash
+        working-directory: build/dist
+        run: sha256sum DirectDesk-*.msi DirectDesk-*.exe > SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.release_tag != ''
         with:
-          name: installers-${{ matrix.triplet }}
-          path: build/dist/DirectDesk-*
+          name: installers-${{ env.TRIPLET }}
+          path: |
+            build/dist/DirectDesk-*
+            build/dist/SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 0
   gitleaks:

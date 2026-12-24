@@ -108,7 +108,8 @@ class AccelerationPage extends StatelessWidget {
       )),
       Card(
           child: Column(children: [
-        toggle('proxy_guard', 'Clash Verge / Mihomo 代理协同'),
+        toggle('proxy_guard', 'Clash Verge / Mihomo 代理协同',
+            hint: '为私网、ID 服务器和默认 STUN 节点添加直连排除规则'),
         ListTile(
             title: Text('控制器 · ${proxy['controller'] ?? '未发现'}'),
             subtitle: Text('${_label(proxy['state'])} · TUN ${{

@@ -634,6 +634,7 @@ mod isolated {
         let mut stream = UnixStream::connect(dir.join("control.sock"))?;
         let mut lines = BufReader::new(stream.try_clone()?).lines();
         let mut held = None;
+        let mut ice = None;
         while let Some(line) = lines.next().transpose()? {
             let q: Value = serde_json::from_str(&line)?;
             let result: ResultType<Value> = (|| match q["op"].as_str() {
@@ -644,6 +645,13 @@ mod isolated {
                     q["mode"].as_str().unwrap_or("challenge"),
                     &mut held,
                 ),
+                Some("fixture_guest_ice") => executor.block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(16),
+                        route::handoff::nat_fixture(&mut ice, &q),
+                    )
+                    .await?
+                }),
                 Some("fixture_encoder") => Ok(crate::server::video_service::encoder_sample()),
                 Some("fixture_qos") => {
                     let mut qos = crate::server::video_service::VIDEO_QOS.lock().unwrap();
@@ -709,7 +717,16 @@ mod isolated {
                 Some("fixture_port") => Ok(json!(executor
                     .block_on(worker::forward(serde_json::from_value(q["peer"].clone())?))?
                     .port())),
-                Some("fixture_id_service") => id_service(q["race"] == true),
+                Some("fixture_id_service") => {
+                    use hbb_common::config::{Config, LocalConfig};
+                    if q["ice"] == true {
+                        LocalConfig::set_option("enable-webrtc".into(), "Y".into());
+                        Config::set_option("ice-servers".into(), "stun:127.0.0.1:3478".into());
+                    } else {
+                        LocalConfig::set_option("enable-webrtc".into(), "N".into());
+                    }
+                    id_service(q["race"] == true)
+                }
                 Some("fixture_hold_preview") => {
                     HOLD_PREVIEW.store(q["enabled"] == true, std::sync::atomic::Ordering::Relaxed);
                     Ok(Value::Null)

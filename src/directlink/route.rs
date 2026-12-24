@@ -115,7 +115,8 @@ fn challenge(data: &[u8]) -> Option<base::message_proto::Hash> {
     let Some(message::Union::Hash(hash)) = Message::parse_from_bytes(data).ok()?.union else {
         return None;
     };
-    (hash.directdesk_route.len() == HINT_SIZE
+    ((hash.directdesk_route.len() == HINT_SIZE
+        || handoff::guest_session(&hash.directdesk_guest).is_some())
         && !hash.challenge.is_empty()
         && !hash.salt.is_empty())
     .then_some(hash)
@@ -232,6 +233,7 @@ pub(super) struct Target {
     id: String,
     key: sign::PublicKey,
     tag: Vec<u8>,
+    guest: Option<Uuid>,
 }
 
 pub(crate) async fn upgrade(
@@ -260,12 +262,24 @@ pub(crate) async fn upgrade(
         }
         lc.get_id().to_owned()
     };
-    let connected = tokio::time::timeout(Duration::from_secs(3), connect(&id, key, &tag))
-        .await
-        .ok()
-        .flatten();
+    let connected = if tag.len() == HINT_SIZE {
+        tokio::time::timeout(Duration::from_secs(3), connect(&id, key, &tag))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     if connected.is_none() && relay && hash.directdesk_handoff {
-        live.watch(Target { id, key, tag });
+        let guest = handoff::guest_session(&hash.directdesk_guest);
+        if tag.len() == HINT_SIZE || guest.is_some() {
+            live.watch(Target {
+                id,
+                key,
+                tag,
+                guest,
+            });
+        }
     }
     connected
 }

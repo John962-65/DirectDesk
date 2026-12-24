@@ -152,6 +152,24 @@ def punched(node, other, bins):
     return False
 
 
+def guest_ice(host, client):
+    # Unbound UDP still goes to test-tun. The STUN mapping and all peer
+    # checks must use the same uplink without policy changes on either host.
+    from concurrent.futures import ThreadPoolExecutor
+
+    for name in GATEWAYS:
+        route = subprocess.check_output(["ip", "-n", name, "-j", "route", "get", WAN, "ipproto", "udp"])
+        assert json.loads(route)[0]["dev"] == "test-tun"
+    offer = client.call("fixture_guest_ice", stage="offer", stun=WAN)
+    answer = host.call("fixture_guest_ice", stage="answer", endpoint=offer, stun=WAN)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        server = pool.submit(host.call, "fixture_guest_ice", stage="echo")
+        assert client.call("fixture_guest_ice", stage="connect", endpoint=answer)
+        assert server.result(timeout=18)
+    host.call("fixture_guest_ice", stage="close")
+    print("PASS ID WebRTC ICE and bidirectional data through two port-restricted NATs with TUN policy", flush=True)
+
+
 def verify(host, client, seed, bins, wait):
     def connected():
         return punched(host, client, bins) and punched(client, host, bins)
@@ -217,3 +235,4 @@ def verify(host, client, seed, bins, wait):
     assert isolated()
     assert client.call("fixture_port", peer=host.uuid) == port
     print("PASS live RustDesk frame after stopping shared signaling", result, flush=True)
+    guest_ice(host, client)

@@ -1,0 +1,60 @@
+diff --git a/crates/directlink-platform/src/proxy_guard/transport.rs b/crates/directlink-platform/src/proxy_guard/transport.rs
+index ab0ccd4..f54fa94 100644
+--- a/crates/directlink-platform/src/proxy_guard/transport.rs
++++ b/crates/directlink-platform/src/proxy_guard/transport.rs
+@@ -95,6 +95,14 @@ fn local_socket(path: &Path) -> Option<Address> {
+         && (m.uid() == 0 || m.uid() == unsafe { libc::geteuid() }))
+     .then(|| Address::Ipc(path.to_owned()))
+ }
++#[cfg(target_os = "linux")]
++fn verge_service_socket(root: &Path) -> Option<Address> {
++    // Versions with a resident service keep an independent controller per
++    // login. Only resolve the current effective UID, never another session.
++    let uid = unsafe { libc::geteuid() };
++    local_socket(&root.join(uid.to_string()).join("verge-mihomo.sock"))
++}
++
+ #[cfg(any(windows, test))]
+ fn local_pipe(path: &Path) -> Option<Address> {
+     let s = path.to_str()?.strip_prefix(r"\\.\pipe\")?;
+@@ -222,6 +230,12 @@ pub(super) fn discover() -> Vec<Endpoint> {
+                 }
+             }
+         }
++        #[cfg(target_os = "linux")]
++        add(
++            &mut endpoints,
++            verge_service_socket(Path::new("/run/clash-verge-service/users")),
++            "",
++        );
+         for path in [
+             "/tmp/verge/verge-mihomo.sock",
+             "/tmp/verge-mihomo.sock",
+@@ -501,6 +515,27 @@ mod tests {
+         });
+         assert!(local_http("198.51.100.10:9090").is_none());
+     }
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn service_socket_is_scoped_to_active_login() {
++        use std::os::unix::net::UnixListener;
++        let root = tempfile::tempdir().unwrap();
++        let uid = unsafe { libc::geteuid() };
++        let bind = |login: u32| {
++            let dir = root.path().join(login.to_string());
++            std::fs::create_dir(&dir).unwrap();
++            UnixListener::bind(dir.join("verge-mihomo.sock")).unwrap()
++        };
++        let _other = bind(uid.wrapping_add(1));
++        assert!(verge_service_socket(root.path()).is_none());
++        let ours = bind(uid);
++        let expected = ours.local_addr().unwrap();
++        assert!(
++            matches!(verge_service_socket(root.path()), Some(Address::Ipc(path))
++            if Some(path.as_path()) == expected.as_pathname())
++        );
++    }
++
+     #[cfg(unix)]
+     #[test]
+     fn local_ipc_stream() {

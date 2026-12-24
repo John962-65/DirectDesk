@@ -239,6 +239,14 @@ class Screen:
 
 def private(binary, bundle, managed, id_mode, outage, video):
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
+    ice = id_mode in ("ice", "ice-blocked", "ice-forced")
+    if ice:
+        if str(os.stat("/proc/self/ns/net").st_ino) == os.environ.get("DIRECTDESK_LAB_PARENT_NET", "") or not os.environ.get("DIRECTDESK_LAB_PARENT_NET"):
+            raise RuntimeError("isolated ICE network required")
+        if id_mode != "ice-blocked":
+            run(["ip", "link", "add", "ice0", "type", "dummy"])
+            run(["ip", "addr", "add", "192.0.2.21/24", "dev", "ice0"])
+            run(["ip", "link", "set", "ice0", "up"])
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.umask(0o077)
     run(
@@ -317,7 +325,8 @@ def private(binary, bundle, managed, id_mode, outage, video):
             wait("host switched to relay mode", lambda: host.node()[0] != former)
             wait("host online", lambda: host.call("status")["runtime"]["phase"] == "online")
             invite = host.call("pair_code")
-        host.call("set_controlled", enabled=True)
+        if not ice:
+            host.call("set_controlled", enabled=True)
         hostfd = os.pidfd_open(host.node()[0])
         stack.callback(os.close, hostfd)
 
@@ -360,7 +369,11 @@ def private(binary, bundle, managed, id_mode, outage, video):
             # No physical adapter exists in this namespace to generate an ID.
             (defaults.parent / "DirectDesk.toml").write_text('id = "321654987"\n')
         if id_mode:
-            authority = display.call("fixture_id_service", race=id_mode == "native")
+            authority = display.call("fixture_id_service", race=id_mode == "native", ice=ice)
+            if ice:
+                (client_config / "directdesk/DirectDesk_local.toml").write_text(
+                    '[options]\nenable-webrtc = "Y"\n'
+                )
             if id_mode == "native":
                 (client_config / "directdesk/DirectDesk_local.toml").write_text(
                     '[options]\nenable-udp-punch = "Y"\nenable-tcp-punch = "Y"\nenable-webrtc = "N"\n'
@@ -368,13 +381,14 @@ def private(binary, bundle, managed, id_mode, outage, video):
             (client_config / "directdesk" / "DirectDesk2.toml").write_text(
                 f'[options]\ncustom-rendezvous-server = "127.0.0.1:{authority["port"]}"\n'
                 f'key = "{authority["authority"]}"\n'
+                + ('ice-servers = "stun:127.0.0.1:3478"\n' if ice else '')
             )
-        if id_mode in ("forced", "native"):
+        if id_mode in ("forced", "native", "ice-forced"):
             peers = client_config / "directdesk/peers"
             peers.mkdir(exist_ok=True)
             (peers / "123456789.toml").write_text(
                 '[info]\nplatform = "Linux"\nusername = "fixture"\nhostname = "test"\n'
-                + ('[options]\nforce-always-relay = "Y"\n' if id_mode == "forced" else '')
+                + ('[options]\nforce-always-relay = "Y"\n' if id_mode in ("forced", "ice-forced") else '')
             )
         downloads = Path.home() / "Downloads"
         downloads.mkdir(exist_ok=True)
@@ -469,7 +483,7 @@ def private(binary, bundle, managed, id_mode, outage, video):
             return bool(run(["ss", "-Hnt", "state", "established", "sport", "=", f':{authority["relay"]}']).strip())
 
         def connect_id():
-            if id_mode == "forced":
+            if id_mode in ("forced", "ice-forced"):
                 assert 'force-always-relay = "Y"' in (peers / "123456789.toml").read_text()
             screen.click("输入对方 ID")
             run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
@@ -492,7 +506,27 @@ def private(binary, bundle, managed, id_mode, outage, video):
             run(["xdotool", "sleep", "0.2", "key", "--clearmodifiers", "Return"])
             screen.wait("password dialog closed", lambda: screen.find("Remember password", exact=True) is None, timeout=30)
 
-        if id_mode in ("guest", "native"):
+        def check_pointer():
+            # Only the fixture displays are visible in this network/mount namespace.
+            # Verify two distinct mouse positions, even if the host initially happened
+            # to have the cursor at one of them. Do not log window or pointer data.
+            def remote_x():
+                pos = run(["xdotool", "getmouselocation", "--shell"],
+                          env=dict(os.environ, DISPLAY=remote_display))
+                return int(re.search(rb"^X=(\d+)$", pos, re.M)[1])
+
+            geometry = run(["xdotool", "getwindowgeometry", "--shell", win])
+            width = int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1])
+            height = int(re.search(rb"^HEIGHT=(\d+)$", geometry, re.M)[1])
+            for offset, direction in [(-100, -1), (100, 1)]:
+                def moved():
+                    run(["xdotool", "mousemove", "--window", win,
+                         str(width // 2 + offset), str(height // 2 + 45)])
+                    return direction * (remote_x() - 320) > 20
+
+                screen.wait("pointer input on receiver", moved, timeout=8)
+
+        if ice or id_mode in ("guest", "native"):
             if id_mode == "native":
                 screen.see("最近连接")
                 screen.see("test")
@@ -511,7 +545,34 @@ def private(binary, bundle, managed, id_mode, outage, video):
             screen.wait("guest desktop", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[0]) > 250, timeout=90)
             assert windows() == [win] and not (root / "client.pid").exists()
             assert not screen.find("隧道延迟")
-            if id_mode == "native":
+            if ice:
+                assert relay_active(), "signed relay must deliver the first frame"
+                started = time.monotonic()
+                if id_mode == "ice":
+                    def switched():
+                        assert not screen.find("Remember password", exact=True)
+                        if not relay_active():
+                            return True
+                        run(["xsetroot", "-display", remote_display, "-solid", "#cc269c"])
+                        return False
+                    screen.wait("unpaired live WebRTC switch", switched, timeout=32)
+                    screen.see("直连")
+                    print(f"PASS unpaired ID switched from relay to WebRTC in {time.monotonic() - started:.2f}s", flush=True)
+                elif id_mode == "ice-blocked":
+                    screen.wait("failed ICE keeps the original desktop", lambda: screen.find("ID 打洞未成功"), timeout=28)
+                    assert relay_active()
+                else:
+                    screen.see("中继")
+                    time.sleep(5)
+                    assert relay_active() and not screen.find("正在尝试 ID 直连")
+                run(["xsetroot", "-display", remote_display, "-solid", "#26c888"])
+                screen.wait("post-trial video", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[1]) > 250, timeout=15)
+                check_pointer()
+                assert not screen.find("Remember password", exact=True)
+                assert windows() == [win] and not (root / "client.pid").exists()
+                assert relay_active() == (id_mode != "ice")
+                print(f"PASS {id_mode} keeps real video and mouse input in the original guest session", flush=True)
+            elif id_mode == "native":
                 assert not relay_active(), "a faster relay displaced the signed direct connection"
                 assert run(["ss", "-Hnt", "state", "established", "sport", "=", f':{authority["direct"]}']).strip()
                 screen.see("直连")
@@ -671,26 +732,6 @@ def private(binary, bundle, managed, id_mode, outage, video):
             print("PASS cancelled login releases the private socket and reconnects on the same port", flush=True)
         if id_mode != "trusted":
             password_login()
-
-        def check_pointer():
-            # Only the fixture displays are visible in this network/mount namespace.
-            # Verify two distinct mouse positions, even if the host initially happened
-            # to have the cursor at one of them. Do not log window or pointer data.
-            def remote_x():
-                pos = run(["xdotool", "getmouselocation", "--shell"],
-                          env=dict(os.environ, DISPLAY=remote_display))
-                return int(re.search(rb"^X=(\d+)$", pos, re.M)[1])
-
-            geometry = run(["xdotool", "getwindowgeometry", "--shell", win])
-            width = int(re.search(rb"^WIDTH=(\d+)$", geometry, re.M)[1])
-            height = int(re.search(rb"^HEIGHT=(\d+)$", geometry, re.M)[1])
-            for offset, direction in [(-100, -1), (100, 1)]:
-                def moved():
-                    run(["xdotool", "mousemove", "--window", win,
-                         str(width // 2 + offset), str(height // 2 + 45)])
-                    return direction * (remote_x() - 320) > 20
-
-                screen.wait("pointer input on receiver", moved, timeout=8)
 
         def frame(color):
             if screen.find("Wrong password"):
@@ -952,7 +993,7 @@ def main():
     p.add_argument("test_binary", type=Path)
     p.add_argument("bundle", type=Path)
     p.add_argument("--isolated", action="store_true")
-    p.add_argument("--id-mode", choices=["guest", "native", "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed loopback ID service")
+    p.add_argument("--id-mode", choices=["guest", "native", "ice", "ice-blocked", "ice-forced", "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed loopback ID service")
     p.add_argument("--nvidia", action="store_true", help="verify rendered H.264/H.265 over UDP P2P on an NVIDIA workstation")
     p.add_argument("--service", action="store_true", help="use a service-owned tunnel and an attached desktop")
     p.add_argument("--outage", action="store_true", help="cut paired UDP and verify visible relay recovery")
@@ -1011,6 +1052,9 @@ def main():
         "TOKIO_WORKER_THREADS",
         "2",
     ]
+    if args.id_mode in ("ice", "ice-blocked", "ice-forced"):
+        cmd += ["--unshare-user", "--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_ADMIN",
+                "--setenv", "DIRECTDESK_LAB_PARENT_NET", str(os.stat("/proc/self/ns/net").st_ino)]
     if args.nvidia:
         enable_nvidia(cmd)
     if args.service:

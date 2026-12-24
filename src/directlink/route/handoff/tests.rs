@@ -18,7 +18,7 @@ fn video(key: bool, data: &'static [u8]) -> Arc<Message> {
 }
 
 fn register_test_offer(rtt: u32) -> (Registration, Vec<u8>, oneshot::Receiver<Decision>) {
-    let guard = Registration((Uuid::new_v4(), Uuid::new_v4()));
+    let guard = Registration((Uuid::new_v4(), Uuid::new_v4(), false));
     let tag = super::super::hint(Uuid::new_v4(), guard.0 .0.as_bytes());
     let (start, rx) = oneshot::channel();
     OFFERS.lock().unwrap().insert(guard.0, Offer { rtt, start });
@@ -107,11 +107,17 @@ async fn only_its_own_desktop_can_claim_a_ticket_once() -> ResultType<()> {
     let mut host = Host::default();
     let mut different = tag.clone();
     different[0] ^= 1;
-    assert!(host.prepare(&different, ticket.as_bytes(), 10).is_none());
-    assert!(host.prepare(&tag, &[0; 15], 10).is_none());
-    assert!(host.prepare(&tag, ticket.as_bytes(), 10).is_some());
+    assert!(host
+        .prepare(Binding::Private(different), ticket.as_bytes(), 10)
+        .is_none());
+    assert!(host
+        .prepare(Binding::Private(tag.clone()), &[0; 15], 10)
+        .is_none());
+    assert!(host
+        .prepare(Binding::Private(tag.clone()), ticket.as_bytes(), 10)
+        .is_some());
     assert!(Host::default()
-        .prepare(&tag, ticket.as_bytes(), 10)
+        .prepare(Binding::Private(tag.clone()), ticket.as_bytes(), 10)
         .is_none());
     let Decision::Preview(mut trial) = rx.await? else {
         panic!("expected trial")
@@ -135,14 +141,18 @@ async fn only_its_own_desktop_can_claim_a_ticket_once() -> ResultType<()> {
 async fn slow_and_abandoned_offers_never_request_video() -> ResultType<()> {
     let (guard, tag, rx) = register_test_offer(125);
     let mut host = Host::default();
-    assert!(host.prepare(&tag, guard.0 .1.as_bytes(), 20).is_none());
+    assert!(host
+        .prepare(Binding::Private(tag.clone()), guard.0 .1.as_bytes(), 20)
+        .is_none());
     assert!(matches!(rx.await?, Decision::Slow(125)));
     assert!(host.pending.is_none());
     let (guard, tag, rx) = register_test_offer(2);
     let ticket = guard.0 .1;
     drop(guard);
     assert!(rx.await.is_err());
-    assert!(host.prepare(&tag, ticket.as_bytes(), 10).is_none());
+    assert!(host
+        .prepare(Binding::Private(tag.clone()), ticket.as_bytes(), 10)
+        .is_none());
     Ok(())
 }
 
@@ -151,7 +161,9 @@ async fn incomplete_expired_or_mismatched_receipts_cannot_switch() -> ResultType
     for case in ["early", "expired", "wrong", "closed"] {
         let (guard, tag, rx) = register_test_offer(2);
         let mut host = Host::default();
-        assert!(host.prepare(&tag, guard.0 .1.as_bytes(), 10).is_some());
+        assert!(host
+            .prepare(Binding::Private(tag.clone()), guard.0 .1.as_bytes(), 10)
+            .is_some());
         let Decision::Preview(trial) = rx.await? else {
             panic!("expected trial")
         };
@@ -184,7 +196,7 @@ async fn rejected_commit_drains_queued_video_and_keeps_the_original_transport() 
     let (stream, _candidate) = sockets().await?;
     let path = Path {
         stream,
-        device: Uuid::new_v4(),
+        device: Some(Uuid::new_v4()),
         nonce: Uuid::new_v4(),
     };
     let mut drained = false;
@@ -208,5 +220,48 @@ async fn rejected_commit_drains_queued_video_and_keeps_the_original_transport() 
     assert!(result.is_none() && drained);
     server.send_raw(b"still live".to_vec()).await?;
     assert_eq!(packet(&mut client).await?.as_ref(), b"still live");
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_ticket_cannot_cross_profile_or_connection() -> ResultType<()> {
+    let session = Uuid::new_v4();
+    let ticket = Uuid::new_v4();
+    let entry = Registration((session, ticket, true));
+    let (start, result) = oneshot::channel();
+    OFFERS
+        .lock()
+        .unwrap()
+        .insert(entry.0, Offer { rtt: 8, start });
+    let mut host = Host::default();
+    let tag = super::super::hint(Uuid::new_v4(), session.as_bytes());
+    assert!(host
+        .prepare(Binding::Private(tag), ticket.as_bytes(), 20)
+        .is_none());
+    assert!(host
+        .prepare(Binding::Guest(Uuid::new_v4()), ticket.as_bytes(), 20)
+        .is_none());
+    assert!(host
+        .prepare(Binding::Guest(session), ticket.as_bytes(), 20)
+        .is_some());
+    assert!(Host::default()
+        .prepare(Binding::Guest(session), ticket.as_bytes(), 20)
+        .is_none());
+    assert!(matches!(result.await?, Decision::Preview(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_trial_requires_an_encrypted_channel_and_the_original_nonce() -> ResultType<()> {
+    let (mut viewer, mut host) = sockets().await?;
+    send_nonce(&mut viewer, Uuid::new_v4()).await?;
+    assert!(register(&mut host, Some(Uuid::new_v4())).await.is_err());
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let client = tokio::net::TcpStream::connect(addr).await?;
+    let mut unverified = Stream::from(client, addr);
+    assert!(register(&mut unverified, Some(Uuid::new_v4()))
+        .await
+        .is_err());
     Ok(())
 }

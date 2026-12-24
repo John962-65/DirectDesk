@@ -2,7 +2,7 @@
 resolver = "2"
 members = ["build/directlink/crates/directlink-core", "build/directlink/crates/directlink-platform", "build/directlink/crates/directlink-bridge", "build/rustdesk", "build/rustdesk/libs/scrap", "build/rustdesk/libs/hbb_common", "build/rustdesk/libs/base", "build/rustdesk/libs/enigo", "build/rustdesk/libs/clipboard", "build/rustdesk/libs/virtual_display", "build/rustdesk/libs/virtual_display/dylib", "build/rustdesk/libs/portable", "build/rustdesk/libs/remote_printer"]
 default-members = ["build/rustdesk"]
-exclude = ["build/hwcodec", "upstream/directlink", "upstream/rustdesk", "build/rustdesk/vdi/host"]
+exclude = ["build/hwcodec", "build/webrtc", "upstream/directlink", "upstream/rustdesk", "build/rustdesk/vdi/host"]
 
 [workspace.package]
 edition = "2021"
@@ -23,8 +23,11 @@ directlink-platform = { path = "build/directlink/crates/directlink-platform", ve
 libxdo-sys = { path = "build/rustdesk/libs/libxdo-sys-stub" }
 tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "efce47e5364f00a63302cf07ab1fb13ded478914" }
 webrtc = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
-webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+webrtc-util = { path = "build/webrtc/util" }
 webrtc-sctp = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+
+[patch."https://github.com/rustdesk-org/webrtc"]
+webrtc-util = { path = "build/webrtc/util" }
 
 [profile.release]
 lto = true

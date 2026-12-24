@@ -47,12 +47,30 @@ def prepare_codec():
     git(codec, "apply", "--whitespace=nowarn", str(patch))
 
 
+def prepare_webrtc():
+    """Use the same pinned WebRTC tree for Cargo's git and registry dependencies."""
+    source = ROOT / "build/webrtc"
+    revision = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63"
+    if not (source / ".git").exists():
+        source.mkdir(parents=True, exist_ok=True)
+        git(source, "init", "--quiet")
+        git(source, "config", "core.autocrlf", "false")
+    if not git(source, "rev-list", "--all", "-1"):
+        git(source, "fetch", "--no-tags", "--depth=1", "https://github.com/rustdesk-org/webrtc.git", revision)
+        git(source, "checkout", "--quiet", "--detach", revision)
+    if git(source, "rev-parse", "HEAD") != revision:
+        raise RuntimeError("Unexpected WebRTC source")
+    git(source, "restore", "--source=HEAD", "--", "util/src/vnet/net.rs")
+    git(source, "apply", "--whitespace=nowarn", str(ROOT / "patches/webrtc-util-udp-device.patch"))
+
+
 def main():
     prepare_codec()
+    prepare_webrtc()
     # Keep the accepted core-v0.2.0 base immutable and apply the protocol extension locally.
     core = ROOT / "build/directlink"
     checkout(ROOT / "upstream/directlink", core, "be56eb8113f421365843c9314fe7324ab55dc128")
-    core_patches = [ROOT / f"patches/directlink-core-v0.2.0-{name}.patch" for name in ("m4", "routes", "campus", "child-wait", "wake")]
+    core_patches = [ROOT / f"patches/directlink-core-v0.2.0-{name}.patch" for name in ("m4", "routes", "campus", "child-wait", "wake", "proxy")]
     paths = sorted({line.split(" b/", 1)[1] for patch in core_patches
                     for line in patch.read_text(encoding="utf-8").splitlines()
                     if line.startswith("diff --git ")})
@@ -74,6 +92,8 @@ def main():
     if config.count(old) != 1:
         raise RuntimeError("Unexpected upstream application name")
     (DESKTOP / common / name_file).write_bytes(config.replace(old, b'RwLock::new("DirectDesk".to_owned())'))
+    git(DESKTOP / common, "restore", "--source=HEAD", "--", "src/webrtc.rs")
+    git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-direct-ice.patch"))
     # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
     patch = ROOT / "patches/rustdesk-1.5.4-directlink.patch"
     paths = [line.split(" b/", 1)[1] for line in patch.read_text(encoding="utf-8").splitlines()
