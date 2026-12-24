@@ -124,7 +124,8 @@ jobs:
         with: {toolchain: '1.89.0'}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with: {workspaces: ". -> build/rustdesk/target"}
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+      # v2.24.0 can extract the SDK using tar.exe on Windows runners without unzip.
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
         with: {channel: stable, flutter-version: '3.24.5', cache: true}
       - name: Linux build dependencies
         if: runner.os == 'Linux'
