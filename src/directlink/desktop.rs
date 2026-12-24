@@ -23,8 +23,12 @@ use std::{
 use uuid::Uuid;
 
 pub(super) enum Lease {
-    Local { _session: DesktopSession },
-    Attached { _ipc: ipc::Connection },
+    Local {
+        _session: DesktopSession,
+    },
+    Attached {
+        _ipc: ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>,
+    },
 }
 
 impl Backend {
