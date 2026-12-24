@@ -90,7 +90,8 @@ def main():
     checkout(UPSTREAM / common, DESKTOP / common, git(UPSTREAM, "rev-parse", f"HEAD:{common}"))
     # The upstream application name also names the service, IPC endpoint and profile.
     name_file = Path("src/config.rs")
-    config = (UPSTREAM / common / name_file).read_bytes()
+    # The source submodule can have CRLF checkout on Windows. The generated tree and patches use LF.
+    config = (UPSTREAM / common / name_file).read_bytes().replace(b"\r\n", b"\n")
     old = b'RwLock::new("RustDesk".to_owned())'
     if config.count(old) != 1:
         raise RuntimeError("Unexpected upstream application name")
