@@ -3,7 +3,34 @@
 use hbb_common::config::{self, Config};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, net::Ipv4Addr, sync::Once};
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    sync::{Once, OnceLock},
+};
+
+static MANAGED_SERVER: OnceLock<String> = OnceLock::new();
+
+pub(crate) fn manages(server: &str) -> bool {
+    MANAGED_SERVER
+        .get()
+        .is_some_and(|host| host.eq_ignore_ascii_case(server))
+}
+
+// Custom OSS directories otherwise disable UDP and WebRTC by default. The local
+// option store takes precedence over these defaults, including an explicit N.
+fn transport_defaults(defaults: &mut HashMap<String, String>) {
+    use base::config::keys::{
+        OPTION_ENABLE_UDP_PUNCH, OPTION_ENABLE_WEBRTC, OPTION_RELAY_FALLBACK_DELAY,
+    };
+    for (key, value) in [
+        (OPTION_ENABLE_UDP_PUNCH, "Y"),
+        (OPTION_ENABLE_WEBRTC, "Y"),
+        (OPTION_RELAY_FALLBACK_DELAY, "1"),
+    ] {
+        defaults.entry(key.into()).or_insert_with(|| value.into());
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +137,8 @@ pub(crate) fn load() {
         }
         let (server, key, peers) = match Directory::parse(&raw) {
             Some(profile) => {
+                let _ = MANAGED_SERVER.set(profile.server.clone());
+                transport_defaults(&mut config::DEFAULT_LOCAL_SETTINGS.write().unwrap());
                 let peers = profile.peer_folder();
                 (profile.server, profile.key, peers)
             }
@@ -181,6 +210,23 @@ mod tests {
         ] {
             assert!(!valid_server(bad));
         }
+    }
+
+    #[test]
+    fn managed_transport_defaults_preserve_overrides() {
+        use base::config::keys::{
+            OPTION_ENABLE_UDP_PUNCH, OPTION_ENABLE_WEBRTC, OPTION_RELAY_FALLBACK_DELAY,
+        };
+        let mut defaults = HashMap::new();
+        transport_defaults(&mut defaults);
+        assert_eq!(defaults[OPTION_ENABLE_UDP_PUNCH], "Y");
+        assert_eq!(defaults[OPTION_ENABLE_WEBRTC], "Y");
+        assert_eq!(defaults[OPTION_RELAY_FALLBACK_DELAY], "1");
+        defaults.insert(OPTION_ENABLE_WEBRTC.into(), "N".into());
+        defaults.insert(OPTION_RELAY_FALLBACK_DELAY.into(), "3".into());
+        transport_defaults(&mut defaults);
+        assert_eq!(defaults[OPTION_ENABLE_WEBRTC], "N");
+        assert_eq!(defaults[OPTION_RELAY_FALLBACK_DELAY], "3");
     }
 
     #[test]

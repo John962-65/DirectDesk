@@ -142,6 +142,33 @@ pub(crate) async fn dispatch<T>(route: Option<&mut Route>, handling: impl Future
     }
 }
 
+/// Start the backup only after a head start for the direct path, or immediately
+/// on a definite punch failure. The original punch timeout remains available
+/// when the relay is down. Dropping this future cancels both attempts.
+pub(crate) async fn race_directory_relay<T>(
+    direct: impl Future<Output = ResultType<T>>,
+    relay: impl Future<Output = ResultType<T>>,
+    delay_ms: u64,
+) -> ResultType<T> {
+    tokio::pin!(direct, relay);
+    match tokio::time::timeout(Duration::from_millis(delay_ms), &mut direct).await {
+        Ok(Ok(path)) => return Ok(path),
+        Ok(Err(_)) => return relay.await,
+        Err(_) => {}
+    }
+    tokio::select! {
+        biased;
+        result = &mut direct => match result {
+            Ok(path) => Ok(path),
+            Err(_) => relay.await,
+        },
+        result = &mut relay => match result {
+            Ok(path) => Ok(path),
+            Err(error) => direct.await.or(Err(error)),
+        },
+    }
+}
+
 // Both native punch attempts run the normal signed ID handshake. The first
 // relay is already usable, so only a direct path proving the same host may
 // displace it. In particular, a legacy plaintext fallback can carry a key
@@ -292,6 +319,58 @@ mod tests {
     use base::message_proto::{Hash, SignedId};
     use directlink_bridge::{Link, PeerStatus};
     use hbb_common::rendezvous_proto::IdPk;
+
+    #[tokio::test]
+    async fn quick_punch_never_contacts_the_backup() -> ResultType<()> {
+        let relay = async { panic!("unexpected relay request") };
+        let path = race_directory_relay(async { Ok("direct") }, relay, 1_000).await?;
+        assert_eq!(path, "direct");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_rescues_both_failed_and_stalled_punches() -> ResultType<()> {
+        let failed = async { hbb_common::anyhow::bail!("no route") };
+        for attempt in [
+            race_directory_relay(failed, async { Ok("relay") }, 18_000).await?,
+            race_directory_relay(std::future::pending(), async { Ok("relay") }, 1).await?,
+        ] {
+            assert_eq!(attempt, "relay");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_can_win_after_the_backup_starts() -> ResultType<()> {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let direct = async {
+            ready.await?;
+            Ok("direct")
+        };
+        let relay = async {
+            started.send(()).unwrap();
+            std::future::pending().await
+        };
+        let path = race_directory_relay(direct, relay, 1).await?;
+        assert_eq!(path, "direct");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unavailable_relay_does_not_cancel_a_slow_direct_path() -> ResultType<()> {
+        let (ready, signal) = tokio::sync::oneshot::channel();
+        let direct = async {
+            signal.await?;
+            Ok("direct")
+        };
+        let relay = async {
+            ready.send(()).unwrap();
+            hbb_common::anyhow::bail!("relay unreachable")
+        };
+        let path = race_directory_relay(direct, relay, 1).await?;
+        assert_eq!(path, "direct");
+        Ok(())
+    }
 
     async fn attempt(
         direct: bool,

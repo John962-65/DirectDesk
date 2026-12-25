@@ -479,7 +479,7 @@ index 1b3feb1..ade872e 100644
  User=root
  LimitNOFILE=100000
 diff --git a/src/client.rs b/src/client.rs
-index 1558f4d..e7a0ca2 100644
+index 1558f4d..d3e3571 100644
 --- a/src/client.rs
 +++ b/src/client.rs
 @@ -7,7 +7,9 @@ use cpal::{
@@ -513,7 +513,23 @@ index 1558f4d..e7a0ca2 100644
          if hbb_common::is_ip_str(peer) {
              return Ok((
                  (
-@@ -593,10 +599,19 @@ impl Client {
+@@ -525,7 +531,14 @@ impl Client {
+         // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
+         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
+         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
+-        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
++        // OSS hbbs does not implement encrypted ICE signaling. Use native punches
++        // first and negotiate ICE over the authenticated desktop after login.
++        let offer_ice = Self::should_create_webrtc_offerer(&interface);
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let offer_ice = offer_ice
++            && !(conn_type == ConnType::DEFAULT_CONN
++                && crate::directlink::directory::manages(&rendezvous_server));
++        let webrtc_offerer = if offer_ice {
+             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
+             // latter is set for the classic paths, but ICE opens its own sockets and may
+             // still go direct - that is the only P2P path ws deployments have.
+@@ -593,10 +606,19 @@ impl Client {
              .await;
          }
          let connect_futures = vec![preferred_fut, fallback_fut];
@@ -536,7 +552,91 @@ index 1558f4d..e7a0ca2 100644
      }
  
      fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
-@@ -1671,7 +1686,6 @@ impl Client {
+@@ -930,6 +952,10 @@ impl Client {
+             .map(|stream| stream.local_endpoint().to_owned())
+             .unwrap_or_default();
+         let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
++        // Decide before the response can clear udp.0. When two punches race,
++        // only the dedicated TCP round owns the early relay.
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let allow_early_relay = udp.0.is_none() || !allow_tcp_punch;
+         // Every direct transport this round carries, not one of them: a round can carry several
+         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
+         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
+@@ -1387,6 +1413,8 @@ impl Client {
+                 webrtc_for_connect,
+                 webrtc_bridge_stop,
+                 allow_tcp_punch,
++                #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++                allow_early_relay,
+                 &punch_type,
+             )
+             .await?,
+@@ -1416,6 +1444,8 @@ impl Client {
+         webrtc_offerer: Option<WebRTCStream>,
+         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
+         allow_tcp_punch: bool,
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        allow_early_relay: bool,
+         punch_type: &str,
+     ) -> ResultType<(
+         Stream,
+@@ -1465,6 +1495,14 @@ impl Client {
+ 
+         // Each attempt carries whether its path is direct (4th field). TCP/UDP/IPv6 punch are
+         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        let race_relay = allow_early_relay
++            && conn_type == ConnType::DEFAULT_CONN
++            && !interface.is_force_relay()
++            && !relay_server.is_empty()
++            && !signed_id_pk.is_empty()
++            && connect_timeout > Self::relay_fallback_delay_ms()
++            && crate::directlink::directory::manages(rendezvous_server);
+         let mut direct_futures = Vec::new();
+         if allow_tcp_punch {
+             let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
+@@ -1532,6 +1570,39 @@ impl Client {
+                 .await
+             }
+             (Some(webrtc_fut), true) => webrtc_fut.await,
++            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++            (None, false) if race_relay => {
++                let direct = async { select_ok(direct_futures).await.map(|c| c.0) };
++                let switch_code = interface.get_switch_code();
++                let relay = async {
++                    let stream = Self::request_relay(
++                        peer_id,
++                        relay_server.to_owned(),
++                        rendezvous_server,
++                        true,
++                        key,
++                        token,
++                        conn_type,
++                        &switch_code,
++                    )
++                    .await?;
++                    Ok((stream, None, "Relay", false))
++                };
++                // Both outcomes still pass through secure_connection below.
++                match crate::directlink::route::race_directory_relay(
++                    direct,
++                    relay,
++                    Self::relay_fallback_delay_ms(),
++                )
++                .await
++                {
++                    Ok(path) => Ok(path),
++                    Err(error) => {
++                        interface.update_direct(Some(false));
++                        bail!("Failed to connect via relay server: {}", error);
++                    }
++                }
++            }
+             (None, false) => select_ok(direct_futures).await.map(|c| c.0),
+             (None, true) => Err(anyhow!("No direct transport available")),
+         };
+@@ -1671,7 +1742,6 @@ impl Client {
          // Without a trusted identity (absent, or unverifiable under our configured root) no
          // binding is possible at all; WebRTC then proceeds like TCP's non-secure fallback —
          // DTLS-encrypted but reported unsecured. TCP/UDP/relay keep their existing behavior.
@@ -544,7 +644,7 @@ index 1558f4d..e7a0ca2 100644
          let mut sign_pk = None;
          let mut option_pk = None;
          if !signed_id_pk.is_empty() {
-@@ -1699,6 +1713,16 @@ impl Client {
+@@ -1699,6 +1769,16 @@ impl Client {
                  return Ok(option_pk);
              }
          };
@@ -561,7 +661,7 @@ index 1558f4d..e7a0ca2 100644
          match timeout(READ_TIMEOUT, conn.next()).await? {
              Some(res) => {
                  let bytes = res?;
-@@ -1783,7 +1807,7 @@ impl Client {
+@@ -1783,7 +1863,7 @@ impl Client {
                  bail!("Reset by the peer");
              }
          }
@@ -570,7 +670,7 @@ index 1558f4d..e7a0ca2 100644
      }
  
      /// Request a relay connection to the server.
-@@ -2652,6 +2676,11 @@ pub struct VideoHandler {
+@@ -2652,6 +2732,11 @@ pub struct VideoHandler {
  }
  
  impl VideoHandler {
@@ -582,7 +682,7 @@ index 1558f4d..e7a0ca2 100644
      #[cfg(feature = "flutter")]
      pub fn get_adapter_luid() -> Option<i64> {
          crate::flutter::get_adapter_luid()
-@@ -3408,6 +3437,15 @@ impl LoginConfigHandler {
+@@ -3408,6 +3493,15 @@ impl LoginConfigHandler {
                  *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
              }
          }
@@ -598,7 +698,7 @@ index 1558f4d..e7a0ca2 100644
          let view_only = self.get_toggle_option("view-only");
          if view_only {
              msg.disable_keyboard = BoolOption::Yes.into();
-@@ -3792,6 +3830,8 @@ impl LoginConfigHandler {
+@@ -3792,6 +3886,8 @@ impl LoginConfigHandler {
          } else {
              (my_id, self.id.clone())
          };
@@ -607,7 +707,7 @@ index 1558f4d..e7a0ca2 100644
          let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
          if avatar.is_empty() {
              avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
-@@ -3978,8 +4018,7 @@ impl LoginConfigHandler {
+@@ -3978,8 +4074,7 @@ impl LoginConfigHandler {
  
  /// Media data.
  pub enum MediaData {
@@ -617,7 +717,7 @@ index 1558f4d..e7a0ca2 100644
      AudioFrame(Box<AudioFrame>),
      AudioFormat(AudioFormat),
      Reset,
-@@ -3997,10 +4036,9 @@ pub fn start_video_thread<F, T>(
+@@ -3997,10 +4092,9 @@ pub fn start_video_thread<F, T>(
      session: Session<T>,
      display: usize,
      video_receiver: mpsc::Receiver<MediaData>,
@@ -629,7 +729,7 @@ index 1558f4d..e7a0ca2 100644
      video_callback: F,
  ) where
      F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
-@@ -4021,25 +4059,14 @@ pub fn start_video_thread<F, T>(
+@@ -4021,25 +4115,14 @@ pub fn start_video_thread<F, T>(
          loop {
              if let Ok(data) = video_receiver.recv() {
                  match data {
@@ -663,7 +763,7 @@ index 1558f4d..e7a0ca2 100644
                              }
                          };
                          let display = vf.display as usize;
-@@ -4123,7 +4150,7 @@ pub fn start_video_thread<F, T>(
+@@ -4123,7 +4206,7 @@ pub fn start_video_thread<F, T>(
                                  session.lc.read().unwrap().update_supported_decodings(),
                              ));
                          }
@@ -672,7 +772,7 @@ index 1558f4d..e7a0ca2 100644
                      MediaData::Reset => {
                          if let Some(handler) = video_handler.as_mut() {
                              handler.reset(None);
-@@ -4697,6 +4724,23 @@ pub async fn handle_hash(
+@@ -4697,6 +4780,23 @@ pub async fn handle_hash(
              return false;
          }
      }
