@@ -323,7 +323,7 @@ Gtk.main()
     print("PASS repeated drag to the remote desktop, authenticated file window and matching bytes", flush=True)
 
 
-def check_cross_screen(screen, win, remote_display, root, host):
+def check_cross_screen(screen, win, remote_display, root, host, *, direct):
     def pointer(remote=False):
         env = dict(os.environ, DISPLAY=remote_display) if remote else os.environ
         pos = run(["xdotool", "getmouselocation", "--shell"], env=env)
@@ -353,6 +353,10 @@ def check_cross_screen(screen, win, remote_display, root, host):
 
     # Approach from outside the DirectDesk window, on the physical X screen.
     run(["xdotool", "mousemove", "--window", win, "550", "58"])
+    time.sleep(.35)
+    if not screen.find("鼠标跨屏"):
+        # Expand the collapsed toolbar after a longer relay-to-direct trial.
+        run(["xdotool", "mousemove", "619", "88", "click", "1"])
     screen.click("鼠标跨屏")
     screen.click("开启跨屏")
     move(1150, 450)
@@ -362,6 +366,9 @@ def check_cross_screen(screen, win, remote_display, root, host):
     screen.wait("physical remote left edge", lambda: pointer(True)[0] < 30, timeout=5)
     run(["xdotool", "mousemove_relative", "--", "180", "40"])
     screen.wait("remote motion", lambda: 175 < pointer(True)[0] < 220, timeout=5)
+    if direct:
+        # Keep the pointer on the direct peer until its transport disappears.
+        return pointer
     run(["xdotool", "mousedown", "1"])
     try:
         screen.wait("remote button pressed", remote_button, timeout=5)
@@ -409,6 +416,8 @@ def check_cross_screen(screen, win, remote_display, root, host):
     time.sleep(0.2)
     run(["xdotool", "keydown", "Shift_L", "mousemove", "1199", "450", "sleep", "0.45", "keyup", "Shift_L"])
     screen.see("粘贴文件")
+    screen.see("sender-home")
+    assert not screen.find("No active console user logged on")
     source = root / "edge test.bin"
     source.write_bytes(secrets.token_bytes(131079))
     destination = Path.home() / source.name
@@ -548,15 +557,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         wait("receiver display", lambda: Path("/tmp/.X11-unix/X70").exists())
         local_display = os.environ["DISPLAY"]
         os.environ["DISPLAY"] = remote_display
-        old_path = os.environ["PATH"]
         try:
-            if id_mode == "guest":
-                # No loginctl seat in Xvfb. Interpret an empty seat lookup as
-                # this logged-in test account, not the entire passwd database.
-                lookup = root / "getent"
-                lookup.write_text('#!/bin/sh\nif [ "$1" = passwd ] && [ "$#" = 1 ]; then exit 2; fi\nexec /usr/bin/getent "$@"\n')
-                lookup.chmod(0o700)
-                os.environ["PATH"] = str(root) + ":" + old_path
             if managed and id_mode:
                 host = Instance(stack, root, "host", binary, bins, "receiver-service")
                 display = Instance(stack, root, "display", binary, bins, "receiver-agent")
@@ -564,7 +565,6 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 host = display = Instance(stack, root, "host", binary, bins, manual_routes=outage, nat=nat)
             run(["xsetroot", "-solid", "#cc269c"])
         finally:
-            os.environ["PATH"] = old_path
             os.environ["DISPLAY"] = local_display
 
         if id_mode == "guest":
@@ -699,6 +699,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             LIBGL_ALWAYS_SOFTWARE="1",
             GTK_MODULES="atk-bridge",
         )
+        if id_mode == "guest":
+            # A shared home can make the sender mistake its own file for an upload.
+            local_home = root / "sender-home"
+            local_home.mkdir()
+            (local_home / "Downloads").mkdir()
+            env["HOME"] = str(local_home)
         # Register the assistive client before the Flutter engine creates its semantics tree.
         import pyatspi
 
@@ -960,11 +966,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 assert relay_active()
                 screen.see("中继")
                 print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
-                pointer = check_cross_screen(screen, win, remote_display, root, host)
+            if id_mode in ("guest", "ice"):
+                pointer = check_cross_screen(screen, win, remote_display, root, host, direct=ice)
             host.exit()
-            if id_mode == "guest":
-                screen.wait("pointer released on disconnect", lambda: pointer()[0] > 1170, timeout=8)
-                print("PASS receiver disconnect returns the physical pointer", flush=True)
+            if id_mode in ("guest", "ice"):
+                stopped = time.monotonic()
+                screen.wait("pointer released on disconnect", lambda: pointer()[0] > 1170, timeout=5)
+                print(f"PASS {id_mode} receiver stopped, pointer returned in "
+                      f"{time.monotonic() - stopped:.2f}s", flush=True)
             if nat:
                 assert not (host.dir / "node").exists()
             else:
@@ -1443,6 +1452,10 @@ def main():
         "TOKIO_WORKER_THREADS",
         "2",
     ]
+    if args.id_mode == "guest":
+        # RustDesk queries loginctl by absolute path. Expose a single test seat
+        # to the two Xvfb desktops so the file UI has an active console user.
+        cmd += ["--ro-bind", str(HERE.parent / "fixtures/loginctl"), "/usr/bin/loginctl"]
     if args.id_mode in ICE_MODES:
         cmd += ["--unshare-user", "--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_ADMIN",
                 "--setenv", "DIRECTDESK_LAB_PARENT_NET", str(os.stat("/proc/self/ns/net").st_ino)]

@@ -1,5 +1,5 @@
 //! Read file references only on an explicit paste in an authenticated file window.
-use super::{allowed, ConnType, Owner};
+use super::{allowed_round, ConnType, Owner};
 use crate::flutter::sessions;
 use hbb_common::{
     anyhow::{anyhow, ensure},
@@ -16,8 +16,9 @@ pub(super) struct Offer {
 }
 
 impl Offer {
-    pub(super) fn new(id: SessionID, paths: Vec<String>) -> ResultType<Self> {
-        desktop_allowed(id)?;
+    pub(super) fn new(owner: &Owner, paths: Vec<String>) -> ResultType<Self> {
+        desktop_allowed(owner)?;
+        let id = owner.session;
         let peer = sessions::get_peer_id_by_session_id(&id, ConnType::DEFAULT_CONN)
             .ok_or_else(|| anyhow!("desktop closed"))?;
         ensure!((1..=128).contains(&paths.len()), "invalid file count");
@@ -37,11 +38,14 @@ impl Offer {
     }
 }
 
-fn desktop_allowed(id: SessionID) -> ResultType<()> {
+fn desktop_allowed(owner: &Owner) -> ResultType<()> {
+    let id = owner.session;
+    let round = owner.state.lock().unwrap().round;
     let session =
         sessions::get_session_by_session_id(&id).ok_or_else(|| anyhow!("desktop closed"))?;
     ensure!(
-        allowed(&session, id) && *session.server_file_transfer_enabled.read().unwrap(),
+        allowed_round(&session, id) == Some(round)
+            && *session.server_file_transfer_enabled.read().unwrap(),
         "files disabled"
     );
     Ok(())
@@ -59,11 +63,10 @@ pub(super) fn offered(
     let active = owner.filter(|o| !o.thread.is_finished());
     if let Some(source) = desktop {
         // Permission and tab selection can change while confirmation is on screen.
-        ensure!(
-            active.as_ref().is_some_and(|o| o.session == source),
-            "screen sharing ended"
-        );
-        desktop_allowed(source)?;
+        let owner = active
+            .filter(|o| o.session == source)
+            .ok_or_else(|| anyhow!("screen sharing ended"))?;
+        desktop_allowed(owner)?;
         ensure!(
             sessions::get_peer_id_by_session_id(&source, ConnType::DEFAULT_CONN).as_ref()
                 == Some(&peer),
@@ -73,7 +76,7 @@ pub(super) fn offered(
     }
     if let Some(o) = active {
         if let Some(offer) = o.offer.as_ref().filter(|f| f.peer == peer && !f.expired()) {
-            desktop_allowed(o.session)?;
+            desktop_allowed(o)?;
             if !take {
                 return Ok(offer.paths.len().to_string());
             }

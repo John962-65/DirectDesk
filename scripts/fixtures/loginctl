@@ -1,0 +1,9 @@
+#!/bin/sh
+# One active seat for the isolated desktop file-transfer test.
+case "$*" in
+  "") echo "2 1000 directdesk-fixture seat0 tty2" ;;
+  "show-session -p State "*) echo "State=active" ;;
+  "show-session -p Type "*) echo "Type=x11" ;;
+  "show-session "*) printf '%s\n' "State=active" "Seat=seat0" "Type=x11" ;;
+  *) exit 1 ;;
+esac

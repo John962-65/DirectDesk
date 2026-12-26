@@ -82,7 +82,7 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「设置 → 常规 → We
 
 两台电脑摆在一起时，先通过设备 ID 或私网设备卡片登录远程桌面。在远控工具栏选择 **鼠标跨屏**，指定远端屏幕的位置并开启。每次会话默认关闭，每次可控制一台电脑的一块显示器。
 
-- 把鼠标移到指定的本机屏幕外边缘，停留约 180 毫秒。沿相邻边移回本机。四角各留出 24 像素，拖动远端窗口时先松开鼠标再跨回。切换标签、断线、撤销控制权限会停止跨屏。
+- 把鼠标移到指定的本机屏幕外边缘，停留约 180 毫秒。沿相邻边移回本机。四角各留出 24 像素，拖动远端窗口时先松开鼠标再跨回。切换标签、断线、撤销控制权限会停止跨屏。远端连续约 3 秒没有响应时，鼠标自动返回本机。重连后请重新开启跨屏。
 - Windows、macOS 和 Linux X11 上，把文件拖到所选屏幕边缘，停留约半秒，看到 DirectDesk 投放区后松开。远控窗口最小化时也能用。所有桌面端均可把文件拖到远控画面。文件窗口通过身份验证后，选择远端目录并点 **发送拖入的文件**，核对来源和目标后确认。待选文件列表仅保存在本机内存，限同一台设备领取一次，90 秒后过期。
 - 也可点 **鼠标跨屏 → 跨屏传文件**，把本机文件拖入远端目录，或在本机文件管理器中复制后点 **粘贴文件**。每次最多 128 个普通文件。反向传输时选中远端文件，使用下载按钮。
 - Windows、macOS 和 Linux X11 支持 **Esc** 返回与 **Shift** 加边缘打开文件传输。macOS 需要辅助功能权限。Linux Wayland 需要桌面支持并授权 InputCapture 和 EIS，仅申请鼠标权限。沿原边移回或静止 30 秒即可返回。缺少该接口时可用文件窗口传输，或登录 X11 桌面。相对鼠标模式与跨屏互斥。
@@ -157,7 +157,7 @@ DirectDesk tries the private path for up to three seconds before login. If the f
 
 Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
 
-**Mouse sharing across screens.** Authenticate by ID or a private device card. Choose **鼠标跨屏** (Mouse sharing) in the remote toolbar, select where the remote display sits and enable sharing. Pause at that physical edge for 180 ms. Move back across the seam to return. The corners have a 24 px dead zone. One remote display is active per session. Changing tabs, disconnecting or losing control permission ends sharing.
+**Mouse sharing across screens.** Authenticate by ID or a private device card. Choose **鼠标跨屏** (Mouse sharing) in the remote toolbar, select where the remote display sits and enable sharing. Pause at that physical edge for 180 ms. Move back across the seam to return. The corners have a 24 px dead zone. One remote display is active per session. Changing tabs, disconnecting or losing control permission ends sharing. If the remote desktop goes silent for about three seconds, the pointer returns locally. Enable sharing again after reconnection.
 
 **Platform controls.** Windows, macOS and Linux X11 support **Esc** to return and **Shift** at the edge to open the file window. Grant Accessibility permission on macOS. On Wayland, allow pointer capture through a desktop with InputCapture and EIS. Move back through the seam or let the pointer rest for 30 seconds. The file window also works without the portal.
 

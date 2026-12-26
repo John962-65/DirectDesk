@@ -280,3 +280,62 @@ diff --git a/flutter/lib/models/file_model.dart b/flutter/lib/models/file_model.
      }
  
      if (isWeb ||
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -108,10 +108,14 @@
+ pub struct ConnectionRoundState {
+     round: u32,
+     state: ConnectionState,
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    last_peer_rx: Option<Instant>,
+ }
+ 
+ impl ConnectionRoundState {
+     pub fn new_round(&mut self) -> u32 {
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        { self.last_peer_rx = None; }
+         self.round += 1;
+         self.state = ConnectionState::Connecting;
+         self.round
+@@ -119,6 +123,18 @@
+ 
+     pub fn set_connected(&mut self) {
+         self.state = ConnectionState::Connected;
++    }
++
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    pub(crate) fn note_peer_rx(&mut self, round: u32, received: Instant) {
++        if self.round == round && self.is_connected() {
++            self.last_peer_rx = Some(received);
++        }
++    }
++
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    pub(crate) fn peer_activity(&self) -> Option<(u32, Instant)> {
++        self.last_peer_rx.filter(|_| self.is_connected()).map(|at| (self.round, at))
+     }
+ 
+     pub fn is_round_gt(&self, round: u32) -> bool {
+@@ -148,6 +164,8 @@
+         Self {
+             round: 0,
+             state: ConnectionState::Connecting,
++            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++            last_peer_rx: None,
+         }
+     }
+ }
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -410,6 +410,9 @@
+                             }
+                         }
+                         _ = status_timer.tick() => {
++                            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++                            self.handler.connection_round_state.lock().unwrap()
++                                .note_peer_rx(round, last_recv_time);
+                             if self.handler.is_restarting_remote_device()
+                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
+                             {

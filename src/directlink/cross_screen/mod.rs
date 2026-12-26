@@ -70,6 +70,7 @@ struct Owner {
 }
 
 struct State {
+    round: u32,
     last_poll: Option<Instant>,
     status: Status,
 }
@@ -101,23 +102,28 @@ enum Input {
 
 static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
 
-fn allowed(session: &FlutterSession, id: SessionID) -> bool {
+// A healthy authenticated desktop exchanges delay probes every second, even
+// on an idle screen. Return the physical pointer before ICE or KCP times out.
+// Sampling the receive clock also catches a blocked network writer.
+fn live_round(state: &crate::ui_session_interface::ConnectionRoundState) -> Option<u32> {
+    let (round, last_rx) = state.peer_activity()?;
+    (last_rx.elapsed() < Duration::from_secs(3)).then_some(round)
+}
+
+fn allowed_round(session: &FlutterSession, id: SessionID) -> Option<u32> {
     if flutter::get_cur_session_id() != id
-        || !session
-            .connection_round_state
-            .lock()
-            .unwrap()
-            .is_connected()
         || !*session.server_keyboard_enabled.read().unwrap()
         || !flutter::sessions::get_session_by_session_id(&id)
             .is_some_and(|current| Arc::ptr_eq(&current, session))
     {
-        return false;
+        return None;
     }
+    let round = live_round(&session.connection_round_state.lock().unwrap())?;
     let config = session.lc.read().unwrap();
-    config.conn_type == ConnType::DEFAULT_CONN
+    (config.conn_type == ConnType::DEFAULT_CONN
         && config.peer_info.is_some()
-        && !config.get_toggle_option("view-only")
+        && !config.get_toggle_option("view-only"))
+    .then_some(round)
 }
 
 impl Owner {
@@ -147,7 +153,7 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
                 .as_mut()
                 .filter(|o| o.session == session && !o.thread.is_finished())
                 .ok_or_else(|| anyhow!("screen sharing ended"))?;
-            o.offer = Some(files::Offer::new(session, paths)?);
+            o.offer = Some(files::Offer::new(o, paths)?);
             return Ok("true".to_owned());
         }
         Request::CheckFiles { session, desktop } => {
@@ -166,11 +172,13 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
             ensure!(remote.valid(), "invalid screen");
             let session = flutter::sessions::get_session_by_session_id(&id)
                 .ok_or_else(|| anyhow!("desktop closed"))?;
-            ensure!(allowed(&session, id), "desktop input unavailable");
+            let round =
+                allowed_round(&session, id).ok_or_else(|| anyhow!("desktop input unavailable"))?;
             if let Some(previous) = owner.take() {
                 previous.stop()?;
             }
             let state = Arc::new(Mutex::new(State {
+                round,
                 last_poll: Some(Instant::now()),
                 status: Status::Local,
             }));
@@ -246,8 +254,12 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
 }
 
 fn active_session(state: &Mutex<State>, session: &FlutterSession, id: SessionID) -> bool {
-    let last = state.lock().unwrap().last_poll;
-    last.is_some_and(|poll| poll.elapsed() <= Duration::from_secs(4)) && allowed(session, id)
+    let (last, round) = {
+        let state = state.lock().unwrap();
+        (state.last_poll, state.round)
+    };
+    last.is_some_and(|poll| poll.elapsed() <= Duration::from_secs(4))
+        && allowed_round(session, id) == Some(round)
 }
 
 fn run(
@@ -434,6 +446,27 @@ impl HeldButtons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_peers_and_old_connection_rounds_cannot_keep_a_pointer() {
+        use hbb_common::tokio::time::Instant;
+        let mut state = crate::ui_session_interface::ConnectionRoundState::default();
+        let first = state.new_round();
+        state.set_connected();
+        assert_eq!(live_round(&state), None);
+        state.note_peer_rx(first, Instant::now());
+        assert_eq!(live_round(&state), Some(first));
+        state.note_peer_rx(first, Instant::now() - Duration::from_secs(3));
+        assert_eq!(live_round(&state), None);
+        let second = state.new_round();
+        state.set_connected();
+        state.note_peer_rx(first, Instant::now());
+        assert_eq!(live_round(&state), None);
+        state.note_peer_rx(second, Instant::now());
+        assert_eq!(live_round(&state), Some(second));
+        state.set_disconnected(second);
+        assert_eq!(live_round(&state), None);
+    }
 
     #[test]
     fn release_only_buttons_still_held_by_this_session_once() {
