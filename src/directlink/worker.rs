@@ -125,6 +125,7 @@ pub extern "C" fn directdesk_shutdown() {
 }
 
 pub(crate) extern "C" fn shutdown() {
+    cross_screen::shutdown();
     let worker = OWNER.lock().ok().and_then(|mut owner| owner.take());
     if let Some(worker) = worker {
         let _ = worker.tx.try_send(Work::Exit);
@@ -144,8 +145,17 @@ fn sender() -> ResultType<mpsc::Sender<Work>> {
 
 pub(crate) fn request(input: String) -> ResultType<String> {
     ensure!(input.len() <= 65536, "DirectLink request too large");
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Request {
+        Network(Command),
+        Pointer { cross_screen: cross_screen::Request },
+    }
     let command =
-        serde_json::from_str(&input).map_err(|_| anyhow!("invalid DirectLink request"))?;
+        match serde_json::from_str(&input).map_err(|_| anyhow!("invalid DirectLink request"))? {
+            Request::Pointer { cross_screen } => return cross_screen::handle(cross_screen),
+            Request::Network(command) => command,
+        };
     let (tx, rx) = std::sync::mpsc::channel();
     sender()?
         .try_send(Work::Execute(command, tx))

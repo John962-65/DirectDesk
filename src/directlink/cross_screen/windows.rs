@@ -1,0 +1,172 @@
+use super::{Input, Point, Rect, Sample};
+use crate::{common::input::*, platform};
+use hbb_common::{
+    anyhow::{anyhow, ensure},
+    ResultType,
+};
+use std::{cell::RefCell, mem, ptr::null_mut};
+use winapi::{
+    shared::{
+        minwindef::{LPARAM, LRESULT, WPARAM},
+        windef::{HHOOK, HWND},
+    },
+    um::{libloaderapi::GetModuleHandleW, winuser::*},
+};
+
+// A low-level mouse hook is called on the installing thread. Only enqueue here:
+// the network and the Flutter locks must never block the Windows hook chain.
+thread_local! {
+    static EVENTS: RefCell<Vec<Input>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe extern "system" fn mouse(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT {
+    if code < 0 {
+        return CallNextHookEx(null_mut(), code, kind, data);
+    }
+    let info = &*(data as *const MSLLHOOKSTRUCT);
+    let kind = kind as u32;
+    let high = (info.mouseData >> 16) as i16;
+    let event = match kind {
+        WM_MOUSEMOVE => {
+            let Some((x, y)) = platform::get_cursor_pos() else {
+                return CallNextHookEx(null_mut(), code, kind as _, data);
+            };
+            Input::Move(info.pt.x - x, info.pt.y - y)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP => Input::Button(MOUSE_BUTTON_LEFT, kind == WM_LBUTTONDOWN),
+        WM_RBUTTONDOWN | WM_RBUTTONUP => Input::Button(MOUSE_BUTTON_RIGHT, kind == WM_RBUTTONDOWN),
+        WM_MBUTTONDOWN | WM_MBUTTONUP => Input::Button(MOUSE_BUTTON_WHEEL, kind == WM_MBUTTONDOWN),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let button = if high == 1 {
+                MOUSE_BUTTON_BACK
+            } else {
+                MOUSE_BUTTON_FORWARD
+            };
+            Input::Button(button, kind == WM_XBUTTONDOWN)
+        }
+        WM_MOUSEWHEEL => Input::Scroll(0, i32::from(high.signum())),
+        WM_MOUSEHWHEEL => Input::Scroll(-i32::from(high.signum()), 0),
+        _ => return CallNextHookEx(null_mut(), code, kind as _, data),
+    };
+    EVENTS.with(|events| events.borrow_mut().push(event));
+    1
+}
+
+fn pressed(key: i32) -> bool {
+    unsafe { GetAsyncKeyState(key) < 0 }
+}
+
+pub(super) struct Pointer {
+    hook: HHOOK,
+    shield: HWND,
+    anchor: Point,
+}
+
+impl Pointer {
+    pub fn open() -> ResultType<Self> {
+        Ok(Self {
+            hook: null_mut(),
+            shield: null_mut(),
+            anchor: (0, 0),
+        })
+    }
+
+    pub fn sample(&self) -> ResultType<Sample> {
+        let local = unsafe {
+            Rect {
+                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            }
+        };
+        Ok(Sample {
+            local,
+            pos: platform::get_cursor_pos().ok_or_else(|| anyhow!("pointer unavailable"))?,
+            dragging: [VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+                .into_iter()
+                .any(pressed),
+            shift: pressed(VK_SHIFT),
+        })
+    }
+
+    pub fn grab(&mut self, _local: Rect) -> ResultType<()> {
+        unsafe {
+            // Keep a hidden cursor over our own window, away from monitor boundaries.
+            // A one-pixel-alpha STATIC window receives no focus and never changes the system cursor.
+            let x = GetSystemMetrics(SM_CXSCREEN) / 2;
+            let y = GetSystemMetrics(SM_CYSCREEN) / 2;
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let module = GetModuleHandleW(null_mut());
+            self.shield = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+                class.as_ptr(),
+                null_mut(),
+                WS_POPUP,
+                x - 1,
+                y - 1,
+                3,
+                3,
+                null_mut(),
+                null_mut(),
+                module,
+                null_mut(),
+            );
+            ensure!(!self.shield.is_null(), "pointer window unavailable");
+            ensure!(
+                SetLayeredWindowAttributes(self.shield, 0, 1, LWA_ALPHA) != 0,
+                "pointer window unavailable"
+            );
+            ShowWindow(self.shield, SW_SHOWNOACTIVATE);
+            ensure!(platform::set_cursor_pos(x, y), "cannot move pointer");
+            self.anchor = (x, y);
+            SetCursor(null_mut());
+            EVENTS.with(|events| events.borrow_mut().clear());
+            self.hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
+            ensure!(!self.hook.is_null(), "pointer grab unavailable");
+        }
+        Ok(())
+    }
+
+    pub fn events(&self) -> ResultType<Vec<Input>> {
+        unsafe {
+            let mut msg: MSG = mem::zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if pressed(VK_ESCAPE) || platform::get_cursor_pos() != Some(self.anchor) {
+            return Ok(vec![Input::Escape]);
+        }
+        Ok(EVENTS.with(|events| mem::take(&mut *events.borrow_mut())))
+    }
+
+    fn detach(&mut self) {
+        unsafe {
+            if !self.hook.is_null() {
+                UnhookWindowsHookEx(self.hook);
+                self.hook = null_mut();
+            }
+            if !self.shield.is_null() {
+                DestroyWindow(self.shield);
+                self.shield = null_mut();
+            }
+        }
+    }
+
+    pub fn release(&mut self, at: Point) -> ResultType<()> {
+        self.detach();
+        ensure!(
+            platform::set_cursor_pos(at.0, at.1),
+            "cannot return pointer"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for Pointer {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}

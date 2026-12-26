@@ -199,6 +199,7 @@ class Screen:
                   "等待私网直连", "测试直连速度", "验证直连画面", "直连延迟较高",
                   "正在尝试 ID 直连", "直连协商未完成", "双方均无公网映射", "已有映射，直连未通",
                   "本机未获得公网映射", "未收到对端公网映射", "直连握手未完成", "直连身份验证未通过",
+                  "鼠标跨屏", "开启跨屏", "跨屏已开启", "粘贴文件", "确认发送", "Keyboard Settings",
                   "试帧往返", "画面传输较慢", "稍后重试直连", "隧道延迟")
         try:
             tree = []
@@ -244,6 +245,97 @@ class Screen:
             + " "
             + str([actions.getName(i) for i in range(actions.nActions)])
         )
+
+
+def check_cross_screen(screen, win, remote_display, root):
+    def pointer(remote=False):
+        env = dict(os.environ, DISPLAY=remote_display) if remote else os.environ
+        pos = run(["xdotool", "getmouselocation", "--shell"], env=env)
+        return tuple(int(re.search(key + rb"=(\d+)", pos)[1]) for key in (b"X", b"Y"))
+
+    def move(x, y):
+        run(["xdotool", "mousemove", str(x), str(y)])
+
+    def remote_button():
+        # Read only the primary button state on the isolated receiver.
+        import ctypes as c
+        x11 = c.CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = c.c_void_p
+        display = c.c_void_p(x11.XOpenDisplay(remote_display.encode()))
+        assert display.value
+        try:
+            x11.XDefaultRootWindow.restype = c.c_ulong
+            window = c.c_ulong(x11.XDefaultRootWindow(display))
+            root_id, child = c.c_ulong(), c.c_ulong()
+            coords = [c.c_int() for _ in range(4)]
+            mask = c.c_uint()
+            assert x11.XQueryPointer(display, window, c.byref(root_id), c.byref(child),
+                                     *(c.byref(n) for n in coords), c.byref(mask))
+            return bool(mask.value & (1 << 8))
+        finally:
+            x11.XCloseDisplay(display)
+
+    # Approach from outside the DirectDesk window, on the physical X screen.
+    run(["xdotool", "mousemove", "--window", win, "550", "58"])
+    screen.click("鼠标跨屏")
+    screen.click("开启跨屏")
+    move(1150, 450)
+    time.sleep(0.4)
+    move(1199, 450)
+    screen.wait("capture on right edge", lambda: pointer() == (600, 450), timeout=5)
+    screen.wait("physical remote left edge", lambda: pointer(True)[0] < 30, timeout=5)
+    run(["xdotool", "mousemove_relative", "--", "180", "40"])
+    screen.wait("remote motion", lambda: 175 < pointer(True)[0] < 220, timeout=5)
+    run(["xdotool", "mousedown", "1"])
+    try:
+        screen.wait("remote button pressed", remote_button, timeout=5)
+        run(["xdotool", "mousemove_relative", "--", "-240", "0"])
+        screen.wait("drag remains on remote", lambda: pointer(True)[0] < 4, timeout=5)
+        assert pointer() == (600, 450)
+    finally:
+        run(["xdotool", "mouseup", "1"])
+    screen.wait("remote button released", lambda: not remote_button(), timeout=5)
+    run(["xdotool", "mousemove_relative", "--", "-30", "0"])
+    screen.wait("return through seam", lambda: pointer()[0] > 1170, timeout=5)
+    print("PASS physical X11 edge, remote motion, drag and reverse crossing", flush=True)
+    move(1150, 450)
+    time.sleep(0.2)
+    move(1199, 450)
+    screen.wait("second capture", lambda: pointer() == (600, 450), timeout=5)
+    run(["xdotool", "keydown", "Escape", "sleep", "0.12", "keyup", "Escape"])
+    screen.wait("emergency return", lambda: pointer()[0] > 1170, timeout=5)
+    print("PASS repeat crossing and Escape", flush=True)
+    move(1150, 450)
+    time.sleep(0.2)
+    run(["xdotool", "keydown", "Shift_L", "mousemove", "1199", "450", "sleep", "0.45", "keyup", "Shift_L"])
+    screen.see("粘贴文件")
+    source = root / "edge test.bin"
+    source.write_bytes(secrets.token_bytes(131079))
+    destination = Path.home() / source.name
+    assert not destination.exists()
+    # Clipboard managers can request TARGETS several times before the paste.
+    with subprocess.Popen(["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-i", "-quiet"],
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as clip:
+        try:
+            clip.stdin.write((source.as_uri() + "\r\n").encode())
+            clip.stdin.close()
+            screen.wait("file clipboard ready", lambda: source.as_uri().encode() in run(
+                ["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"]))
+            screen.click("粘贴文件")
+            screen.see("确认发送")
+            screen.click("取消", exact=True)
+            assert not destination.exists()
+            screen.click("粘贴文件")
+            screen.click("确认发送")
+        finally:
+            clip.terminate()
+    screen.wait("cross-screen file content", lambda: destination.is_file() and destination.read_bytes() == source.read_bytes())
+    print("PASS Shift+edge, cancel, authorized file transfer, confirmed contents", flush=True)
+    move(1150, 450)
+    time.sleep(0.2)
+    move(1199, 450)
+    screen.wait("capture before disconnect", lambda: pointer() == (600, 450), timeout=5)
+    return pointer
 
 
 def delay_id_relay(port, one_way_ms, nat):
@@ -347,7 +439,15 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         wait("receiver display", lambda: Path("/tmp/.X11-unix/X70").exists())
         local_display = os.environ["DISPLAY"]
         os.environ["DISPLAY"] = remote_display
+        old_path = os.environ["PATH"]
         try:
+            if id_mode == "guest":
+                # No loginctl seat in Xvfb. Interpret an empty seat lookup as
+                # this logged-in test account, not the entire passwd database.
+                lookup = root / "getent"
+                lookup.write_text('#!/bin/sh\nif [ "$1" = passwd ] && [ "$#" = 1 ]; then exit 2; fi\nexec /usr/bin/getent "$@"\n')
+                lookup.chmod(0o700)
+                os.environ["PATH"] = str(root) + ":" + old_path
             if managed and id_mode:
                 host = Instance(stack, root, "host", binary, bins, "receiver-service")
                 display = Instance(stack, root, "display", binary, bins, "receiver-agent")
@@ -355,8 +455,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 host = display = Instance(stack, root, "host", binary, bins, manual_routes=outage, nat=nat)
             run(["xsetroot", "-solid", "#cc269c"])
         finally:
+            os.environ["PATH"] = old_path
             os.environ["DISPLAY"] = local_display
 
+        if id_mode == "guest":
+            host.call("fixture_files")
         if not nat:
             invite = host.call(
                 "pair_create",
@@ -748,7 +851,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 assert relay_active()
                 screen.see("中继")
                 print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
+                pointer = check_cross_screen(screen, win, remote_display, root)
             host.exit()
+            if id_mode == "guest":
+                screen.wait("pointer released on disconnect", lambda: pointer()[0] > 1170, timeout=8)
+                print("PASS receiver disconnect returns the physical pointer", flush=True)
             if nat:
                 assert not (host.dir / "node").exists()
             else:

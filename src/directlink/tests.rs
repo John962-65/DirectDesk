@@ -746,6 +746,10 @@ mod isolated {
                     HOLD_PREVIEW.store(q["enabled"] == true, std::sync::atomic::Ordering::Relaxed);
                     Ok(Value::Null)
                 }
+                Some("fixture_files") => {
+                    crate::flutter::connection_manager::cm_init();
+                    Ok(Value::Null)
+                }
                 Some("fixture_password") => {
                     Ok(json!(hbb_common::password_security::temporary_password()))
                 }

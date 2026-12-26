@@ -78,6 +78,14 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「设置 → 常规 → We
 | 社区公共打洞 | 客户端保留 `private_mode=true` 和 `p2p_only=true`。公共种子帮助发现与打洞，业务流量端到端加密并仅走直连。无法打洞时连接可能失败。 |
 | 自建/自营中继 | 客户端与中继使用同一私网身份，`private_mode=true`、`p2p_only=false`。能直连时走 P2P，直连受阻时可经自营中继。 |
 
+### 鼠标跨屏与文件传输
+
+两台电脑摆在一起时，先通过设备 ID 或私网设备卡片登录远程桌面。在远控工具栏选择 **鼠标跨屏**，指定远端屏幕的位置并开启。每次会话默认关闭，每次可控制一台电脑的一块显示器。
+
+- 移到本机屏幕对应的外边缘，停留约 180 毫秒。沿相邻边移回或按 **Esc** 返回本机。四角留出 24 像素，拖动远端窗口时松开鼠标再跨回。
+- 按住 **Shift** 移到同一边缘，或选择 **鼠标跨屏 → 跨屏传文件**。在有文件传输权限的窗口打开远端目标目录，拖入文件，或在本机文件管理器中复制文件后点 **粘贴文件**。核对来源和目标目录再确认发送。一次最多 128 个普通文件。反向传输可选中远端文件，使用文件窗口的下载按钮。
+- 切换标签、断线、撤销控制权限会停止跨屏。相对鼠标模式与跨屏互斥。Windows 使用当前桌面，macOS 需要辅助功能权限。Linux 主控端的全局边缘切换需要 X11，Wayland 可用文件传输。
+
 ### 弱网和画面流畅度
 
 两端都使用新版 Linux x64、选择自建中继，且中继已经连通双方时，活跃的 UDP 直连连续三次探测超时会让会话暂时走中继。直连连续两次应答后，流量可回到原线路。隔离测试要求从模拟中断到解出新画面在 2 秒内。公网时延、丢包、拥塞和中继负载都会影响恢复速度。
@@ -147,6 +155,10 @@ On Windows and Linux, the local **Settings → General → WebRTC** uplink optio
 DirectDesk tries the private path for up to three seconds before login. If the first frame arrives over an ID relay, two compatible peers can still switch to an available paired LAN or P2P path in the same tab. The controller verifies the host again. The host measures three round trips and sends a copy of a fresh keyframe over the candidate path. The relay carries input and video throughout the trial. It closes on a successful switch, preserving the existing login. A slow trial or missing frame keeps the relay active and schedules a retry. Hover over the relay badge to see the trial status. **Show quality monitor** distinguishes the trial latency and video delivery time from the current connection metrics.
 
 Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
+
+**Mouse sharing across screens.** Connect by ID or private device card and authenticate. Select **鼠标跨屏** (Mouse sharing) in the remote toolbar, choose the adjacent screen position and enable it for this session. Pause at that physical edge for 180 ms. Move back across the seam or press **Esc** to return. One remote display is active at a time. Changing tabs, disconnecting or losing input permission ends sharing. macOS requires Accessibility permission. On Linux the controlling desktop needs X11 for edge capture.
+
+**Move files between computers.** Hold **Shift** at the same edge or click **跨屏传文件** (Transfer files). Select a remote folder in the authorized file window. Drop local files there or copy them in the local file manager and click **粘贴文件** (Paste files). Review the source and destination before sending up to 128 regular files. Use the download action for the reverse direction. The file window also works on Wayland.
 
 **Pair and connect.** On the first device, open **设置 → 配对与网络** (Settings → Pairing and network) and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control under **设置 → 安全与访问** (Settings → Security and access) on the destination, then select its card on the controller. Home shows up to four paired devices with reachable peers first. Open **我的设备** (My devices) for the full list and contacts. Right-click a device or use its menu for SSH, the saved SSH username and wake requests. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
 

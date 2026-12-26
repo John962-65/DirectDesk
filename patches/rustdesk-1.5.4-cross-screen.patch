@@ -1,0 +1,99 @@
+diff --git a/flutter/lib/desktop/widgets/remote_toolbar.dart b/flutter/lib/desktop/widgets/remote_toolbar.dart
+--- a/flutter/lib/desktop/widgets/remote_toolbar.dart
++++ b/flutter/lib/desktop/widgets/remote_toolbar.dart
+@@ -2,6 +2,7 @@
+ import 'dart:async';
+ 
+ import 'package:flutter/material.dart';
++import 'package:flutter_hbb/directlink/cross_screen.dart';
+ import 'package:flutter/services.dart';
+ import 'package:flutter_hbb/common/widgets/audio_input.dart';
+ import 'package:flutter_hbb/common/widgets/dialog.dart';
+@@ -850,6 +851,7 @@
+         bind.mainGetBuildinOption(key: kOptionHideToolbarKeyboardSettings) !=
+             'Y') {
+       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
++      if (isDesktop && !isWeb) toolbarItems.add(const CrossScreenButton());
+     }
+     toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
+     if (!isWeb) {
+diff --git a/flutter/lib/desktop/pages/remote_page.dart b/flutter/lib/desktop/pages/remote_page.dart
+--- a/flutter/lib/desktop/pages/remote_page.dart
++++ b/flutter/lib/desktop/pages/remote_page.dart
+@@ -9,6 +9,7 @@
+ import 'package:flutter_hbb/models/state_model.dart';
+ 
+ import '../../consts.dart';
++import '../../directlink/cross_screen.dart';
+ import '../../common/widgets/overlay.dart';
+ import '../../common/widgets/remote_input.dart';
+ import '../../common.dart';
+@@ -712,7 +713,9 @@
+       );
+ 
+   Widget buildBody(BuildContext context) {
+-    remoteToolbar(BuildContext context) => RemoteToolbar(
++    remoteToolbar(BuildContext context) => CrossScreenHost(
++          ffi: _ffi, id: widget.id, selected: () => _isSelectedTab,
++          child: RemoteToolbar(
+           id: widget.id,
+           ffi: _ffi,
+           state: widget.toolbarState,
+@@ -729,7 +732,7 @@
+             }
+           },
+           setRemoteState: setState,
+-        );
++        ));
+ 
+     bodyWidget() {
+       return Stack(
+diff --git a/flutter/lib/desktop/pages/file_manager_page.dart b/flutter/lib/desktop/pages/file_manager_page.dart
+--- a/flutter/lib/desktop/pages/file_manager_page.dart
++++ b/flutter/lib/desktop/pages/file_manager_page.dart
+@@ -1,5 +1,4 @@
+ import 'dart:async';
+-import 'dart:io';
+ import 'dart:math';
+ 
+ import 'package:extended_text/extended_text.dart';
+@@ -21,6 +20,7 @@
+     if (dart.library.html) 'package:flutter_hbb/web/web_unique.dart';
+ 
+ import '../../consts.dart';
++import '../../directlink/cross_files.dart';
+ import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
+ import '../../common.dart';
+ import '../../models/model.dart';
+@@ -178,7 +178,10 @@
+                   flex: 3,
+                   child: dropArea(FileManagerView(
+                       model.remoteController, _ffi, _mouseFocusScope))),
+-              Flexible(flex: 2, child: statusList())
++              Flexible(flex: 2, child: Column(children: [
++                if (isDesktop && !isWeb) CrossScreenPaste(model),
++                Expanded(child: statusList()),
++              ]))
+             ],
+           ),
+         ));
+@@ -407,17 +410,9 @@
+       // ignore local
+       return;
+     }
+-    final items = SelectedItems(isLocal: false);
+-    for (var file in details.files) {
+-      final f = File(file.path);
+-      items.add(Entry()
+-        ..path = file.path
+-        ..name = file.name
+-        ..size = FileSystemEntity.isDirectorySync(f.path) ? 0 : f.lengthSync());
+-    }
+-    final otherSideData = model.localController.directoryData();
+-    model.remoteController.sendFiles(items, otherSideData);
++    unawaited(sendCrossScreenFiles(context, model,
++        dropped: details.files.map((file) => file.path)));
+   }
+ }
+ 
+ class FileManagerView extends StatefulWidget {
