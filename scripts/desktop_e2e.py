@@ -27,8 +27,11 @@ from backend_e2e import (
 
 HERE = Path(__file__).resolve()
 CAMPUS_MODES = ("ice-nat-campus", "ice-nat-campus-local")
-RACING_NAT_MODES = ("ice-nat-dual", "ice-nat-v6", "ice-nat-blocks", "ice-nat-backup", *CAMPUS_MODES)
-NAT_MODES = ("ice-nat", "ice-nat-tun", "ice-nat-alt", "ice-nat-campus-off", *RACING_NAT_MODES)
+BLOCK_MODES = ("ice-nat-blocks", "ice-nat-backup", "ice-nat-cold")
+ROUTER_MODES = ("ice-nat-uplink", "ice-nat-pmp")
+HANDSHAKE_MODES = {"ice-nat-dtls": "v6", "ice-nat-dtls4": "v4"}
+RACING_NAT_MODES = ("ice-nat-sync", "ice-nat-dual", "ice-nat-v6", *HANDSHAKE_MODES, *BLOCK_MODES, *CAMPUS_MODES, *ROUTER_MODES)
+NAT_MODES = ("ice-nat", "ice-nat-tun", "ice-nat-alt", "ice-nat-campus-off", "ice-nat-uplink-off", *RACING_NAT_MODES)
 ICE_MODES = ("ice", *NAT_MODES, "ice-blocked", "ice-forced")
 
 
@@ -286,18 +289,29 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
     ) as tmp, contextlib.ExitStack() as stack:
         if nat:
             import nat_lab
-            nat_lab.desktop_network(stack, client_tun=id_mode == "ice-nat-tun", backup=id_mode == "ice-nat-backup")
+            nat_lab.desktop_network(stack, client_tun=id_mode in ("ice-nat-tun", "ice-nat-pmp"),
+                                    backup=id_mode == "ice-nat-backup")
             if id_mode == "ice-nat-alt":
                 nat_lab.competing_desktop_paths()
             if id_mode in (*CAMPUS_MODES, "ice-nat-campus-off"):
                 nat_lab.campus_paths(stack, background, rewrite=id_mode == "ice-nat-campus",
                                      block_stun=id_mode == "ice-nat-campus-local")
-            elif id_mode in RACING_NAT_MODES:
-                if id_mode in ("ice-nat-blocks", "ice-nat-backup"):
-                    nat_lab.restrict_mappings(require_backup=id_mode == "ice-nat-backup")
-                else:
-                    nat_lab.competing_desktop_paths(ipv6=True, fast_ipv6=id_mode == "ice-nat-v6")
+            elif id_mode == "ice-nat-uplink-off":
+                nat_lab.no_stun_paths(stack, background, both=False, client_only=True)
                 nat_lab.allow_peer_traffic()
+            elif id_mode in RACING_NAT_MODES:
+                if id_mode == "ice-nat-sync":
+                    nat_lab.narrow_window()
+                elif id_mode in BLOCK_MODES:
+                    nat_lab.restrict_mappings(require_backup=id_mode == "ice-nat-backup",
+                                              cold_start=id_mode == "ice-nat-cold")
+                elif id_mode in ROUTER_MODES:
+                    nat_lab.no_stun_paths(stack, background, both=id_mode == "ice-nat-pmp")
+                else:
+                    nat_lab.competing_desktop_paths(ipv6=True, fast_ipv6=id_mode == "ice-nat-v6",
+                                                    stun_only=HANDSHAKE_MODES.get(id_mode))
+                if id_mode != "ice-nat-dtls4":
+                    nat_lab.allow_peer_traffic()
         client_ns = ["ip", "netns", "exec", "client"] if nat else []
         run(
             ["gnome-keyring-daemon", "--unlock", "--components=secrets"],
@@ -426,7 +440,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 # The first URL is dead. The usable responder drops the first
                 # packet, so the low block must wait for a verified mapping.
                 servers = f"stun:{stun}:3479,{servers}"
-            elif id_mode == "ice-nat-backup":
+            elif id_mode in ("ice-nat-sync", "ice-nat-backup", "ice-nat-cold"):
                 servers = f"stun:{nat_lab.WAN}:3478,stun:{nat_lab.OTHER}:3478"
             if id_mode == "ice" or id_mode in RACING_NAT_MODES:
                 # A fast local trial can finish between first paint and
@@ -437,7 +451,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             if ice:
                 (client_config / "directdesk/DirectDesk_local.toml").write_text(
                     '[options]\nenable-webrtc = "Y"\n'
-                    + ('allow-directdesk-id-uplink = "Y"\n' if id_mode == "ice-nat-tun" else '')
+                    + ('allow-directdesk-id-uplink = "Y"\n' if id_mode in ("ice-nat-tun", "ice-nat-pmp") else '')
                     + ('enable-directdesk-id-campus = "N"\n' if id_mode == "ice-nat-campus-off" else '')
                 )
             if id_mode == "native":
@@ -663,6 +677,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                         screen.see("直连试测")
                         assert not screen.find("稍后重试直连")
                         print("PASS 350 ms ICE path rejected with measured reason on the live relay", flush=True)
+                    elif id_mode == "ice-nat-uplink-off":
+                        screen.wait("uplink remains private", lambda: screen.find("本机未获得公网映射"), timeout=28)
                     else:
                         screen.wait("both mapped but unreachable", lambda: screen.find("已有映射，直连未通"), timeout=30)
                     assert relay_active() and windows() == [win]
@@ -671,14 +687,18 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     if id_mode == "ice-nat-campus-off":
                         assert nat_lab.peer_udp_packets(campus=True) == [0, 0]
                         print("PASS disabled campus route kept the original relay", flush=True)
-                    nat_lab.allow_peer_traffic()
-                    if id_mode == "ice-nat-alt":
-                        screen.see("正在试测 IPv4 公网映射")
+                    if id_mode == "ice-nat-uplink-off":
+                        run(["ip", "netns", "exec", "gw-client", "nft", "flush", "chain", "ip", "fixture", "nostun"])
+                        print("PASS default opt-out kept the router WAN private with no local STUN mapping", flush=True)
                     else:
-                        print("PASS two mapped NATs kept the signed relay while UDP was blocked", flush=True)
+                        nat_lab.allow_peer_traffic()
+                        if id_mode == "ice-nat-alt":
+                            screen.see("正在试测 IPv4 公网映射")
+                        else:
+                            print("PASS two mapped NATs kept the signed relay while UDP was blocked", flush=True)
                 if id_mode != "ice-forced":
                     def switched():
-                        if id_mode in RACING_NAT_MODES:
+                        if id_mode in RACING_NAT_MODES and id_mode not in HANDSHAKE_MODES:
                             assert not screen.find("直连延迟较高"), "selected a slow path"
                             assert not screen.find("正在试测 IPv4 公网映射"), "missed first nomination"
                             assert not screen.find("已有映射，直连未通"), "missed usable port block"
@@ -695,12 +715,16 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     time.sleep(5)
                     assert relay_active() and not screen.find("正在尝试 ID 直连")
                 if nat:
+                    over_v6 = id_mode in ("ice-nat-v6", "ice-nat-dtls4")
                     def packets():
-                        return nat_lab.peer_udp_packets(ipv6=id_mode == "ice-nat-v6",
+                        return nat_lab.peer_udp_packets(ipv6=over_v6,
                                                         campus=id_mode in CAMPUS_MODES)
+                    if id_mode == "ice-nat-sync":
+                        assert nat_lab.simultaneous_pairs() > 0, "direct traffic missed the first-packet gate"
+                        print("PASS opposing first UDP checks crossed within the NAT window", flush=True)
                     before = packets()
                     assert min(before) > 0
-                    if id_mode == "ice-nat-dual":
+                    if id_mode in ("ice-nat-dual", "ice-nat-dtls"):
                         assert min(nat_lab.peer_udp_packets(ipv6=True)) > 0, "IPv6 was never tried"
                 run(["xsetroot", "-display", remote_display, "-solid", "#26c888"])
                 screen.wait("post-trial video", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[1]) > 250, timeout=15)
@@ -709,7 +733,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     assert all(a > b for a, b in zip(packets(), before))
                     if id_mode in CAMPUS_MODES:
                         assert nat_lab.peer_udp_packets() == [0, 0], "public hairpin was available"
-                    path = "IPv6" if id_mode == "ice-nat-v6" else "both NAT gateways"
+                    path = "IPv6" if over_v6 else "both NAT gateways"
                     print(f"PASS post-switch traffic over {path} in both directions", flush=True)
                 assert not screen.find("Remember password", exact=True)
                 assert windows() == [win] and not (root / "client.pid").exists()

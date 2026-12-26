@@ -105,7 +105,7 @@ index 77d445f..819a588 100644
 +      if (!isWeb && (isWindows || isLinux) &&
 +          mainGetLocalBoolOptionSync(kOptionEnableWebrtc))
 +        Tooltip(
-+          message: '仅用于 ID 会话的 IPv4 直连试测和直连数据，可能绕过系统 TUN。显式代理和强制中继优先。',
++          message: 'ID 直连可能绕过系统 TUN。允许局域网和上级私网发现时，已登录的对端可获得路由器的公网 IPv4 地址。显式代理和强制中继优先。',
 +          child: _OptionCheckBox(
 +            context,
 +            'ID 直连优先使用出口网卡（可能绕过 TUN）',
@@ -114,7 +114,7 @@ index 77d445f..819a588 100644
 +          )),
 +      if (!isWeb && isDesktop && mainGetLocalBoolOptionSync(kOptionEnableWebrtc))
 +        Tooltip(
-+          message: '登录后只读查询路由器。双方上级私网前缀相同时，通过加密会话交换路由器地址并测试已验证的 UDP 端口。',
++          message: '登录后通过 UPnP 或 NAT-PMP 只读查询路由器。双方上级私网前缀相同时，通过加密会话交换路由器地址并测试已有 UDP 端口。',
 +          child: _OptionCheckBox(
 +            context,
 +            'ID 直连尝试校内或同一上级私网',

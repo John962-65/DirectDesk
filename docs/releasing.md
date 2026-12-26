@@ -40,10 +40,17 @@ The 50 ms ICE check pacing follows RFC 8445 section 14.2 and the dual-stack test
 
 Run each of the following ID modes with `--relay-delay-ms 50`. The test holds back the candidate preview until the first relayed frame is visible, then checks relay closure, two fresh video colors, mouse input and UDP counters on the expected interfaces.
 
+* `ice-nat-sync` requires the first UDP datagrams in both directions to reach a private WAN bridge within the same 8 ms timeout. The bridge counts successful pairs. A missed pair stays blocked for the trial.
 * `ice-nat-dual` keeps a 350 ms IPv6 route open while IPv4 STUN replies arrive late. The first trial must choose the 30 ms IPv4 mappings.
 * `ice-nat-v6` reverses the preference with a 16 ms IPv6 path and slow IPv4.
 * `ice-nat-blocks` gives each router a different port-preserving range and an unreachable first STUN URL on the controller. The only usable server drops a packet and sends invalid responses before the valid mapping.
 * `ice-nat-backup` lets the first STUN server respond until the only usable source block. A second responder must map the same bound socket to complete the trial.
+* `ice-nat-cold` blocks every initial mapping. Only the second configured STUN service can answer on the sole port-preserving block.
+* `ice-nat-dtls` allows IPv6 checks but drops the handshake. The authenticated desktop must move to IPv4 without a second login.
+* `ice-nat-dtls4` filters IPv4 handshake traffic and blocks public IPv4 hairpinning. The desktop must work over IPv6.
+* `ice-nat-uplink` blocks STUN at the host. The host opts into a read-only gateway lookup and the guest retains default routing.
+* `ice-nat-pmp` blocks STUN at both ends. Only NAT-PMP external address queries work on the two port-preserving routers.
+* `ice-nat-uplink-off` keeps the default uplink option off. Peer traffic remains possible but the desktop must stay on the relay until STUN returns.
 * `ice-nat-campus` disables public hairpinning and rewrites the outer ports. Two mock gateways allow read-only WAN queries. Only traffic between their private uplinks can deliver the guest desktop.
 * `ice-nat-campus-local` blocks STUN on both routers. Only previously signaled gateway-facing host ports can complete the trial.
 * `ice-nat-campus-off` disables campus trials on the controller. The relay must stay in use until the public path becomes available.

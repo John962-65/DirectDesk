@@ -643,7 +643,7 @@ impl Client {
 
     fn schedule(&mut self, target: Arc<Target>, after: Duration) {
         self.exchange = None;
-        let mapped_only = self.candidates.begin();
+        let candidates = self.candidates.begin();
         let last_offer = self.last_offer;
         self.work = Some(Box::pin(async move {
             sleep(after).await;
@@ -671,13 +671,13 @@ impl Client {
                     if let Some(sent) = last_offer {
                         sleep(guest::MIN_RETRY.saturating_sub(sent.elapsed())).await;
                     }
-                    target.report(if mapped_only {
+                    target.report(if candidates == guest::DirectCandidates::MappedIpv4 {
                         Status::Mapped
                     } else {
                         Status::Ice
                     });
                     let offer =
-                        timeout(MAX_PROBE, guest::Offer::start(target.trickle, mapped_only)).await;
+                        timeout(MAX_PROBE, guest::Offer::start(target.trickle, candidates)).await;
                     return Progress(Some(match offer {
                         Ok(Ok(offer)) => Step::Offer(Box::new(offer)),
                         _ => Step::GuestUnavailable(guest::Failure::Setup),
@@ -770,7 +770,20 @@ impl Client {
                 return Ok(None);
             }
             Some(Step::GuestUnavailable(reason)) => {
+                self.candidates.failed(reason);
                 target.report(Status::IceFailed(reason));
+                if self.failures == 0
+                    && matches!(
+                        reason,
+                        guest::Failure::Handshake | guest::Failure::Ipv4Handshake
+                    )
+                {
+                    // The first handshake has already used its timeout. The
+                    // scheduler also enforces the responder's offer interval.
+                    self.failures = 1;
+                    self.schedule(target, Duration::from_millis(500));
+                    return Ok(None);
+                }
                 self.failures = self.failures.max(1);
             }
             Some(Step::Candidate(path)) => {

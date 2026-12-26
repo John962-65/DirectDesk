@@ -1,6 +1,6 @@
-//! Additional ICE candidates for two routers behind a common upstream NAT.
+//! Supplemental ICE candidates from a read-only, on-link router lookup.
 //! The authenticated ID stream carries two optional messages. A peer only
-//! receives the full router address after both sides advertise matching /16s.
+//! receives a private WAN address after both sides advertise matching /16s.
 //! The prefix is a routing hint. ICE integrity and desktop identity are still
 //! checked on every new path.
 
@@ -37,7 +37,7 @@ async fn discover() -> Option<Router> {
     // Fast direct routes avoid IGD entirely. A slow or missing IGD never
     // blocks the independent ICE candidates or the user's relay.
     sleep(Duration::from_millis(180)).await;
-    timeout(
+    let router = timeout(
         Duration::from_secs(4),
         tokio::task::spawn_blocking(|| {
             if LocalConfig::get_option_from_file(OPTION) == "N"
@@ -51,7 +51,19 @@ async fn discover() -> Option<Router> {
     )
     .await
     .ok()?
-    .ok()?
+    .ok()??;
+    if public_v4(router.0) {
+        // Never disclose a physical public address using LAN consent alone.
+        #[cfg(any(windows, target_os = "linux"))]
+        if LocalConfig::get_option_from_file("allow-directdesk-id-uplink") == "Y"
+            && super::super::enabled()
+            && crate::directlink::proxy::ice_uplink().await.is_some()
+        {
+            return Some(router);
+        }
+        return None;
+    }
+    Some(router)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,25 +89,28 @@ impl Announcement {
     pub(super) fn encode(&self, sent: &[SocketAddrV4]) -> Option<String> {
         let hint = match self {
             Self::Prefix(scope) => Hint::Prefix(*scope),
-            Self::Router { wan, lan } => Hint::Address {
-                wan: *wan,
-                host_port: sent.iter().find(|a| a.ip() == lan).map(SocketAddrV4::port),
-            },
+            Self::Router { wan, lan } => {
+                let host_port = sent.iter().find(|a| a.ip() == lan).map(SocketAddrV4::port);
+                if public_v4(*wan) {
+                    // A port-preserving router may work without STUN. Use an
+                    // ordinary ICE candidate so existing guests can check it.
+                    return Some(router_candidate("ddwan", *wan, host_port?));
+                }
+                Hint::Address {
+                    wan: *wan,
+                    host_port,
+                }
+            }
         };
         serde_json::to_string(&hint).ok()
     }
 }
 
-pub(super) fn host(json: &str) -> Option<SocketAddrV4> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let mut fields = value["candidate"]
-        .as_str()?
-        .split_ascii_whitespace()
-        .skip(4);
-    let ip = fields.next()?.parse::<Ipv4Addr>().ok()?;
-    let port = fields.next()?.parse::<u16>().ok()?;
-    (port >= 2048 && fields.next()? == "typ" && fields.next()? == "host")
-        .then_some(SocketAddrV4::new(ip, port))
+fn router_candidate(foundation: &str, ip: Ipv4Addr, port: u16) -> String {
+    serde_json::json!({
+        "candidate":format!("candidate:{foundation} 1 udp 16777215 {ip} {port} typ srflx raddr 0.0.0.0 rport {port}"),
+        "sdpMid":"0", "sdpMLineIndex":0
+    }).to_string()
 }
 
 fn prefix(ip: Ipv4Addr) -> [u8; 2] {
@@ -149,10 +164,14 @@ impl Routes {
     pub(super) async fn resolve(&mut self) {
         let result = (&mut self.lookup).await;
         self.lookup = Box::pin(pending());
-        if let Some((ip, lan, net)) = result.filter(|(ip, _, net)| eligible(*ip, net)) {
-            self.local = Some((ip, lan, net));
-            let _ = self.tx.try_send(Announcement::Prefix(prefix(ip)));
-            self.confirm();
+        if let Some((ip, lan, net)) = result {
+            if public_v4(ip) && !net.links.iter().any(|(_, n)| n.contains(&ip)) {
+                let _ = self.tx.try_send(Announcement::Router { wan: ip, lan });
+            } else if eligible(ip, &net) {
+                self.local = Some((ip, lan, net));
+                let _ = self.tx.try_send(Announcement::Prefix(prefix(ip)));
+                self.confirm();
+            }
         }
     }
 
@@ -218,10 +237,7 @@ impl Routes {
         };
         // This is only another remote address. The original UDP socket
         // remains responsible for STUN, ICE checks and the DTLS handshake.
-        Some(serde_json::json!({
-            "candidate":format!("candidate:7 1 udp 16777215 {ip} {port} typ srflx raddr 0.0.0.0 rport {port}"),
-            "sdpMid":"0", "sdpMLineIndex":0
-        }).to_string())
+        Some(router_candidate("7", ip, port))
     }
 }
 
@@ -230,6 +246,38 @@ mod tests {
     use super::*;
     const LAN: Ipv4Addr = Ipv4Addr::new(10, 23, 3, 8);
     const CANDIDATE: &str = r#"{"candidate":"candidate:1 1 udp 123 192.0.2.1 17000 typ srflx raddr 0.0.0.0 rport 17000"}"#;
+
+    #[test]
+    fn public_hint_can_only_reuse_an_announced_gateway_socket() {
+        let router = Announcement::Router {
+            wan: Ipv4Addr::new(192, 0, 2, 42),
+            lan: LAN,
+        };
+        assert!(router.encode(&[]).is_none());
+        assert!(router
+            .encode(&["10.23.3.9:45678".parse().unwrap()])
+            .is_none());
+        let json = router.encode(&[SocketAddrV4::new(LAN, 48000)]).unwrap();
+        assert!(json.contains("192.0.2.42 48000 typ srflx"));
+        assert!(!json.contains(&LAN.to_string()));
+        assert_eq!(super::super::candidate(&json), Some(false));
+        assert!(super::super::parse_candidate(&json)
+            .unwrap()
+            .local_v4()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn router_alias_never_reflects_onto_a_connected_subnet() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut routes = Routes::new(tx);
+        let mut net = Network::default();
+        net.links.push((1, "192.0.2.9/24".parse().unwrap()));
+        routes.lookup = Box::pin(async move { Some((Ipv4Addr::new(192, 0, 2, 12), LAN, net)) });
+        routes.resolve().await;
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn scope_first_and_mapping_first_converge_without_duplicate_or_arbitrary_ports() {
         let (tx, mut rx) = mpsc::channel(2);
@@ -276,8 +324,12 @@ mod tests {
         let _ = rx.try_recv().unwrap();
         let announce = rx.try_recv().unwrap();
         assert!(!announce.encode(&[]).unwrap().contains("host_port"));
-        let socket =
-            host(r#"{"candidate":"candidate:1 1 udp 50 10.23.3.8 35002 typ host"}"#).unwrap();
+        let socket = super::super::parse_candidate(
+            r#"{"candidate":"candidate:1 1 udp 50 10.23.3.8 35002 typ host"}"#,
+        )
+        .unwrap()
+        .local_v4()
+        .unwrap();
         let hint = announce.encode(&[socket]).unwrap();
         assert!(!hint.contains("10.23.3.8"));
         routes.advertised_host(socket);

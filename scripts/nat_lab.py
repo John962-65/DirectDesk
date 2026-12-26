@@ -190,14 +190,66 @@ def desktop_network(stack, client_tun, *, backup=False):
                         "ip", "protocol", "udp", "ct", "state", "established", "counter"], check=True)
 
 
-def competing_desktop_paths(*, ipv6=False, fast_ipv6=False):
+def narrow_window():
+    """On the private WAN bridge, require simultaneous first UDP checks."""
+    # The first datagram arms a short window. A matching reverse packet
+    # opens both directions for this pair. Retransmitting a missed first
+    # check never reopens the window. The local STUN service is unaffected.
+    parent = os.environ.get("DIRECTDESK_LAB_PARENT_NET")
+    if not parent or parent == str(os.stat("/proc/self/ns/net").st_ino):
+        raise RuntimeError("private WAN required")
+    subprocess.run(["nft", "-f", "-"], check=True, text=True, input="""
+table bridge crossing {
+    set attempted { type ipv4_addr . inet_service . ipv4_addr . inet_service; flags dynamic; size 1024; }
+    set pending { type ipv4_addr . inet_service . ipv4_addr . inet_service; flags dynamic,timeout; timeout 8ms; size 1024; }
+    set ready { type ipv4_addr . inet_service . ipv4_addr . inet_service; flags dynamic; size 1024; }
+    chain approve {
+        ip protocol udp add @ready { ip saddr . udp sport . ip daddr . udp dport }
+        ip protocol udp add @ready { ip daddr . udp dport . ip saddr . udp sport }
+        counter accept
+    }
+    chain check {
+        ip saddr . udp sport . ip daddr . udp dport @ready accept
+        ip saddr . udp sport . ip daddr . udp dport @attempted drop
+        ip daddr . udp dport . ip saddr . udp sport @pending jump approve
+        add @attempted { ip saddr . udp sport . ip daddr . udp dport } add @pending { ip saddr . udp sport . ip daddr . udp dport } counter drop
+    }
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        ip daddr { 192.0.2.10, 192.0.2.20 } ip protocol udp jump check
+    }
+}
+""")
+
+
+def simultaneous_pairs():
+    data = subprocess.check_output(["nft", "-j", "list", "chain", "bridge", "crossing", "approve"])
+    return sum(expr["counter"]["packets"] for item in json.loads(data)["nftables"]
+               for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
+
+
+def competing_desktop_paths(*, ipv6=False, fast_ipv6=False, stun_only=None):
     """Expose one extra host route and independently shape the IPv4 mappings."""
     subprocess.run(["ip", "link", "add", "path0", "netns", "host", "type", "veth",
                     "peer", "name", "path0", "netns", "client"], check=True)
     host_delay, nat_delay = ("8ms", "175ms") if fast_ipv6 else ("175ms", "15ms")
+    if stun_only == "v6":
+        host_delay = "3ms"
+    elif stun_only == "v4":
+        host_delay = "30ms"
     for name, suffix in (("host", 1), ("client", 2)):
         ip = ["ip", "-n", name]
         if ipv6:
+            if stun_only:
+                # A middlebox passes connectivity checks but drops the DTLS handshake.
+                family = "ipv4" if stun_only == "v4" else "ipv6"
+                subprocess.run(["ip", "netns", "exec", name, "nft", "add", "rule", "inet",
+                                "lab", "input", "iifname", "path0", "meta", "nfproto", family,
+                                "meta", "l4proto", "udp", "@th,96,32", "!=", "0x2112a442", "drop"], check=True)
+                if stun_only == "v4":
+                    subprocess.run(ip + ["addr", "add", f"198.18.1.{suffix}/30", "dev", "path0"], check=True)
+                    subprocess.run(ip + ["rule", "add", "pref", "80", "to", "198.18.1.0/30",
+                                         "lookup", "main"], check=True)
             subprocess.run(ip + ["addr", "add", f"2001:db8:1::{suffix}/64",
                                  "dev", "path0", "nodad"], check=True)
             subprocess.run(["ip", "netns", "exec", name, "nft", "insert", "rule", "inet",
@@ -213,7 +265,7 @@ def competing_desktop_paths(*, ipv6=False, fast_ipv6=False):
                             "dev", dev, "root", "netem", "delay", delay], check=True)
 
 
-def mock_router(lan, wan):
+def mock_router(lan, wan, kind="igd"):
     """SSDP and the read-only IGD calls used by an ID desktop."""
     import http.server
 
@@ -221,6 +273,15 @@ def mock_router(lan, wan):
             or str(os.stat("/proc/self/ns/net").st_ino) == os.environ["DIRECTDESK_LAB_PARENT_NET"]
             or {name for _, name in socket.if_nameindex()} != {"lo", "lan0", "wan0"}):
         raise RuntimeError("isolated router required")
+    if kind == "pmp":
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind((lan, 5351))
+            while True:
+                request, addr = server.recvfrom(64)
+                if request != b"\x00\x00":
+                    raise RuntimeError("only the external address may be queried")
+                answer = struct.pack("!BBHI4s", 0, 128, 0, 1234, socket.inet_aton(wan))
+                server.sendto(answer, addr)
     service = "urn:schemas-upnp-org:service:WANIPConnection:1"
 
     class Igd(http.server.BaseHTTPRequestHandler):
@@ -258,10 +319,35 @@ def mock_router(lan, wan):
                         ssdp.sendto(f"HTTP/1.1 200 OK\r\nLocation: http://{lan}:{server.server_port}/device\r\n\r\n".encode(), peer)
 
 
-def campus_paths(stack, background, *, rewrite, block_stun=False):
-    """The two external addresses can't hairpin. Their private uplinks can."""
+def router_fixture(stack, background, name, lan, wan, kind="igd"):
     from pathlib import Path
     import sys
+    background(stack, ["ip", "netns", "exec", "gw-" + name, sys.executable, "-c",
+                       "from nat_lab import mock_router; import sys; mock_router(*sys.argv[1:])",
+                       lan, wan, kind],
+               dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent)))
+
+
+def no_stun_paths(stack, background, *, both, client_only=False):
+    """External STUN blocked on the host or both sides, UDP peers reachable."""
+    for name, lan in (("host", "198.51.100.1"), ("client", "203.0.113.1")):
+        if not both and name != ("client" if client_only else "host"):
+            continue
+        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"],
+                       check=True, text=True, input="""
+add chain ip fixture nostun
+add rule ip fixture nostun udp dport 3478 drop
+insert rule ip fixture forward jump nostun
+""")
+        # Only the on-link gateway, not external STUN or peer UDP, is exempt
+        # from the simulated TUN for the unicast NAT-PMP read.
+        subprocess.run(["ip", "-n", name, "rule", "add", "pref", "80", "to", lan + "/32",
+                        "lookup", "main"], check=True)
+        router_fixture(stack, background, name, lan, GATEWAYS[name], "pmp" if both else "igd")
+
+
+def campus_paths(stack, background, *, rewrite, block_stun=False):
+    """The two external addresses can't hairpin. Their private uplinks can."""
     for name, lan, suffix, peer in (("host", "198.51.100.1", 1, 2), ("client", "203.0.113.1", 2, 1)):
         ns = ["ip", "netns", "exec", "gw-" + name]
         wan = f"10.77.{suffix}.5"
@@ -282,17 +368,19 @@ insert rule ip fixture forward iifname "wan0" ip saddr {other} ip protocol udp c
 insert rule ip fixture translate oifname "wan0" ip daddr {LOSSY_STUN} udp sport < 65000 snat to {GATEWAYS[name]}:65000-65500
 insert rule ip fixture translate oifname "wan0" ip daddr {LOSSY_STUN} udp sport >= 65000 snat to {GATEWAYS[name]}:64000-64500
 """)
-        background(stack, ns + [sys.executable, "-c", "from nat_lab import mock_router; "
-                                 "import sys; mock_router(sys.argv[1],sys.argv[2])", lan, wan],
-                   dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent)))
+        router_fixture(stack, background, name, lan, wan)
 
 
-def restrict_mappings(*, require_backup=False):
+def restrict_mappings(*, require_backup=False, cold_start=False):
     """Each router preserves ports in just one range, different at each end."""
     for name, other, low, high in (("host", "client", 16896, 32256), ("client", "host", 2048, 15872)):
         # Outside that block, STUN and peer destinations always get disjoint ports.
         # The router's normal conntrack filter still requires outbound checks.
         rules = []
+        if cold_start and name == "client":
+            # Only the second STUN server answers, only on the usable port block.
+            rules.append(f'insert rule ip fixture forward ip daddr {WAN} udp dport 3478 drop')
+            rules.append(f'insert rule ip fixture forward ip daddr {OTHER} udp sport != {low}-{high} drop')
         if require_backup and name == "client":
             # The primary STUN server works on ephemeral ports but times
             # out on the only usable block. Only the backup can map it.

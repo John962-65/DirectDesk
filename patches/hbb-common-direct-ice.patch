@@ -1,23 +1,48 @@
 diff --git a/src/webrtc.rs b/src/webrtc.rs
-index f33f914..5a587ee 100644
+index f33f914..0066f21 100644
 --- a/src/webrtc.rs
 +++ b/src/webrtc.rs
-@@ -258,6 +258,14 @@ impl Clone for WebRTCStream {
+@@ -69,6 +69,7 @@ pub struct WebRTCStream {
+     stream: Arc<Mutex<Arc<RTCDataChannel>>>,
+     state_notify: watch::Receiver<WebRTCConnectionState>,
+     local_ice_rx: Arc<StdMutex<Option<mpsc::UnboundedReceiver<String>>>>,
++    pub direct_clock: Option<DirectClock>,
+     session_key: String,
+     send_timeout: u64,
+     // Built with Relay-only ICE policy (force_relay): every selected pair goes through TURN.
+@@ -242,6 +243,7 @@ impl Clone for WebRTCStream {
+             stream: self.stream.clone(),
+             state_notify: self.state_notify.clone(),
+             local_ice_rx: self.local_ice_rx.clone(),
++            direct_clock: self.direct_clock.clone(),
+             session_key: self.session_key.clone(),
+             send_timeout: self.send_timeout,
+             relay_only: self.relay_only,
+@@ -258,6 +260,23 @@ impl Clone for WebRTCStream {
      }
  }
  
 +use webrtc::util::vnet::net::IceUplink;
++pub use webrtc::util::vnet::net::DirectClock;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum DirectCandidates {
++    #[default]
++    All,
++    MappedIpv4,
++    Ipv6,
++}
 +
 +struct DirectTrial {
 +    uplink: Option<IceUplink>,
 +    trickle: bool,
-+    mapped_only: bool,
++    candidates: DirectCandidates,
 +}
 +
  impl WebRTCStream {
      #[inline]
      fn get_remote_offer(endpoint: &str) -> ResultType<String> {
-@@ -573,12 +581,34 @@ impl WebRTCStream {
+@@ -573,12 +592,34 @@ impl WebRTCStream {
          remote_endpoint: &str,
          force_relay: bool,
          ms_timeout: u64,
@@ -32,9 +57,9 @@ index f33f914..5a587ee 100644
 +        ms_timeout: u64,
 +        uplink: Option<IceUplink>,
 +        trickle: bool,
-+        mapped_only: bool,
++        candidates: DirectCandidates,
 +    ) -> ResultType<Self> {
-+        let direct = DirectTrial { uplink, trickle, mapped_only };
++        let direct = DirectTrial { uplink, trickle, candidates };
 +        Self::open(remote_endpoint, false, ms_timeout, Some(direct)).await
 +    }
 +
@@ -53,7 +78,7 @@ index f33f914..5a587ee 100644
              .await
              .map_err(|err| anyhow::anyhow!("WebRTC setup task failed: {}", err))??
              .into_inner()
-@@ -589,6 +619,7 @@ impl WebRTCStream {
+@@ -589,6 +630,7 @@ impl WebRTCStream {
          remote_endpoint: String,
          force_relay: bool,
          ms_timeout: u64,
@@ -61,7 +86,7 @@ index f33f914..5a587ee 100644
      ) -> ResultType<NewStreamHandoff> {
          // The endpoint contains a Base64-encoded SDP with host addresses and live ICE
          // credentials. Log only its size so debug logs cannot disclose that information.
-@@ -604,7 +635,8 @@ impl WebRTCStream {
+@@ -604,7 +646,8 @@ impl WebRTCStream {
  
          let mut key = Self::get_key_for_sdp_json(&remote_offer)?;
          let start_local_offer = remote_offer.is_empty();
@@ -71,19 +96,21 @@ index f33f914..5a587ee 100644
              // Claim inside the lock: `close_if_abandoned` commits under it too, so this hit
              // either registers in time to call that close off, or finds the entry already rejected.
              let cached = {
-@@ -631,18 +663,28 @@ impl WebRTCStream {
+@@ -631,18 +674,30 @@ impl WebRTCStream {
          }
          // Create a SettingEngine and enable Detach
          let mut s = SettingEngine::default();
-+        let mapped_only = direct.as_ref().is_some_and(|mode| mode.mapped_only);
-+        if mapped_only {
-+            // A slow host pair can win every nomination even when a faster
-+            // STUN socket exists. Give that socket one independent attempt.
-+            s.set_network_types(vec![webrtc::ice::network_type::NetworkType::Udp4]);
++        use webrtc::ice::network_type::NetworkType;
++        let candidates = direct.as_ref().map(|mode| mode.candidates).unwrap_or_default();
++        match candidates {
++            DirectCandidates::All => {}
++            DirectCandidates::MappedIpv4 => s.set_network_types(vec![NetworkType::Udp4]),
++            DirectCandidates::Ipv6 => s.set_network_types(vec![NetworkType::Udp6]),
 +        }
++        let direct_clock = direct.as_ref().filter(|trial| trial.trickle).map(|_| DirectClock::default());
 +        if let Some(mode) = direct {
 +            let network = webrtc::util::vnet::net::Net::new(None)
-+                .for_direct_ice(mode.uplink, mode.trickle);
++                .for_direct_ice(mode.uplink, direct_clock.clone());
 +            s.set_vnet(Some(Arc::new(network)));
 +        }
          s.detach_data_channels();
@@ -101,11 +128,11 @@ index f33f914..5a587ee 100644
          // Spelled out because `is_unicast_link_local` is not stable on our MSRV.
 -        s.set_ip_filter(Box::new(|ip: IpAddr| match ip {
 +        s.set_ip_filter(Box::new(move |ip: IpAddr| match ip {
-+            _ if mapped_only => false,
++            _ if candidates == DirectCandidates::MappedIpv4 => false,
              IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
              IpAddr::V4(_) => true,
          }));
-@@ -656,8 +698,14 @@ impl WebRTCStream {
+@@ -656,8 +711,14 @@ impl WebRTCStream {
          let api = APIBuilder::new().with_setting_engine(s).build();
  
          // Prepare the configuration, get ICE servers from config
@@ -121,7 +148,7 @@ index f33f914..5a587ee 100644
              ice_transport_policy: if force_relay {
                  RTCIceTransportPolicy::Relay
              } else {
-@@ -850,7 +898,7 @@ impl WebRTCStream {
+@@ -850,7 +911,7 @@ impl WebRTCStream {
                      endpoint.len()
                  );
                  let k = Self::get_key_for_sdp(&sdp)?;
@@ -130,7 +157,7 @@ index f33f914..5a587ee 100644
                  Ok((k, endpoint))
              } else {
                  let sdp = serde_json::from_str::<RTCSessionDescription>(&remote_offer)?;
-@@ -864,7 +912,7 @@ impl WebRTCStream {
+@@ -864,7 +925,7 @@ impl WebRTCStream {
                      endpoint.len()
                  );
                  let k = Self::get_key_for_sdp(&sdp)?;
@@ -139,7 +166,15 @@ index f33f914..5a587ee 100644
                  Ok((k, endpoint))
              }
          }
-@@ -907,6 +955,9 @@ impl WebRTCStream {
+@@ -894,6 +955,7 @@ impl WebRTCStream {
+             stream,
+             state_notify: notify_rx,
+             local_ice_rx: Arc::new(StdMutex::new(Some(ice_rx))),
++            direct_clock,
+             session_key: key.clone(),
+             send_timeout: ms_timeout,
+             relay_only: force_relay,
+@@ -907,6 +969,9 @@ impl WebRTCStream {
              disconnected,
              max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
          };
@@ -149,7 +184,7 @@ index f33f914..5a587ee 100644
          // Insert into the session cache, but never `await pc.close()` while holding this lock:
          // `close()` fires the peer-connection-state handler inline, which itself locks SESSIONS,
          // self-deadlocking the whole process. Resolve any duplicate off-lock.
-@@ -951,6 +1002,12 @@ impl WebRTCStream {
+@@ -951,6 +1016,12 @@ impl WebRTCStream {
          // gathered host/srflx/relay candidates.
          let mut gather_complete = self.pc.gathering_complete_promise().await;
          let _gathering_channel_closed = gather_complete.recv().await;
@@ -162,7 +197,7 @@ index f33f914..5a587ee 100644
          let Some(local_desc) = self.pc.local_description().await else {
              return Err(anyhow::anyhow!("Local desc is not set"));
          };
-@@ -1088,6 +1145,20 @@ impl WebRTCStream {
+@@ -1088,6 +1159,24 @@ impl WebRTCStream {
          )
      }
  
@@ -175,15 +210,19 @@ index f33f914..5a587ee 100644
 +        })
 +    }
 +
-+    /// Separate connectivity failures from a later DTLS or SCTP timeout.
-+    pub async fn has_direct_pair(&self) -> bool {
-+        self.pc.sctp().transport().ice_transport().get_selected_candidate_pair().await.is_some()
++    pub async fn has_local_ipv6_candidate(&self) -> bool {
++        self.pc.local_description().await.is_some_and(|description| {
++            description.sdp.lines().any(|line| {
++                line.starts_with("a=candidate:") && line.split_ascii_whitespace().nth(4)
++                    .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
++            })
++        })
 +    }
 +
      /// Whether the nominated pair reaches the peer over IPv6 — `None` before one is selected.
      /// The remote side on purpose: it is the address the peer is actually reached at, which the
      /// rendezvous-observed address the session is otherwise identified by cannot report.
-@@ -2539,7 +2610,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
+@@ -2539,7 +2628,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
          let builder = WEBRTC_RT
              .as_ref()
              .expect("WebRTC I/O runtime")
@@ -192,7 +231,7 @@ index f33f914..5a587ee 100644
              .await
              .expect("setup task")
              .expect("offerer builds");
-@@ -2579,7 +2650,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
+@@ -2579,7 +2668,7 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
          let builder = WEBRTC_RT
              .as_ref()
              .expect("WebRTC I/O runtime")

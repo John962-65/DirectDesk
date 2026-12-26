@@ -24,7 +24,7 @@ diff --git a/crates/directlink-core/src/discovery/mod.rs b/crates/directlink-cor
 diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-core/src/discovery/igd.rs
 --- a/crates/directlink-core/src/discovery/igd.rs
 +++ b/crates/directlink-core/src/discovery/igd.rs
-@@ -46,14 +46,39 @@
+@@ -46,14 +46,88 @@
      service: &'static str,
      local: Ipv4Addr,
  }
@@ -38,8 +38,57 @@ diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-cor
 +    if !network.on_link(ip) {
 +        return None;
 +    }
-+    let router = Gateway::find_on(&network, Some(ip)).ok()?;
-+    Some((router.wan().ok()?, router.local, network))
++    if let Ok(router) = Gateway::find_on(&network, Some(ip)) {
++        if let Ok(wan) = router.wan() {
++            if !wan.is_unspecified() {
++                return Some((wan, router.local, network));
++            }
++        }
++    }
++    let local = gateway_interface(&network, ip)?;
++    Some((pmp_address(ip, local)?, local, network))
++}
++
++fn gateway_interface(network: &Network, ip: Ipv4Addr) -> Option<Ipv4Addr> {
++    network
++        .links
++        .iter()
++        .filter(|(_, n)| n.contains(&ip))
++        .max_by_key(|(_, n)| n.prefix_len())
++        .map(|(_, n)| n.addr())
++}
++
++// RFC 6886 section 3.2. This is the external address query (opcode 0).
++// A connected socket accepts replies only from the on-link gateway's port.
++fn pmp_address(gateway: Ipv4Addr, local: Ipv4Addr) -> Option<Ipv4Addr> {
++    let socket = UdpSocket::bind((local, 0)).ok()?;
++    socket.set_ttl(1).ok()?;
++    socket.connect((gateway, 5351)).ok()?;
++    let mut response = [0; 13];
++    for delay in [250, 500] {
++        socket
++            .set_read_timeout(Some(Duration::from_millis(delay)))
++            .ok()?;
++        socket.send(&[0, 0]).ok()?;
++        match socket.recv(&mut response) {
++            Ok(n) => return pmp_response(&response[..n]),
++            Err(e)
++                if matches!(
++                    e.kind(),
++                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
++                ) => {}
++            Err(_) => return None,
++        }
++    }
++    None
++}
++
++fn pmp_response(bytes: &[u8]) -> Option<Ipv4Addr> {
++    let [0, 128, 0, 0, _, _, _, _, a, b, c, d] = *bytes else {
++        return None;
++    };
++    let addr = Ipv4Addr::new(a, b, c, d);
++    (a > 0 && a < 224 && !addr.is_loopback() && !addr.is_link_local()).then_some(addr)
 +}
 +
  impl Gateway {
@@ -65,7 +114,7 @@ diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-cor
              if socket.set_multicast_if_v4(&net.addr()).is_ok() {
                  let _ = socket.send_to(
                      SEARCH,
-@@ -67,7 +92,7 @@
+@@ -67,7 +141,7 @@
              let (n, SocketAddr::V4(peer)) = socket.recv_from(&mut buf)? else {
                  continue;
              };
@@ -74,7 +123,24 @@ diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-cor
                  continue;
              }
              let location = std::str::from_utf8(&buf[..n]).ok().and_then(|s| {
-@@ -207,7 +232,7 @@
+@@ -100,14 +174,8 @@
+                     else {
+                         continue;
+                     };
+-                    let local = network
+-                        .links
+-                        .iter()
+-                        .filter(|(_, n)| n.contains(peer.ip()))
+-                        .max_by_key(|(_, n)| n.prefix_len())
+-                        .context("gateway route changed")?
+-                        .1
+-                        .addr();
++                    let local =
++                        gateway_interface(network, *peer.ip()).context("gateway route changed")?;
+                     return Ok(Self {
+                         control,
+                         service,
+@@ -207,7 +275,7 @@
          listeners: &[String],
          profile: &crate::config::Profile,
      ) -> Result<Self> {
@@ -83,7 +149,7 @@ diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-cor
          let ports = Ports::for_ip(listeners, gateway.local);
          ensure!(
              ports.tcp != 0 && ports.udp != 0,
-@@ -257,10 +282,7 @@
+@@ -257,10 +325,7 @@
          Ok(())
      }
      pub fn renew(&mut self, profile: &crate::config::Profile) -> Result<()> {
@@ -95,3 +161,34 @@ diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-cor
          ensure!(
              super::campus_address(profile, wan),
              "WAN outside campus network"
+@@ -293,6 +358,30 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn pmp_requires_an_exact_successful_address_response() {
++        let reply = [0, 128, 0, 0, 0, 0, 0, 4, 192, 0, 2, 42];
++        assert_eq!(pmp_response(&reply), Some(Ipv4Addr::new(192, 0, 2, 42)));
++        for index in 0..4 {
++            let mut invalid = reply;
++            invalid[index] ^= 1;
++            assert_eq!(pmp_response(&invalid), None);
++        }
++        assert!(pmp_response(&reply[..11]).is_none());
++        assert!(pmp_response(&[&reply[..], &[1]].concat()).is_none());
++        for ip in [
++            [0; 4],
++            [127, 0, 0, 1],
++            [224, 0, 0, 1],
++            [169, 254, 1, 1],
++            [255; 4],
++        ] {
++            let mut invalid = reply;
++            invalid[8..].copy_from_slice(&ip);
++            assert!(pmp_response(&invalid).is_none());
++        }
++    }
+ 
+     #[test]
+     fn skips_both_protocols_and_wraps_without_touching_legacy_ports() {

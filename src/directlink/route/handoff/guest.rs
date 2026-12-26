@@ -25,23 +25,43 @@ const SIGNAL_LIMIT: usize = 32 * 1024;
 const TRIAL_TIMEOUT: Duration = Duration::from_secs(24);
 pub(super) const MIN_RETRY: Duration = Duration::from_secs(5);
 
-// A host pair (including a virtual adapter) can win ICE nomination every
-// time even if a different UDP socket reaches the same peer faster. Give
-// STUN one independent attempt after a bad pair, then restore all candidates.
+pub(super) use hbb_common::webrtc::DirectCandidates;
+
+// A fast ICE pair may repeatedly win even though it cannot pass a
+// complete handshake or a video frame. Bound each alternative to one turn.
 #[derive(Default)]
 pub(super) struct Candidates {
-    mapped: bool,
-    retry_mapped: bool,
+    active: DirectCandidates,
+    next: DirectCandidates,
 }
 
 impl Candidates {
-    pub fn begin(&mut self) -> bool {
-        self.mapped = std::mem::take(&mut self.retry_mapped);
-        self.mapped
+    pub fn begin(&mut self) -> DirectCandidates {
+        self.active = std::mem::take(&mut self.next);
+        self.active
     }
 
     pub fn rejected(&mut self) {
-        self.retry_mapped = !self.mapped;
+        if self.active == DirectCandidates::All {
+            self.next = DirectCandidates::MappedIpv4;
+        }
+    }
+
+    pub fn failed(&mut self, reason: Failure) {
+        use DirectCandidates::*;
+        self.next = match (self.active, reason) {
+            (All, Failure::Ipv4Handshake) => Ipv6,
+            (All, Failure::Handshake)
+            | (
+                Ipv6,
+                Failure::Handshake
+                | Failure::Unreachable
+                | Failure::BothMappings
+                | Failure::LocalMapping
+                | Failure::PeerMapping,
+            ) => MappedIpv4,
+            _ => All,
+        };
     }
 }
 
@@ -80,19 +100,23 @@ fn signal(id: Uuid, description: &str) -> ResultType<Message> {
     Ok(msg)
 }
 
-async fn direct_stream(remote: &str, trickle: bool, mapped_only: bool) -> ResultType<WebRTCStream> {
+async fn direct_stream(
+    remote: &str,
+    trickle: bool,
+    candidates: DirectCandidates,
+) -> ResultType<WebRTCStream> {
     #[cfg(any(windows, target_os = "linux"))]
     let uplink = crate::directlink::proxy::ice_uplink().await;
     #[cfg(not(any(windows, target_os = "linux")))]
     let uplink = None;
     ensure!(enabled(), "direct trial disabled");
     log::info!(
-        "DirectDesk ICE start responder={} mapped_only={} uplink_bound={}",
+        "DirectDesk ICE start responder={} candidates={:?} uplink_bound={}",
         !remote.is_empty(),
-        mapped_only,
+        candidates,
         uplink.is_some()
     );
-    WebRTCStream::new_direct(remote, CONNECT_MS, uplink, trickle, mapped_only).await
+    WebRTCStream::new_direct(remote, CONNECT_MS, uplink, trickle, candidates).await
 }
 
 async fn gather(rtc: &WebRTCStream) -> ResultType<String> {
@@ -127,6 +151,7 @@ pub(super) enum Failure {
     BothMappings,
     Unreachable,
     Handshake,
+    Ipv4Handshake,
     Identity,
 }
 
@@ -139,7 +164,7 @@ impl Failure {
             Self::PeerMapping => "ice_peer_mapping",
             Self::BothMappings => "ice_no_mapping",
             Self::Unreachable => "ice_unreachable",
-            Self::Handshake => "ice_handshake",
+            Self::Handshake | Self::Ipv4Handshake => "ice_handshake",
             Self::Identity => "ice_identity",
         }
     }
@@ -192,9 +217,9 @@ impl Exchange {
 }
 
 impl Offer {
-    pub async fn start(trickle: bool, mapped_only: bool) -> ResultType<Self> {
+    pub async fn start(trickle: bool, candidates: DirectCandidates) -> ResultType<Self> {
         let id = Uuid::new_v4();
-        let mut stream = Stream::WebRTC(direct_stream("", trickle, mapped_only).await?);
+        let mut stream = Stream::WebRTC(direct_stream("", trickle, candidates).await?);
         let rtc = rtc(&mut stream)?;
         let description = if trickle {
             format!("{}{}", trickle::PREFIX, rtc.local_endpoint())
@@ -226,7 +251,7 @@ impl Offer {
         let mut remote = None;
         if target.trickle {
             if let Stream::WebRTC(rtc) = &mut self.stream {
-                let (inbox, mut received) = trickle::channel(self.id);
+                let (inbox, mut received) = trickle::channel(self.id, true);
                 exchange.incoming = Some(inbox);
                 exchange.outgoing = Some(trickle::Local::new(self.id, rtc, &mut received));
                 remote = Some(received);
@@ -265,7 +290,10 @@ impl Offer {
                 tokio::select! {
                     result = &mut wait => {
                         if result.is_err() {
-                            if receiver.has_direct_pair().await {
+                            if let Some(v6) = receiver.is_remote_ipv6().await {
+                                if !v6 && remote.ipv6 && receiver.has_local_ipv6_candidate().await {
+                                    return Err(Failure::Ipv4Handshake);
+                                }
                                 return Err(Failure::Handshake);
                             }
                             return Err(Failure::connectivity(receiver.has_stun_mapping().await, remote.mapped));
@@ -333,7 +361,7 @@ impl Responder {
             return;
         };
         let remote = if trickle {
-            let (incoming, remote) = trickle::channel(trial);
+            let (incoming, remote) = trickle::channel(trial, false);
             self.incoming = Some(incoming);
             Some(remote)
         } else {
@@ -342,9 +370,9 @@ impl Responder {
         };
         let offer = offer.to_owned();
         self.last = Some(Instant::now());
-        let mapped_only = self.candidates.begin();
+        let candidates = self.candidates.begin();
         self.task = Some(tokio::spawn(async move {
-            let response = respond(session, trial, offer, remote, mapped_only, reply);
+            let response = respond(session, trial, offer, remote, candidates, reply);
             match timeout(TRIAL_TIMEOUT, response).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => log::info!("DirectDesk ICE responder stopped before handoff"),
@@ -374,10 +402,10 @@ async fn respond(
     trial: Uuid,
     offer: String,
     remote: Option<trickle::Remote>,
-    mapped_only: bool,
+    candidates: DirectCandidates,
     mut reply: impl FnMut(Message),
 ) -> ResultType<()> {
-    let mut stream = Stream::WebRTC(direct_stream(&offer, remote.is_some(), mapped_only).await?);
+    let mut stream = Stream::WebRTC(direct_stream(&offer, remote.is_some(), candidates).await?);
     if let Some(mut remote) = remote {
         let receiver = rtc(&mut stream)?.clone();
         let mut local = trickle::Local::new(trial, &receiver, &mut remote);
@@ -421,16 +449,34 @@ mod tests {
     #[test]
     fn bad_nomination_tries_a_mapping_once_and_restores_all_candidates() {
         let mut candidates = Candidates::default();
-        assert!(!candidates.begin());
-        assert!(!candidates.begin());
+        assert_eq!(candidates.begin(), DirectCandidates::All);
+        assert_eq!(candidates.begin(), DirectCandidates::All);
         candidates.rejected();
-        assert!(candidates.begin());
+        assert_eq!(candidates.begin(), DirectCandidates::MappedIpv4);
         candidates.rejected();
-        assert!(!candidates.begin());
+        assert_eq!(candidates.begin(), DirectCandidates::All);
         candidates.rejected();
-        assert!(candidates.begin());
+        assert_eq!(candidates.begin(), DirectCandidates::MappedIpv4);
         // No mapping available, so host and IPv6 routes must come back.
-        assert!(!candidates.begin());
+        assert_eq!(candidates.begin(), DirectCandidates::All);
+    }
+
+    #[test]
+    fn failed_handshakes_take_a_bounded_detour_without_retrying_identity_errors() {
+        use DirectCandidates::*;
+        let mut candidates = Candidates::default();
+        assert_eq!(candidates.begin(), All);
+        candidates.failed(Failure::Ipv4Handshake);
+        assert_eq!(candidates.begin(), Ipv6);
+        candidates.failed(Failure::BothMappings);
+        assert_eq!(candidates.begin(), MappedIpv4);
+        candidates.failed(Failure::Handshake);
+        assert_eq!(candidates.begin(), All);
+        candidates.failed(Failure::Handshake);
+        assert_eq!(candidates.begin(), MappedIpv4);
+        assert_eq!(candidates.begin(), All);
+        candidates.failed(Failure::Identity);
+        assert_eq!(candidates.begin(), All);
     }
 
     #[test]
@@ -474,7 +520,8 @@ pub(crate) async fn nat_fixture(
             Config::set_option("ice-servers".into(), format!("stun:{stun}:3478"));
             let remote = request["endpoint"].as_str().unwrap_or_default();
             let trickle = request["trickle"] == true;
-            let mut stream = Stream::WebRTC(direct_stream(remote, trickle, false).await?);
+            let mut stream =
+                Stream::WebRTC(direct_stream(remote, trickle, DirectCandidates::All).await?);
             let rtc = rtc(&mut stream)?;
             let endpoint = if trickle {
                 rtc.local_endpoint().to_owned()

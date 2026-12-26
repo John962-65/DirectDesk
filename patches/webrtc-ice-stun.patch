@@ -16,7 +16,7 @@ index 18324538..9e912965 100644
  arc-swap = "1"
  async-trait = "0.1"
 diff --git a/ice/src/agent/agent_gather.rs b/ice/src/agent/agent_gather.rs
-index 899908ad..d9ac13bd 100644
+index 899908ad..8a637453 100644
 --- a/ice/src/agent/agent_gather.rs
 +++ b/ice/src/agent/agent_gather.rs
 @@ -2,6 +2,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
@@ -28,7 +28,7 @@ index 899908ad..d9ac13bd 100644
  use util::vnet::net::*;
  use util::Conn;
  use waitgroup::WaitGroup;
-@@ -20,6 +22,52 @@ use crate::util::*;
+@@ -20,6 +22,96 @@ use crate::util::*;
  
  const STUN_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
  
@@ -42,25 +42,69 @@ index 899908ad..d9ac13bd 100644
 +    (49664, 65024),
 +];
 +
-+// Keep a short head start for ordinary ICE. If the first configured server
-+// is down, give other servers time for two retransmissions before starting
-+// the four staggered checks. A network with no responder still gets fresh
-+// source ports, with enough time left in the nine-second trial.
-+type Responders = [Option<SocketAddr>; 2];
++// A gateway can filter by both source port block and STUN destination.
++// Cache resolved servers independently of successful bindings. No peer
++// supplies a STUN destination, and retries never do fresh DNS lookups.
++#[derive(Clone, Default)]
++struct DirectServers {
++    resolved: Vec<SocketAddr>,
++    responding: Vec<SocketAddr>,
++    preserved: Option<(u16, u16)>,
++}
 +
-+async fn followup_servers(verified: &watch::Sender<Responders>, stagger_ms: u64) -> Responders {
-+    tokio::time::sleep(Duration::from_millis(900)).await;
-+    let mut rx = verified.subscribe();
-+    let _ = tokio::time::timeout(
-+        Duration::from_millis(1500),
-+        rx.wait_for(|servers| servers[0].is_some()),
-+    )
-+    .await;
-+    if stagger_ms != 0 {
-+        tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
++impl DirectServers {
++    fn remember(list: &mut Vec<SocketAddr>, address: SocketAddr) {
++        if list.len() < 4 && !list.contains(&address) {
++            list.push(address);
++        }
 +    }
-+    let servers = *rx.borrow();
-+    servers
++
++    fn confirmed(&mut self, source: SocketAddr, local: u16, mapped: u16) {
++        Self::remember(&mut self.responding, source);
++        if local == mapped && self.preserved.is_none() {
++            self.preserved = DIRECT_BLOCKS
++                .iter()
++                .copied()
++                .find(|&(lo, hi)| (lo..=hi).contains(&local));
++        }
++    }
++
++    fn targets(&self) -> Vec<SocketAddr> {
++        let mut targets = self.responding.clone();
++        for &address in &self.resolved {
++            Self::remember(&mut targets, address);
++        }
++        targets
++    }
++}
++
++async fn followup_servers(
++    servers: &watch::Sender<DirectServers>,
++    stagger_ms: u64,
++    require_preserved: bool,
++) -> Vec<SocketAddr> {
++    tokio::time::sleep(Duration::from_millis(900)).await;
++    let mut rx = servers.subscribe();
++    if require_preserved {
++        // Wait for evidence before opening a fresh socket. Slow discovery
++        // of the last block can still help this trial.
++        let found = tokio::time::timeout(
++            Duration::from_millis(2600),
++            rx.wait_for(|pool| pool.preserved.is_some()),
++        )
++        .await;
++        if !matches!(found, Ok(Ok(_))) {
++            return Vec::new();
++        }
++    } else {
++        let _ = tokio::time::timeout(
++            Duration::from_millis(1500),
++            rx.wait_for(|pool| !pool.responding.is_empty()),
++        )
++        .await;
++    }
++    tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
++    servers.borrow().targets()
 +}
 +
 +async fn bind_block(net: &Net, (low, high): (u16, u16)) -> Result<Arc<dyn Conn + Send + Sync>> {
@@ -81,7 +125,7 @@ index 899908ad..d9ac13bd 100644
  pub(crate) struct GatherCandidatesInternalParams {
      pub(crate) udp_network: UDPNetwork,
      pub(crate) candidate_types: Vec<CandidateType>,
-@@ -616,7 +664,21 @@ impl Agent {
+@@ -616,7 +708,29 @@ impl Agent {
                  continue;
              }
  
@@ -90,21 +134,29 @@ index 899908ad..d9ac13bd 100644
 +            let retry = network_type.is_ipv4()
 +                && port_min == 0
 +                && port_max == 0
-+                && matches!(net.as_ref(), Net::DirectIfs(_, _, true));
-+            let (verified, _) = watch::channel([None; 2]);
++                && matches!(net.as_ref(), Net::DirectIfs(_, _, Some(_)));
++            let (servers, _) = watch::channel(DirectServers::default());
 +            let immediate = urls.iter().map(|url| (url, None));
++            // Four independent blocks. A few fresh sockets in a block
++            // already confirmed by STUN give narrow-window NATs a second
++            // chance without changing the machine's ephemeral port range.
++            let samples = DIRECT_BLOCKS
++                .into_iter()
++                .map(Some)
++                .zip([0, 225, 850, 1075])
++                .chain([400, 650, 1300].map(|delay| (None, delay)));
 +            let delayed = urls
 +                .iter()
 +                .cycle()
-+                .zip(DIRECT_BLOCKS.into_iter().zip([0, 225, 850, 1075]))
-+                .take(if retry { DIRECT_BLOCKS.len() } else { 0 })
++                .take(if retry { 7 } else { 0 })
++                .zip(samples)
 +                .map(|(url, attempt)| (url, Some(attempt)));
 +            for (url, followup) in immediate.chain(delayed) {
-+                let verified = verified.clone();
++                let servers = servers.clone();
                  let network = network_type.to_string();
                  let is_ipv4 = network_type.is_ipv4();
                  let url = url.clone();
-@@ -627,45 +689,54 @@ impl Agent {
+@@ -627,45 +741,67 @@ impl Agent {
                  tokio::spawn(async move {
                      let _d = w;
  
@@ -118,29 +170,32 @@ index 899908ad..d9ac13bd 100644
 -                                host_port,
 -                                err
 -                            );
--                            return Ok(());
 +                    let mut stop = agent_internal2.direct_stop.as_ref().map(|s| s.subscribe());
 +                    if stop.as_ref().is_some_and(|s| *s.borrow()) {
 +                        return Ok(());
 +                    }
-+                    let [known, backup] =
-+                        if let (Some((_, stagger)), Some(stop)) = (followup, &mut stop) {
-+                            tokio::select! {
-+                                biased;
-+                                _ = stop.changed() => return Ok(()),
-+                                servers = followup_servers(&verified, stagger) => servers,
-+                            }
-+                        } else {
-+                            [None; 2]
-+                        };
-+                    let server_addr = if let Some(addr) = known {
-+                        addr
++                    let targets = if let (Some((range, stagger)), Some(stop)) =
++                        (followup, &mut stop)
++                    {
++                        tokio::select! {
++                            biased;
++                            _ = stop.changed() => return Ok(()),
++                            servers = followup_servers(&servers, stagger, range.is_none()) => servers,
++                        }
 +                    } else {
 +                        let host_port = format!("{}:{}", url.host, url.port);
-+                        match net2.resolve_addr(is_ipv4, &host_port).await {
-+                            Ok(addr) => addr,
-+                            Err(_) => return Ok(()),
++                        let Ok(addr) = net2.resolve_addr(is_ipv4, &host_port).await else {
+                             return Ok(());
++                        };
++                        if retry {
++                            servers.send_modify(|pool| {
++                                DirectServers::remember(&mut pool.resolved, addr)
++                            });
                          }
++                        vec![addr]
++                    };
++                    let Some(&server_addr) = targets.first() else {
++                        return Ok(());
                      };
  
 -                    let conn: Arc<dyn Conn + Send + Sync> = match listen_udp_in_port_range(
@@ -149,12 +204,7 @@ index 899908ad..d9ac13bd 100644
 -                        port_min,
 -                        if is_ipv4 {
 -                            SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0)
-+                    let conn = if let Some((range, _)) = followup {
-+                        bind_block(&net2, range).await
-+                    } else {
-+                        let addr = if is_ipv4 {
-+                            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-                         } else {
+-                        } else {
 -                            SocketAddr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0).into(), 0)
 -                        },
 -                    )
@@ -168,8 +218,16 @@ index 899908ad..d9ac13bd 100644
 -                                server_addr,
 -                                err
 -                            );
--                            return Ok(());
++                    let conn = if let Some((range, _)) = followup {
++                        let Some(range) = range.or_else(|| servers.borrow().preserved) else {
+                             return Ok(());
 -                        }
++                        };
++                        bind_block(&net2, range).await
++                    } else {
++                        let addr = if is_ipv4 {
++                            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
++                        } else {
 +                            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
 +                        };
 +                        listen_udp_in_port_range(&net2, port_max, port_min, addr).await
@@ -183,8 +241,14 @@ index 899908ad..d9ac13bd 100644
 +                        tokio::select! {
 +                            biased;
 +                            _ = stop.changed() => return Ok(()),
-+                            result = direct_mapping(&conn, server_addr, backup) => match result {
-+                                Ok(address) => address,
++                            result = direct_mapping(&conn, &targets) => match result {
++                                Ok((address, source)) => {
++                                    if retry {
++                                        let local = conn.local_addr()?.port();
++                                        servers.send_modify(|pool| pool.confirmed(source, local, address.port));
++                                    }
++                                    address
++                                },
 +                                Err(_) => return Ok(()),
 +                            }
 +                        }
@@ -192,7 +256,7 @@ index 899908ad..d9ac13bd 100644
                          match get_xormapped_addr(&conn, server_addr, STUN_GATHER_TIMEOUT).await {
                              Ok(xoraddr) => xoraddr,
                              Err(err) => {
-@@ -678,8 +749,24 @@ impl Agent {
+@@ -678,7 +814,11 @@ impl Agent {
                                  );
                                  return Ok(());
                              }
@@ -203,26 +267,21 @@ index 899908ad..d9ac13bd 100644
 +                        return Ok(());
 +                    }
  
-+                    if retry && backup.is_none() {
-+                        verified.send_if_modified(|servers| {
-+                            if servers.contains(&Some(server_addr)) {
-+                                return false;
-+                            }
-+                            let Some(slot) = servers.iter_mut().find(|addr| addr.is_none()) else {
-+                                return false;
-+                            };
-+                            *slot = Some(server_addr);
-+                            true
-+                        });
-+                    }
                      let (ip, port) = (xoraddr.ip, xoraddr.port);
  
-                     let laddr = conn.local_addr()?;
 diff --git a/ice/src/agent/agent_internal.rs b/ice/src/agent/agent_internal.rs
-index 6532f7f7..9f92c87e 100644
+index 6532f7f7..730ba2ca 100644
 --- a/ice/src/agent/agent_internal.rs
 +++ b/ice/src/agent/agent_internal.rs
-@@ -20,7 +20,13 @@ pub(crate) struct UfragPwd {
+@@ -2,6 +2,7 @@ use portable_atomic::{AtomicBool, AtomicU64};
+ 
+ use arc_swap::ArcSwapOption;
+ use util::sync::Mutex as SyncMutex;
++use util::vnet::net::DirectClock;
+ 
+ use super::agent_transport::*;
+ use super::*;
+@@ -20,7 +21,28 @@ pub(crate) struct UfragPwd {
      pub(crate) remote_pwd: String,
  }
  
@@ -230,13 +289,28 @@ index 6532f7f7..9f92c87e 100644
 +// checklist, including trickled candidates (RFC 8445 section 14.2).
 +const DIRECT_TA_MS: u64 = 50;
 +
++// Some port-restricted gateways only open a new pair when the first
++// packets cross in flight. Alternate small timing offsets on one end to
++// tolerate asymmetric signaling delays. Ordinary checks use the gaps.
++// Leave three early checks centered, then cover both directions in
++// successive passes. Late STUN mappings get their own centered checks.
++// The largest change between adjacent slots still leaves at least one Ta.
++const SLOT_SKEW_MS: &[i32] = &[
++    0, 0, 0, -3, 3, -7, 7, -11, 11, -15, 15, -1, 1, -5, 5, -9, 9, -13, 13, 0, -2, 2, -6, 6, -10,
++    10, -14, 14, -18, 18, -22, 22, 0, 4, -4, 8, -8, 12, -12, 16, -16, 20, -20, 24, -24, 0, 3, -3,
++    7, -7, 11, -11, 15, -15, 19, -19, 23, -23, 0,
++];
++const SLOT_MS: u64 = 103;
++
  pub struct AgentInternal {
 +    next_direct_check: AtomicU64,
++    direct_clock: Option<DirectClock>,
++    direct_slot: portable_atomic::AtomicUsize,
 +    last_direct_v6: AtomicBool,
      // State owned by the taskLoop
      pub(crate) on_connected_tx: Mutex<Option<mpsc::Sender<()>>>,
      pub(crate) on_connected_rx: Mutex<Option<mpsc::Receiver<()>>>,
-@@ -66,6 +72,8 @@ pub struct AgentInternal {
+@@ -66,6 +88,8 @@ pub struct AgentInternal {
      // the following variables won't be changed after init_with_defaults()
      pub(crate) insecure_skip_verify: bool,
      pub(crate) max_binding_requests: u16,
@@ -245,18 +319,23 @@ index 6532f7f7..9f92c87e 100644
      pub(crate) host_acceptance_min_wait: Duration,
      pub(crate) srflx_acceptance_min_wait: Duration,
      pub(crate) prflx_acceptance_min_wait: Duration,
-@@ -127,6 +135,10 @@ impl AgentInternal {
+@@ -127,6 +151,15 @@ impl AgentInternal {
  
              //won't change after init_with_defaults()
              max_binding_requests: 0,
 +            next_direct_check: AtomicU64::new(0),
++            direct_clock: match config.net.as_deref() {
++                Some(Net::DirectIfs(_, _, clock)) => clock.clone(),
++                _ => None,
++            },
++            direct_slot: portable_atomic::AtomicUsize::new(0),
 +            last_direct_v6: AtomicBool::new(false),
 +            direct_stop: matches!(config.net.as_deref(), Some(Net::DirectIfs(..)))
 +                .then(|| tokio::sync::watch::Sender::new(false)),
              host_acceptance_min_wait: Duration::from_secs(0),
              srflx_acceptance_min_wait: Duration::from_secs(0),
              prflx_acceptance_min_wait: Duration::from_secs(0),
-@@ -179,12 +191,7 @@ impl AgentInternal {
+@@ -179,12 +212,7 @@ impl AgentInternal {
              }
          }
  
@@ -270,7 +349,7 @@ index 6532f7f7..9f92c87e 100644
          self.set_remote_credentials(remote_ufrag, remote_pwd)
              .await?;
          self.is_controlling.store(is_controlling, Ordering::SeqCst);
-@@ -273,6 +280,9 @@ impl AgentInternal {
+@@ -273,6 +301,9 @@ impl AgentInternal {
                          ConnectionState::New | ConnectionState::Checking => {
                              // While connecting, check candidates more frequently
                              update_interval(check_interval);
@@ -280,7 +359,27 @@ index 6532f7f7..9f92c87e 100644
                          }
                          ConnectionState::Connected | ConnectionState::Disconnected => {
                              update_interval(keepalive_interval);
-@@ -338,6 +348,9 @@ impl AgentInternal {
+@@ -283,6 +314,19 @@ impl AgentInternal {
+                     update_interval(disconnected_timeout);
+                     update_interval(failed_timeout);
+ 
++                    // Force notifications must not push a rendezvous back
++                    // another Ta. Recalculate against the fixed local epoch.
++                    if matches!(
++                        last_connection_state,
++                        ConnectionState::New | ConnectionState::Checking
++                    ) {
++                        if let Some((_, at)) = ai.scheduled_check() {
++                            if ai.nominated_pair.lock().await.is_none() {
++                                interval =
++                                    interval.min(at.saturating_duration_since(Instant::now()));
++                            }
++                        }
++                    }
+                     let t = tokio::time::sleep(interval);
+                     tokio::pin!(t);
+ 
+@@ -338,6 +382,9 @@ impl AgentInternal {
          if let Some(p) = p {
              p.nominated.store(true, Ordering::SeqCst);
              self.agent_conn.selected_pair.store(Some(p));
@@ -290,7 +389,7 @@ index 6532f7f7..9f92c87e 100644
  
              self.update_connection_state(ConnectionState::Connected)
                  .await;
-@@ -360,7 +373,71 @@ impl AgentInternal {
+@@ -360,7 +407,162 @@ impl AgentInternal {
          }
      }
  
@@ -304,17 +403,88 @@ index 6532f7f7..9f92c87e 100644
 +        }
 +    }
 +
++    fn scheduled_check(&self) -> Option<(usize, Instant)> {
++        let epoch = *self.direct_clock.as_ref()?.epoch.get()?;
++        let slot = self.direct_slot.load(Ordering::Relaxed);
++        let skew_ms = *SLOT_SKEW_MS.get(slot)?;
++        let at = Instant::from_std(epoch) + Duration::from_millis(slot as u64 * SLOT_MS);
++        let offset = Duration::from_millis(u64::from(skew_ms.unsigned_abs()));
++        let at = if self.is_controlling.load(Ordering::Relaxed) {
++            at
++        } else if skew_ms < 0 {
++            at - offset
++        } else {
++            at + offset
++        };
++        Some((slot, at))
++    }
++
++    fn mapped_pair(pair: &CandidatePair) -> bool {
++        !pair.direct_v6
++            && pair.local.candidate_type() == CandidateType::ServerReflexive
++            && pair.remote.candidate_type() == CandidateType::ServerReflexive
++            && !matches!(pair.remote.addr().ip(), std::net::IpAddr::V4(ip)
++                if ip.is_private() || ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
++            && pair.remote.foundation() != "ddwan"
++    }
++
++    // Both agents can reconstruct this order from the exchanged candidate
++    // pairs. Arrival order, clock skew and prior check counts need not match.
++    // Never create an address or a port from a timing message.
++    fn scheduled_pair<'a>(
++        &self,
++        pairs: &[&'a Arc<CandidatePair>],
++        slot: usize,
++    ) -> Option<&'a Arc<CandidatePair>> {
++        let timing = self.direct_clock.as_ref()?;
++        let controlling = self.is_controlling.load(Ordering::Relaxed);
++        let changed =
++            |c: &dyn Candidate| c.related_address().is_none_or(|r| r.port != c.port()) as u8;
++        let mut mapped: Vec<_> = pairs
++            .iter()
++            .copied()
++            .filter(|p| Self::mapped_pair(p))
++            .filter_map(|p| {
++                let rank = timing.rank(controlling, p.local.addr(), p.remote.addr())?;
++                let changes = changed(p.local.as_ref()) + changed(p.remote.as_ref());
++                Some(((changes, rank), p))
++            })
++            .collect();
++        if mapped.is_empty() {
++            return None;
++        }
++        mapped.sort_unstable_by_key(|(rank, _)| *rank);
++        // The order depends only on the two ordered candidate streams.
++        // A delayed candidate can extend the shared list on the next tick.
++        Some(mapped[slot % mapped.len()].1)
++    }
++
 +    // Alternate address families when both have work. Prefer authenticated
 +    // triggers, then fresh and port-preserving pairs before long-shot retries.
 +    async fn ping_next_direct(&self) {
 +        let pair = {
 +            let pairs = self.agent_conn.checklist.lock().await;
++            let now = Instant::now();
++            let reservation = self.scheduled_check();
++            let slot = match reservation {
++                Some((slot, at)) if at <= now => {
++                    self.direct_slot.fetch_add(1, Ordering::Relaxed);
++                    (now.duration_since(at) < Duration::from_millis(30)).then_some(slot)
++                }
++                Some((_, at))
++                    if at - now < Duration::from_millis(DIRECT_TA_MS)
++                        && pairs.iter().any(|p| Self::mapped_pair(p)) =>
++                {
++                    return
++                }
++                _ => None,
++            };
 +            let now = self.start_time.lock().elapsed().as_millis() as u64;
 +            if now < self.next_direct_check.load(Ordering::Relaxed) {
 +                return;
 +            }
 +            let last_v6 = self.last_direct_v6.load(Ordering::Relaxed);
-+            let Some(pair) = pairs
++            let eligible: Vec<_> = pairs
 +                .iter()
 +                .filter(|pair| {
 +                    let state = pair.state.load(Ordering::Acquire);
@@ -322,12 +492,32 @@ index 6532f7f7..9f92c87e 100644
 +                        || state == CandidatePairState::InProgress as u8)
 +                        && pair.binding_request_count.load(Ordering::Relaxed)
 +                            <= self.max_binding_requests
-+                        && pair.next_direct_check_ms.load(Ordering::Relaxed) <= now
++                })
++                .collect();
++            let scheduled = slot.and_then(|index| self.scheduled_pair(&eligible, index));
++            let Some(pair) = eligible
++                .into_iter()
++                .filter(|pair| {
++                    // A small checklist can wrap around quickly. Keep the
++                    // existing per-pair backoff even in a coordinated slot.
++                    if pair.next_direct_check_ms.load(Ordering::Relaxed) > now {
++                        return false;
++                    }
++                    if scheduled.is_some_and(|target| Arc::ptr_eq(target, pair)) {
++                        return true;
++                    }
++                    // Preserve fresh mapped pairs for the agreed slots. LAN,
++                    // IPv6, triggered checks and retransmits still run.
++                    !Self::mapped_pair(pair)
++                        || pair.direct_triggered.load(Ordering::Acquire)
++                        || pair.binding_request_count.load(Ordering::Relaxed) != 0
++                        || (reservation.is_none() && (self.direct_clock.is_none() || now >= 350))
 +                })
 +                .min_by_key(|pair| {
 +                    let attempt = pair.binding_request_count.load(Ordering::Relaxed);
 +                    (
 +                        !pair.direct_triggered.load(Ordering::Acquire),
++                        !scheduled.is_some_and(|target| Arc::ptr_eq(target, pair)),
 +                        pair.direct_v6 == last_v6,
 +                        attempt.saturating_add(u16::from(pair.direct_order)),
 +                        attempt,
@@ -362,7 +552,7 @@ index 6532f7f7..9f92c87e 100644
          log::trace!("[{}]: pinging all candidates", self.get_name(),);
  
          let mut pairs: Vec<(
-@@ -512,7 +589,7 @@ impl AgentInternal {
+@@ -512,7 +714,7 @@ impl AgentInternal {
          }
      }
  
@@ -371,7 +561,7 @@ index 6532f7f7..9f92c87e 100644
          let _ = self.force_candidate_contact_tx.try_send(true);
      }
  
-@@ -566,6 +643,12 @@ impl AgentInternal {
+@@ -566,6 +768,12 @@ impl AgentInternal {
          let network_type = c.network_type();
          {
              let mut local_candidates = self.local_candidates.lock().await;
@@ -384,7 +574,7 @@ index 6532f7f7..9f92c87e 100644
              if let Some(cands) = local_candidates.get(&network_type) {
                  for cand in cands {
                      if cand.equal(&**c) {
-@@ -619,6 +702,9 @@ impl AgentInternal {
+@@ -619,6 +827,9 @@ impl AgentInternal {
                  return Err(Error::ErrClosed);
              }
              done_tx.take();
@@ -394,7 +584,7 @@ index 6532f7f7..9f92c87e 100644
          };
          self.delete_all_candidates().await;
          {
-@@ -922,7 +1008,7 @@ impl AgentInternal {
+@@ -922,7 +1133,7 @@ impl AgentInternal {
              }
  
              if remote_candidate.is_none() {
@@ -626,10 +816,10 @@ index dbc814d6..94567ce9 100644
              nominate_on_binding_success: AtomicBool::new(false),
          }
 diff --git a/ice/src/util/mod.rs b/ice/src/util/mod.rs
-index 58cdfd03..23c36f72 100644
+index 58cdfd03..1827fd48 100644
 --- a/ice/src/util/mod.rs
 +++ b/ice/src/util/mod.rs
-@@ -66,6 +66,63 @@ pub async fn get_xormapped_addr(
+@@ -66,6 +66,67 @@ pub async fn get_xormapped_addr(
  
  const MAX_MESSAGE_SIZE: usize = 1280;
  
@@ -637,37 +827,41 @@ index 58cdfd03..23c36f72 100644
 +// from the selected server can advertise a mapping to the authenticated peer.
 +pub(crate) async fn direct_mapping(
 +    conn: &Arc<dyn Conn + Send + Sync>,
-+    server: SocketAddr,
-+    backup: Option<SocketAddr>,
-+) -> Result<XorMappedAddress> {
-+    let mut request = Message::new();
-+    request.build(&[Box::new(BINDING_REQUEST), Box::new(TransactionId::new())])?;
-+    let mut alternate = Message::new();
-+    if backup.is_some() {
-+        alternate.build(&[Box::new(BINDING_REQUEST), Box::new(TransactionId::new())])?;
++    servers: &[SocketAddr],
++) -> Result<(XorMappedAddress, SocketAddr)> {
++    // One transaction ID per destination. On a lost reply, try the other
++    // locally configured endpoints on exactly the same bound port.
++    let mut requests = Vec::with_capacity(servers.len());
++    for &server in servers {
++        let mut request = Message::new();
++        request.build(&[Box::new(BINDING_REQUEST), Box::new(TransactionId::new())])?;
++        requests.push((server, request.raw));
 +    }
 +    let mut buf = [0u8; MAX_MESSAGE_SIZE];
-+    for delay in [500, 1000, 2000] {
-+        // A server may rate-limit additional source ports. Reuse this
-+        // socket with a second verified responder only after a lost reply.
-+        let first = conn.send_to(&request.raw, server).await;
-+        if let Some(other) = backup.filter(|_| delay > 500 || first.is_err()) {
-+            let second = conn.send_to(&alternate.raw, other).await;
-+            if first.is_err() && second.is_err() {
-+                return Err(Error::Other("no STUN route".into()));
++    for (round, delay) in [500, 1000, 1000, 1000].into_iter().enumerate() {
++        let mut sent = false;
++        for (i, (server, data)) in requests.iter().enumerate() {
++            if round == 0 && sent {
++                break;
 +            }
-+        } else {
-+            first?;
++            // Three transmissions per destination. Start backups after the
++            // primary's first timeout, within the original 3.5 second budget.
++            if i == 0 && round == 3 {
++                continue;
++            }
++            sent |= conn.send_to(data, *server).await.is_ok();
++        }
++        if !sent && round < 3 {
++            return Err(Error::Other("no STUN route".into()));
 +        }
 +        let until = tokio::time::Instant::now() + Duration::from_millis(delay);
 +        while let Ok(received) = tokio::time::timeout_at(until, conn.recv_from(&mut buf)).await {
 +            let (size, source) = received?;
-+            if size < 20 {
-+                continue;
-+            }
-+            let primary = source == server && buf[4..20] == request.raw[4..20];
-+            let secondary = Some(source) == backup && buf[4..20] == alternate.raw[4..20];
-+            if !primary && !secondary {
++            if size < 20
++                || !requests
++                    .iter()
++                    .any(|(server, data)| source == *server && buf[4..20] == data[4..20])
++            {
 +                continue;
 +            }
 +            let mut response = Message::new();
@@ -677,13 +871,13 @@ index 58cdfd03..23c36f72 100644
 +            }
 +            let mut address = XorMappedAddress::default();
 +            if address.get_from(&response).is_ok()
-+                && address.ip.is_ipv4() == server.is_ipv4()
++                && address.ip.is_ipv4() == source.is_ipv4()
 +                && !address.ip.is_unspecified()
 +                && !address.ip.is_multicast()
 +                && !address.ip.is_loopback()
 +                && address.port >= 1024
 +            {
-+                return Ok(address);
++                return Ok((address, source));
 +            }
 +        }
 +    }
