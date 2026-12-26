@@ -26,7 +26,7 @@ from backend_e2e import (
 )
 
 HERE = Path(__file__).resolve()
-NAT_MODES = ("ice-nat", "ice-nat-tun")
+NAT_MODES = ("ice-nat", "ice-nat-tun", "ice-nat-alt")
 ICE_MODES = ("ice", *NAT_MODES, "ice-blocked", "ice-forced")
 
 
@@ -285,6 +285,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         if nat:
             import nat_lab
             nat_lab.desktop_network(stack, client_tun=id_mode == "ice-nat-tun")
+            if id_mode == "ice-nat-alt":
+                nat_lab.competing_desktop_paths()
         client_ns = ["ip", "netns", "exec", "client"] if nat else []
         run(
             ["gnome-keyring-daemon", "--unlock", "--components=secrets"],
@@ -637,12 +639,21 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 if nat:
                     if relay_delay_ms:
                         check_pointer("relay")
-                    screen.wait("both mapped but unreachable", lambda: screen.find("已有映射，直连未通"), timeout=30)
+                    if id_mode == "ice-nat-alt":
+                        screen.wait("slow ICE notice delivered", lambda: screen.find("直连延迟较高"), timeout=30)
+                        screen.see("直连试测")
+                        assert not screen.find("稍后重试直连")
+                        print("PASS 350 ms ICE path rejected with measured reason on the live relay", flush=True)
+                    else:
+                        screen.wait("both mapped but unreachable", lambda: screen.find("已有映射，直连未通"), timeout=30)
                     assert relay_active() and windows() == [win]
                     assert nat_lab.peer_udp_packets() == [0, 0]
                     started = time.monotonic()
                     nat_lab.allow_peer_traffic()
-                    print("PASS two mapped NATs kept the signed relay while UDP was blocked", flush=True)
+                    if id_mode == "ice-nat-alt":
+                        screen.see("正在试测 IPv4 公网映射")
+                    else:
+                        print("PASS two mapped NATs kept the signed relay while UDP was blocked", flush=True)
                 if id_mode != "ice-forced":
                     def switched():
                         assert not screen.find("Remember password", exact=True)
@@ -877,14 +888,15 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 run(["xsetroot", "-display", remote_display, "-solid", "#4168e2"])
                 screen.wait("fresh frame during stalled preview", lambda: frame((65, 104, 226)), timeout=10)
                 check_pointer()
-                screen.see("稍后重试直连")
+                screen.wait("expired preview reported", lambda:
+                            screen.find("直连试帧超时") or screen.find("直连验证中断"))
                 assert relay_active() and not screen.find("直连延迟较高")
                 screen.wait("timed-out forward released", lambda: not desktop_ports(), timeout=10)
                 print("PASS missing keyframe keeps new video on relay and releases candidate", flush=True)
                 screen.see("验证直连画面")
                 host.call("set_controlled", enabled=False)
                 display.call("fixture_hold_preview", enabled=False)
-                screen.see("稍后重试直连")
+                screen.see("直连验证中断")
                 screen.wait("revoked forward released", lambda: not desktop_ports(), timeout=10)
                 assert relay_active() and frame((65, 104, 226))
                 print("PASS revocation during preview prevented the switch", flush=True)
@@ -1104,7 +1116,7 @@ def main():
                    help="one-way latency for the isolated ID relay with an ICE desktop")
     args = p.parse_args()
     if not 0 <= args.relay_delay_ms <= 1000 or (args.relay_delay_ms and args.id_mode not in ("ice", *NAT_MODES)):
-        p.error("--relay-delay-ms requires --id-mode ice, ice-nat or ice-nat-tun and a value from 0 to 1000")
+        p.error("--relay-delay-ms requires --id-mode ice or a NAT mode and a value from 0 to 1000")
     if args.video:
         if args.id_mode:
             p.error("--video runs the private device-card session")

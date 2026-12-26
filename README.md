@@ -43,7 +43,7 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 双方支持增量协商时，每发现一条候选线路就立即交换。STUN 丢包后会用同一个本地端口重试。若尚未连通，应用会分批尝试新的本地端口。与旧版协商时仍可交换完整的线路信息。只要试连还在进行，当前桌面和输入就继续走中继。
 
-如果一直显示「中继」，在工具栏打开「显示质量监测」。没有公网映射时，检查对应一端的 UDP 连通性。「已有映射，直连未通」表示双方都获得了地址，数据还没打通。直连成功后核对标签页和实际操作延迟。
+如果一直显示「中继」，在工具栏打开「显示质量监测」。没有公网映射时，检查对应一端的 UDP 连通性。「已有映射，直连未通」表示双方都获得了地址，数据还没打通。「直连延迟较高」会显示试测的往返时间。首次试测太慢时，下一轮会单独尝试 IPv4 公网映射，避免虚拟网卡等较慢的路径反复抢先。后续试测会恢复全部候选线路。直连成功后核对标签页和实际操作延迟。
 
 Windows 和 Linux 用户使用系统 TUN 时，可在「设置 → 常规 → WebRTC」下选择「ID 直连优先使用出口网卡」。该选项默认关闭，开启后 IPv4 STUN 探测和由此建立的直连可能绕过系统 TUN。Windows 仅在检测到唯一可用的有线或无线 IPv4 网关时指定出口。Linux 选择可用的默认网关，已开启「代理协同」和「绑定出站网卡」的私网设备沿用原有策略。显式应用代理和强制中继优先。
 
@@ -130,7 +130,7 @@ When both updated devices share a private network and the host allows incoming c
 
 After a relayed first frame, compatible desktops with WebRTC enabled can retry direct UDP inside the authorized ID session. This works for unpaired guests. The existing relay carries video and input during the trial. A verified switch changes the badge to **Direct**. Restricted NAT, blocked UDP or poor trial quality can keep the session on the relay.
 
-Compatible peers exchange ICE candidates as they appear. The app retries lost STUN requests on the original socket and tries fresh local ports in small batches while a direct path is pending. Older peers can still exchange complete descriptions. **Show quality monitor** distinguishes missing mappings on each side, unreachable peers, and handshake or identity failures.
+Compatible peers exchange ICE candidates as they appear. The app retries lost STUN requests on the original socket and tries fresh local ports in small batches while a direct path is pending. Older peers can still exchange complete descriptions. **Show quality monitor** distinguishes missing mappings on each side, unreachable peers, and handshake or identity failures. When the first direct path is too slow, the monitor reports its measured round trip. A separate retry uses just the IPv4 STUN mappings so a slow adapter cannot keep winning nomination. Subsequent attempts restore all candidates.
 
 On Windows and Linux, the local **Settings → General → WebRTC** uplink option is off by default. Enabling it can route IPv4 STUN and subsequent direct traffic outside a system TUN. Windows requires a single eligible Ethernet or Wi-Fi gateway. Linux uses a live default gateway and also honors the original paired profile with proxy coordination and outbound binding enabled. Explicit application proxies and forced relay take precedence. Proxy coordination can add the local ID server, configured relay and default STUN addresses to the TUN exclusion list.
 

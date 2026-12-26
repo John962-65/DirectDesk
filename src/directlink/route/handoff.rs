@@ -5,6 +5,7 @@ use super::{advertise, desktop, lookup, resolve, verify_target, Target, HINT_SIZ
 use base::message_proto::{message, video_frame, Hash, Message};
 use hbb_common::{
     anyhow::{bail, ensure, Context},
+    log,
     protobuf::Message as _,
     tokio::{
         sync::oneshot,
@@ -169,6 +170,7 @@ async fn register(
         *sample = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
     }
     samples.sort_unstable();
+    log::info!("DirectDesk probe RTT ms={samples:?}");
     let ticket = Uuid::new_v4();
     let registration = Registration((session, ticket, guest.is_some()));
     let (start, trial) = oneshot::channel();
@@ -187,20 +189,35 @@ pub(crate) async fn offer(stream: Stream) -> ResultType<()> {
     serve_trial(stream, None).await
 }
 
+// A successful SCTP write only queues bytes. Dropping the last stream
+// immediately can close DTLS before the slow-path notice reaches the viewer.
+// Wait for an acknowledgement or an older viewer closing its trial socket.
+async fn decline(stream: &mut Stream, ms: u32) -> ResultType<()> {
+    let mut notice = Message::new();
+    notice.set_directdesk_slow_ms(ms);
+    stream.send(&notice).await?;
+    if matches!(stream, Stream::WebRTC(_)) {
+        let _ = timeout(Duration::from_millis(1500), packet(stream)).await;
+    }
+    Ok(())
+}
+
 async fn serve_trial(mut stream: Stream, guest: Option<Uuid>) -> ResultType<()> {
     let (guard, start) = timeout(MAX_PROBE, register(&mut stream, guest)).await??;
     let decision = timeout(OFFER_WAIT, start).await??;
     drop(guard);
     timeout(PREVIEW_WAIT, async {
         let trial = match decision {
-            Decision::Slow(rtt) => {
-                let mut notice = Message::new();
-                notice.set_directdesk_slow_ms(rtt);
-                return stream.send(&notice).await;
-            }
+            Decision::Slow(rtt) => return decline(&mut stream, rtt).await,
             Decision::Preview(trial) => trial,
         };
+        let capture = Instant::now();
         let frame = trial.frame.await?;
+        log::info!(
+            "DirectDesk preview captured wait_ms={} bytes={}",
+            capture.elapsed().as_millis(),
+            frame.compute_size()
+        );
         #[cfg(all(test, target_os = "linux"))]
         crate::directlink::tests::wait_for_preview().await;
         ensure!(trial.binding.allowed().await, "direct trial disabled");
@@ -212,10 +229,14 @@ async fn serve_trial(mut stream: Stream, guest: Option<Uuid>) -> ResultType<()> 
             "wrong frame receipt"
         );
         let delivery = started.elapsed();
-        if delivery > frame_budget(trial.rtt) {
-            let mut notice = Message::new();
-            notice.set_directdesk_slow_ms(delivery.as_millis() as u32);
-            return stream.send(&notice).await;
+        let budget = frame_budget(trial.rtt);
+        log::info!(
+            "DirectDesk preview ack_ms={} budget_ms={}",
+            delivery.as_millis(),
+            budget.as_millis()
+        );
+        if delivery > budget {
+            return decline(&mut stream, delivery.as_millis() as u32).await;
         }
         // A complete round trip on the private socket precedes the old-path
         // barrier. Until this acknowledgement, ordinary input stays on the relay.
@@ -295,7 +316,15 @@ impl Host {
         let ticket = Uuid::from_slice(ticket).ok()?;
         let guest = matches!(binding, Binding::Guest(_));
         let offer = OFFERS.lock().unwrap().remove(&(session, ticket, guest))?;
-        if !acceptable(relay_ms, offer.rtt) {
+        let accepted = acceptable(relay_ms, offer.rtt);
+        log::info!(
+            "DirectDesk trial guest={guest} relay_ms={relay_ms} direct_ms={} accepted={accepted}",
+            offer.rtt
+        );
+        if !accepted {
+            if guest {
+                self.guest.candidates.rejected();
+            }
             let _ = offer.start.send(Decision::Slow(offer.rtt));
             return None;
         }
@@ -396,6 +425,7 @@ impl Host {
                 self.guest = guest::Responder::default();
                 next.set_send_timeout(send_timeout);
                 *original = next;
+                log::info!("DirectDesk host switched authenticated desktop");
                 Outcome::Switched
             }
             _ => Outcome::Ordinary,
@@ -438,10 +468,17 @@ async fn measure(mut stream: Stream, device: Option<Uuid>, session: Uuid) -> Res
 }
 
 impl Path {
+    async fn acknowledge_decline(&mut self) {
+        if matches!(self.stream, Stream::WebRTC(_)) {
+            let _ = timeout(FINAL_WAIT, send_nonce(&mut self.stream, self.nonce)).await;
+        }
+    }
+
     async fn verify_frame(mut self, target: &Target) -> ResultType<Step> {
         self.stream.set_max_packet_length(16 * 1024 * 1024);
         let preview = Message::parse_from_bytes(&packet(&mut self.stream).await?)?;
         if let Some(message::Union::DirectdeskSlowMs(ms)) = preview.union {
+            self.acknowledge_decline().await;
             return Ok(Step::Slow(ms));
         }
         ensure!(is_keyframe(&preview), "missing video keyframe");
@@ -454,6 +491,7 @@ impl Path {
             ensure!(acknowledgement.len() < 16, "invalid frame acknowledgement");
             let notice = Message::parse_from_bytes(&acknowledgement)?;
             if let Some(message::Union::DirectdeskSlowMs(ms)) = notice.union {
+                self.acknowledge_decline().await;
                 return Ok(Step::SlowFrame(ms));
             }
             bail!("missing frame acknowledgement");
@@ -516,11 +554,21 @@ enum Step {
     Verified(Path),
     Slow(u32),
     SlowFrame(u32),
+    PreviewFailed(PreviewFailure),
     Inactive,
+}
+
+#[derive(Clone, Copy)]
+enum PreviewFailure {
+    Timeout,
+    Interrupted,
+    Declined,
 }
 
 enum Status {
     Ice,
+    Mapped,
+    PreviewFailed(PreviewFailure),
     IceFailed(guest::Failure),
     Waiting,
     Probing,
@@ -540,6 +588,10 @@ impl Target {
         };
         let (label, ms) = match status {
             Status::Ice => ("ice", None),
+            Status::Mapped => ("ice_mapped", None),
+            Status::PreviewFailed(PreviewFailure::Timeout) => ("preview_timeout", None),
+            Status::PreviewFailed(PreviewFailure::Interrupted) => ("preview_interrupted", None),
+            Status::PreviewFailed(PreviewFailure::Declined) => ("commit_declined", None),
             Status::IceFailed(reason) => (reason.label(), None),
             Status::Waiting => ("waiting", None),
             Status::Probing => ("probing", None),
@@ -549,6 +601,7 @@ impl Target {
             Status::Retry => ("retry", None),
             Status::Clear => ("", None),
         };
+        log::info!("DirectDesk viewer trial stage={label} ms={ms:?}");
         let delay = ms.map(|v| v.to_string()).unwrap_or_default();
         session.push_event(
             "update_quality_status",
@@ -570,6 +623,9 @@ pub(crate) struct Client {
     target: Option<Arc<Target>>,
     work: Option<Work>,
     exchange: Option<guest::Exchange>,
+    candidates: guest::Candidates,
+    last_offer: Option<Instant>,
+    guest_trial: bool,
     failures: usize,
 }
 
@@ -587,6 +643,8 @@ impl Client {
 
     fn schedule(&mut self, target: Arc<Target>, after: Duration) {
         self.exchange = None;
+        let mapped_only = self.candidates.begin();
+        let last_offer = self.last_offer;
         self.work = Some(Box::pin(async move {
             sleep(after).await;
             let try_guest = target.guest.is_some() && guest::enabled();
@@ -608,8 +666,18 @@ impl Client {
                     }
                 }
                 if try_guest {
-                    target.report(Status::Ice);
-                    let offer = timeout(MAX_PROBE, guest::Offer::start(target.trickle)).await;
+                    // Match the responder's offer throttle. An early request
+                    // would be silently ignored for the full signaling timeout.
+                    if let Some(sent) = last_offer {
+                        sleep(guest::MIN_RETRY.saturating_sub(sent.elapsed())).await;
+                    }
+                    target.report(if mapped_only {
+                        Status::Mapped
+                    } else {
+                        Status::Ice
+                    });
+                    let offer =
+                        timeout(MAX_PROBE, guest::Offer::start(target.trickle, mapped_only)).await;
                     return Progress(Some(match offer {
                         Ok(Ok(offer)) => Step::Offer(Box::new(offer)),
                         _ => Step::GuestUnavailable(guest::Failure::Setup),
@@ -625,6 +693,12 @@ impl Client {
                 interval = (interval * 2).min(Duration::from_secs(4));
             }
         }));
+    }
+
+    fn rejected(&mut self) {
+        if self.guest_trial {
+            self.candidates.rejected();
+        }
     }
 
     pub(crate) fn receive(&mut self, bytes: &[u8]) -> bool {
@@ -680,6 +754,7 @@ impl Client {
         match step.0 {
             Some(Step::Offer(mut offer)) => {
                 old.send(&std::mem::take(&mut offer.request)).await?;
+                self.last_offer = Some(Instant::now());
                 let (exchange, trial) = offer.exchange(target);
                 self.exchange = Some(exchange);
                 self.work = Some(Box::pin(async move {
@@ -699,6 +774,7 @@ impl Client {
                 self.failures = self.failures.max(1);
             }
             Some(Step::Candidate(path)) => {
+                self.guest_trial = path.device.is_none();
                 let mut request = Message::new();
                 let nonce = path.nonce.as_bytes().to_vec().into();
                 if path.device.is_some() {
@@ -709,8 +785,12 @@ impl Client {
                 old.send(&request).await?;
                 target.report(Status::Verifying);
                 self.work = Some(Box::pin(async move {
-                    let next = timeout(PREVIEW_WAIT, path.verify_frame(&target)).await;
-                    Progress(next.ok().and_then(Result::ok))
+                    let next = match timeout(PREVIEW_WAIT, path.verify_frame(&target)).await {
+                        Ok(Ok(step)) => step,
+                        Ok(Err(_)) => Step::PreviewFailed(PreviewFailure::Interrupted),
+                        Err(_) => Step::PreviewFailed(PreviewFailure::Timeout),
+                    };
+                    Progress(Some(next))
                 }));
                 return Ok(None);
             }
@@ -721,19 +801,28 @@ impl Client {
                     timeout(crate::client::SEC30, path.switch(old, dispatch)).await??
                 {
                     self.target = None;
+                    log::info!("DirectDesk viewer switched authenticated desktop");
                     return Ok(Some((next.device, next.stream)));
                 }
-                target.report(Status::Retry);
+                target.report(Status::PreviewFailed(PreviewFailure::Declined));
             }
             Some(Step::Inactive) => {
                 self.cancel();
                 return Ok(None);
             }
-            Some(Step::Slow(ms)) => target.report(Status::Slow(ms)),
+            Some(Step::Slow(ms)) => {
+                self.rejected();
+                target.report(Status::Slow(ms));
+            }
             Some(Step::SlowFrame(ms)) => {
+                self.rejected();
                 target.report(Status::SlowFrame(ms));
                 // Let the rejected preview expire before asking for another.
                 self.failures = self.failures.max(1);
+            }
+            Some(Step::PreviewFailed(reason)) => {
+                self.rejected();
+                target.report(Status::PreviewFailed(reason));
             }
             None => target.report(Status::Retry),
         }

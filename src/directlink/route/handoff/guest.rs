@@ -5,6 +5,7 @@ use base::message_proto::Message;
 use hbb_common::{
     anyhow::ensure,
     config::{use_ws, Config},
+    log,
     tokio::{
         self,
         sync::oneshot,
@@ -22,7 +23,27 @@ const GATHER: Duration = Duration::from_millis(1800);
 const CONNECT_MS: u64 = 9000;
 const SIGNAL_LIMIT: usize = 32 * 1024;
 const TRIAL_TIMEOUT: Duration = Duration::from_secs(24);
-const MIN_RETRY: Duration = Duration::from_secs(5);
+pub(super) const MIN_RETRY: Duration = Duration::from_secs(5);
+
+// A host pair (including a virtual adapter) can win ICE nomination every
+// time even if a different UDP socket reaches the same peer faster. Give
+// STUN one independent attempt after a bad pair, then restore all candidates.
+#[derive(Default)]
+pub(super) struct Candidates {
+    mapped: bool,
+    retry_mapped: bool,
+}
+
+impl Candidates {
+    pub fn begin(&mut self) -> bool {
+        self.mapped = std::mem::take(&mut self.retry_mapped);
+        self.mapped
+    }
+
+    pub fn rejected(&mut self) {
+        self.retry_mapped = !self.mapped;
+    }
+}
 
 pub(super) fn enabled() -> bool {
     !Config::is_proxy() && !use_ws() && crate::get_webrtc_enabled()
@@ -59,13 +80,19 @@ fn signal(id: Uuid, description: &str) -> ResultType<Message> {
     Ok(msg)
 }
 
-async fn direct_stream(remote: &str, trickle: bool) -> ResultType<WebRTCStream> {
+async fn direct_stream(remote: &str, trickle: bool, mapped_only: bool) -> ResultType<WebRTCStream> {
     #[cfg(any(windows, target_os = "linux"))]
     let uplink = crate::directlink::proxy::ice_uplink().await;
     #[cfg(not(any(windows, target_os = "linux")))]
     let uplink = None;
     ensure!(enabled(), "direct trial disabled");
-    WebRTCStream::new_direct(remote, CONNECT_MS, uplink, trickle).await
+    log::info!(
+        "DirectDesk ICE start responder={} mapped_only={} uplink_bound={}",
+        !remote.is_empty(),
+        mapped_only,
+        uplink.is_some()
+    );
+    WebRTCStream::new_direct(remote, CONNECT_MS, uplink, trickle, mapped_only).await
 }
 
 async fn gather(rtc: &WebRTCStream) -> ResultType<String> {
@@ -86,6 +113,7 @@ async fn connected(stream: &mut Stream) -> ResultType<()> {
     let rtc = rtc(stream)?;
     rtc.wait_connected(CONNECT_MS).await?;
     ensure!(rtc.is_relayed().await == Some(false), "no direct pair");
+    log::info!("DirectDesk ICE ready ipv6={:?}", rtc.is_remote_ipv6().await);
     stream.set_max_packet_length(65536);
     Ok(())
 }
@@ -164,9 +192,9 @@ impl Exchange {
 }
 
 impl Offer {
-    pub async fn start(trickle: bool) -> ResultType<Self> {
+    pub async fn start(trickle: bool, mapped_only: bool) -> ResultType<Self> {
         let id = Uuid::new_v4();
-        let mut stream = Stream::WebRTC(direct_stream("", trickle).await?);
+        let mut stream = Stream::WebRTC(direct_stream("", trickle, mapped_only).await?);
         let rtc = rtc(&mut stream)?;
         let description = if trickle {
             format!("{}{}", trickle::PREFIX, rtc.local_endpoint())
@@ -265,6 +293,7 @@ impl Offer {
 // session aborts the task and Stream's Drop tears down its ICE resources.
 #[derive(Default)]
 pub(super) struct Responder {
+    pub(super) candidates: Candidates,
     task: Option<tokio::task::JoinHandle<()>>,
     last: Option<Instant>,
     incoming: Option<trickle::Inbox>,
@@ -313,8 +342,14 @@ impl Responder {
         };
         let offer = offer.to_owned();
         self.last = Some(Instant::now());
+        let mapped_only = self.candidates.begin();
         self.task = Some(tokio::spawn(async move {
-            let _ = timeout(TRIAL_TIMEOUT, respond(session, trial, offer, remote, reply)).await;
+            let response = respond(session, trial, offer, remote, mapped_only, reply);
+            match timeout(TRIAL_TIMEOUT, response).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => log::info!("DirectDesk ICE responder stopped before handoff"),
+                Err(_) => log::info!("DirectDesk ICE responder timeout"),
+            }
         }));
     }
 }
@@ -339,9 +374,10 @@ async fn respond(
     trial: Uuid,
     offer: String,
     remote: Option<trickle::Remote>,
+    mapped_only: bool,
     mut reply: impl FnMut(Message),
 ) -> ResultType<()> {
-    let mut stream = Stream::WebRTC(direct_stream(&offer, remote.is_some()).await?);
+    let mut stream = Stream::WebRTC(direct_stream(&offer, remote.is_some(), mapped_only).await?);
     if let Some(mut remote) = remote {
         let receiver = rtc(&mut stream)?.clone();
         let mut local = trickle::Local::new(trial, &receiver);
@@ -374,12 +410,28 @@ async fn respond(
         stream.is_secured() && enabled(),
         "unverified guest endpoint"
     );
+    log::info!("DirectDesk ICE identity confirmed");
     serve_trial(stream, Some(session)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_nomination_tries_a_mapping_once_and_restores_all_candidates() {
+        let mut candidates = Candidates::default();
+        assert!(!candidates.begin());
+        assert!(!candidates.begin());
+        candidates.rejected();
+        assert!(candidates.begin());
+        candidates.rejected();
+        assert!(!candidates.begin());
+        candidates.rejected();
+        assert!(candidates.begin());
+        // No mapping available, so host and IPv6 routes must come back.
+        assert!(!candidates.begin());
+    }
 
     #[test]
     fn reports_connectivity_separately_from_missing_mappings() {
@@ -422,7 +474,7 @@ pub(crate) async fn nat_fixture(
             Config::set_option("ice-servers".into(), format!("stun:{stun}:3478"));
             let remote = request["endpoint"].as_str().unwrap_or_default();
             let trickle = request["trickle"] == true;
-            let mut stream = Stream::WebRTC(direct_stream(remote, trickle).await?);
+            let mut stream = Stream::WebRTC(direct_stream(remote, trickle, false).await?);
             let rtc = rtc(&mut stream)?;
             let endpoint = if trickle {
                 rtc.local_endpoint().to_owned()

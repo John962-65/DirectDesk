@@ -182,6 +182,24 @@ def desktop_network(stack, client_tun):
                         "ip", "protocol", "udp", "ct", "state", "established", "counter"], check=True)
 
 
+def competing_desktop_paths():
+    """Provide a high-latency host pair alongside two faster NAT mappings."""
+    # Only the isolated desktop topology has these namespaces and nets.
+    subprocess.run(["ip", "link", "add", "slow0", "netns", "host", "type", "veth",
+                    "peer", "name", "slow0", "netns", "client"], check=True)
+    for name, suffix in (("host", 1), ("client", 2)):
+        subprocess.run(["ip", "-n", name, "addr", "add", f"198.18.1.{suffix}/30",
+                        "dev", "slow0"], check=True)
+        subprocess.run(["ip", "-n", name, "link", "set", "slow0", "up"], check=True)
+        subprocess.run(["ip", "-n", name, "rule", "add", "pref", "80", "to",
+                        "198.18.1.0/30", "lookup", "main"], check=True)
+        # Keep this path available even after allowing the public mappings.
+        subprocess.run(["ip", "netns", "exec", name, "tc", "qdisc", "add",
+                        "dev", "slow0", "root", "netem", "delay", "175ms"], check=True)
+        subprocess.run(["ip", "netns", "exec", "gw-" + name, "tc", "qdisc", "add",
+                        "dev", "wan0", "root", "netem", "delay", "15ms"], check=True)
+
+
 def peer_udp_packets():
     counts = []
     for name in GATEWAYS:
