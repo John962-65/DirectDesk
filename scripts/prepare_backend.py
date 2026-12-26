@@ -1,7 +1,9 @@
 """Materialize the locked RustDesk sources in build/ without editing the upstream submodule."""
 from pathlib import Path
+import hashlib
 import shutil
 import subprocess
+import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / "upstream/rustdesk"
@@ -67,9 +69,32 @@ def prepare_webrtc():
         git(source, "apply", "--whitespace=nowarn", str(ROOT / "patches" / patch))
 
 
+def prepare_desktop_drop():
+    """Patch a private copy of the archive pinned by RustDesk's Flutter lockfile."""
+    build = ROOT / "build"
+    package = build / "desktop_drop"
+    archive = build / "desktop_drop-0.4.4.tar.gz"
+    sha = "d55a010fe46c8e8fcff4ea4b451a9ff84a162217bdb3b2a0aa1479776205e15d"
+    if not archive.exists() or hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
+        subprocess.run(["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
+                        "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+                        "-o", archive, f"https://pub.dev/api/archives/{archive.name}"], check=True)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
+        raise RuntimeError("Unexpected desktop_drop source")
+    if package.exists():
+        shutil.rmtree(package)
+    with tarfile.open(archive) as source:
+        source.extractall(package, filter="data")
+    git(ROOT, "apply", "--directory=build/desktop_drop", "--whitespace=nowarn",
+        str(ROOT / "patches/desktop-drop-0.4.4.patch"))
+    for native in ("linux/edge_drop.h", "windows/edge_drop.h", "macos/Classes/EdgeDrop.swift"):
+        shutil.copyfile(ROOT / "src/cross_drop" / native, package / native)
+
+
 def main():
     prepare_codec()
     prepare_webrtc()
+    prepare_desktop_drop()
     # Keep the accepted core-v0.2.0 base immutable and apply the protocol extension locally.
     core = ROOT / "build/directlink"
     checkout(ROOT / "upstream/directlink", core, "be56eb8113f421365843c9314fe7324ab55dc128")

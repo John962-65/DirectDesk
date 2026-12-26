@@ -50,11 +50,13 @@ Future<void> sendCrossScreenFiles(BuildContext context, FileModel model,
     {Iterable<String>? dropped, bool claimDrop = false}) async {
   final session = model.sessionId;
   final remote = model.remoteController;
-  Future<String> request(String action) => bind.directlinkRequest(
+  Future<String> request(String action, {String? desktop}) =>
+      bind.directlinkRequest(
           input: jsonEncode({
         'cross_screen': {
           'action': action,
           'session': session.toString(),
+          if (desktop != null) 'desktop': desktop,
         }
       }));
   final destination = remote.directoryData();
@@ -64,16 +66,28 @@ Future<void> sendCrossScreenFiles(BuildContext context, FileModel model,
     return;
   }
   try {
-    if (dropped != null) await request('check_files');
-    final sources = dropped ??
-        (jsonDecode(await request(claimDrop ? 'dropped_files' : 'copied_files'))
-                as List)
-            .cast<String>();
+    String? desktop;
+    Iterable<String> sources;
+    if (dropped != null) {
+      await request('check_files');
+      sources = dropped;
+    } else if (claimDrop) {
+      final offer = jsonDecode(await request('dropped_files'));
+      if (offer == null) {
+        if (context.mounted) showToast('文件已过期，请重新拖入。');
+        return;
+      }
+      desktop = offer['desktop'] as String;
+      sources = (offer['paths'] as List).cast<String>();
+    } else {
+      sources =
+          (jsonDecode(await request('copied_files')) as List).cast<String>();
+    }
     final selected =
         await localFiles(sources, windowsTarget: destination.options.isWindows);
     if (!context.mounted || model.sessionId != session) return;
     if (selected.items.isEmpty) {
-      showToast(claimDrop ? '文件已过期，请重新拖入。' : '请先在本机复制文件，或将文件拖到远端目录。');
+      showToast('请先在本机复制文件，或将文件拖到远端目录。');
       return;
     }
     final confirmed = await showDialog<bool>(
@@ -117,7 +131,7 @@ Future<void> sendCrossScreenFiles(BuildContext context, FileModel model,
     }
     final verified = await localFiles(selected.items.map((file) => file.path),
         windowsTarget: destination.options.isWindows);
-    await request('check_files');
+    await request('check_files', desktop: desktop);
     if (!context.mounted ||
         model.sessionId != session ||
         remote.directory.value.path != path) return;

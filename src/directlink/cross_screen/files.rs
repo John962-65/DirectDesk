@@ -47,22 +47,44 @@ fn desktop_allowed(id: SessionID) -> ResultType<()> {
     Ok(())
 }
 
-pub(super) fn offered(owner: Option<&mut Owner>, id: SessionID, take: bool) -> ResultType<String> {
+pub(super) fn offered(
+    owner: Option<&mut Owner>,
+    id: SessionID,
+    take: bool,
+    desktop: Option<SessionID>,
+) -> ResultType<String> {
     check(id)?;
     let peer = sessions::get_peer_id_by_session_id(&id, ConnType::FILE_TRANSFER)
         .ok_or_else(|| anyhow!("file window closed"))?;
-    if let Some(o) = owner.filter(|o| !o.thread.is_finished()) {
+    let active = owner.filter(|o| !o.thread.is_finished());
+    if let Some(source) = desktop {
+        // Permission and tab selection can change while confirmation is on screen.
+        ensure!(
+            active.as_ref().is_some_and(|o| o.session == source),
+            "screen sharing ended"
+        );
+        desktop_allowed(source)?;
+        ensure!(
+            sessions::get_peer_id_by_session_id(&source, ConnType::DEFAULT_CONN).as_ref()
+                == Some(&peer),
+            "different desktop"
+        );
+        return Ok("true".to_owned());
+    }
+    if let Some(o) = active {
         if let Some(offer) = o.offer.as_ref().filter(|f| f.peer == peer && !f.expired()) {
             desktop_allowed(o.session)?;
             if !take {
                 return Ok(offer.paths.len().to_string());
             }
-            let paths = serde_json::to_string(&offer.paths)?;
+            let paths = serde_json::to_string(
+                &serde_json::json!({ "desktop": o.session, "paths": offer.paths }),
+            )?;
             o.offer = None;
             return Ok(paths);
         }
     }
-    Ok(if take { "[]" } else { "0" }.to_owned())
+    Ok(if take { "null" } else { "0" }.to_owned())
 }
 
 fn check(id: SessionID) -> ResultType<()> {

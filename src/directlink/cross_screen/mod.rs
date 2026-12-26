@@ -42,6 +42,7 @@ pub(super) enum Request {
     },
     CheckFiles {
         session: SessionID,
+        desktop: Option<SessionID>,
     },
     CopiedFiles {
         session: SessionID,
@@ -79,6 +80,7 @@ enum Status {
     Authorizing,
     Local,
     Remote,
+    DropZone,
     Files,
 }
 
@@ -148,10 +150,11 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
             o.offer = Some(files::Offer::new(session, paths)?);
             return Ok("true".to_owned());
         }
-        Request::CheckFiles { session } | Request::DroppedFiles { session } => {
-            let take = matches!(request, Request::DroppedFiles { .. });
-            let mut owner = OWNER.lock().unwrap();
-            return files::offered(owner.as_mut(), session, take);
+        Request::CheckFiles { session, desktop } => {
+            return files::offered(OWNER.lock().unwrap().as_mut(), session, false, desktop);
+        }
+        Request::DroppedFiles { session } => {
+            return files::offered(OWNER.lock().unwrap().as_mut(), session, true, None);
         }
         Request::CopiedFiles { session } => return files::read(session),
         Request::Start {
@@ -226,6 +229,7 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
                         state.status = Status::Local;
                         "files"
                     }
+                    Status::DropZone => "drop_zone",
                     Status::Remote => "remote",
                     _ => "local",
                 };
@@ -255,6 +259,7 @@ fn run(
     edge: Edge,
 ) -> ResultType<()> {
     let mut dwell = Dwell::default();
+    let mut drag = Dwell::default();
     let mut capture: Option<Capture> = None;
     while active_session(state, session, id) {
         if let Some(active) = &mut capture {
@@ -270,12 +275,32 @@ fn run(
             let sample = pointer.sample()?;
             let local = sample.local;
             ensure!(local.valid(), "invalid display");
+            // Keep native drag ownership in the source application. A drag
+            // must approach from inside the display before we offer a target.
+            let now = Instant::now();
+            let can_drop = sample.dragging && *session.server_file_transfer_enabled.read().unwrap();
+            if drag.ready(
+                edge,
+                local,
+                sample.pos,
+                !can_drop,
+                now,
+                Duration::from_millis(420),
+            ) {
+                state.lock().unwrap().status = Status::DropZone;
+            } else if !can_drop {
+                let mut state = state.lock().unwrap();
+                if state.status == Status::DropZone {
+                    state.status = Status::Local;
+                }
+            }
             if dwell.ready(
                 edge,
                 local,
                 sample.pos,
-                sample.dragging && !sample.shift,
-                Instant::now(),
+                sample.dragging,
+                now,
+                geometry::DWELL,
             ) {
                 if sample.shift {
                     if *session.server_file_transfer_enabled.read().unwrap() {

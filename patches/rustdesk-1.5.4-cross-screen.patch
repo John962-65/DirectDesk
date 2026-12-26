@@ -208,3 +208,75 @@ diff --git a/flutter/lib/desktop/pages/desktop_home_page.dart b/flutter/lib/desk
        }
        if (call.method == kWindowMainWindowOnTop) {
          windowOnTop(null);
+diff --git a/flutter/lib/main.dart b/flutter/lib/main.dart
+--- a/flutter/lib/main.dart
++++ b/flutter/lib/main.dart
+@@ -39,7 +39,6 @@
+   earlyAssert();
+   WidgetsFlutterBinding.ensureInitialized();
+ 
+-  debugPrint("launch args: $args");
+   kBootArgs = List.from(args);
+ 
+   if (!isDesktop) {
+diff --git a/flutter/windows/runner/flutter_window.cpp b/flutter/windows/runner/flutter_window.cpp
+--- a/flutter/windows/runner/flutter_window.cpp
++++ b/flutter/windows/runner/flutter_window.cpp
+@@ -1,5 +1,6 @@
+ #include "flutter_window.h"
+ 
++#include <desktop_drop/desktop_drop_plugin.h>
+ #include <desktop_multi_window/desktop_multi_window_plugin.h>
+ #include <texture_rgba_renderer/texture_rgba_renderer_plugin_c_api.h>
+ #include <flutter_gpu_texture_renderer/flutter_gpu_texture_renderer_plugin_c_api.h>
+@@ -149,6 +150,8 @@
+     auto *flutter_view_controller =
+         reinterpret_cast<flutter::FlutterViewController *>(controller);
+     auto *registry = flutter_view_controller->engine();
++    DesktopDropPluginRegisterWithRegistrar(
++        registry->GetRegistrarForPlugin("DesktopDropPlugin"));
+     TextureRgbaRendererPluginCApiRegisterWithRegistrar(
+         registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
+     FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
+diff --git a/flutter/pubspec.yaml b/flutter/pubspec.yaml
+--- a/flutter/pubspec.yaml
++++ b/flutter/pubspec.yaml
+@@ -72,7 +72,8 @@
+   get: ^4.6.5
+   visibility_detector: ^0.4.0+2
+   contextmenu: ^3.0.0
+-  desktop_drop: ^0.4.4
++  desktop_drop:
++    path: ../../desktop_drop
+   scroll_pos: ^0.4.0
+   debounce_throttle: ^2.0.0
+   file_picker: ^5.1.0
+diff --git a/flutter/pubspec.lock b/flutter/pubspec.lock
+--- a/flutter/pubspec.lock
++++ b/flutter/pubspec.lock
+@@ -330,10 +330,9 @@
+   desktop_drop:
+     dependency: "direct main"
+     description:
+-      name: desktop_drop
+-      sha256: d55a010fe46c8e8fcff4ea4b451a9ff84a162217bdb3b2a0aa1479776205e15d
+-      url: "https://pub.dev"
+-    source: hosted
++      path: "../../desktop_drop"
++      relative: true
++    source: path
+     version: "0.4.4"
+   desktop_multi_window:
+     dependency: "direct main"
+diff --git a/flutter/lib/models/file_model.dart b/flutter/lib/models/file_model.dart
+--- a/flutter/lib/models/file_model.dart
++++ b/flutter/lib/models/file_model.dart
+@@ -677,8 +677,6 @@
+           includeHidden: showHidden,
+           isRemote: isRemoteToLocal,
+           isDir: from.isDirectory);
+-      debugPrint(
+-          "path: ${from.path}, toPath: $toPath, to: ${PathUtil.join(toPath, from.name, isWindows)}");
+     }
+ 
+     if (isWeb ||

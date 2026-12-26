@@ -116,7 +116,7 @@ class _ScreenChooserState extends State<ScreenChooser> {
                 const SizedBox(height: 8),
                 Text(widget.wayland
                     ? '可把文件拖入远控画面，再选目录并确认。也可点「跨屏传文件」。'
-                    : '可把文件拖入远控画面，再选目录并确认。按住 Shift 移到该边缘可打开文件窗口。'),
+                    : '把文件拖到该边缘稍停，松到投放区后选目录并确认。也可拖入远控画面，或按住 Shift 移到边缘打开文件窗口。'),
               ],
             ] else
               Text(widget.unavailable!),

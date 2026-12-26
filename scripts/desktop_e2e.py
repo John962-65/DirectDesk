@@ -268,12 +268,14 @@ window.add(item)
 window.show_all()
 Gtk.main()
 """
-    for index, length in enumerate((25073, 65539)):
+    for index, length in enumerate((25073, 65539, 42613)):
         source = root / f"拖放 {index}.bin"
         source.write_bytes(secrets.token_bytes(length))
         destination = Path.home() / source.name
         assert not destination.exists()
         run(["xdotool", "windowactivate", "--sync", win])
+        if index == 2:
+            run(["xdotool", "windowminimize", "--sync", win])
         time.sleep(0.35)
         with subprocess.Popen(["/usr/bin/python3", "-c", drag_source, source.as_uri()]) as drag:
             try:
@@ -284,6 +286,16 @@ Gtk.main()
                     for x, y in [(110, 280), (180, 310), (300, 331), (585, 450), (610, 450)]:
                         time.sleep(0.18)
                         run(["xdotool", "mousemove", str(x), str(y)])
+                    if index == 2:
+                        run(["xdotool", "mousemove", "1199", "450"])
+                        def target_visible():
+                            return subprocess.run(
+                                ["xdotool", "search", "--onlyvisible", "--name", "^DirectDesk Drop$"],
+                                capture_output=True, timeout=2).returncode == 0
+                        screen.wait("edge drop while minimized", target_visible, timeout=5)
+                        print("PASS native drop zone over edge while minimized", flush=True)
+                        for x in (1194, 1180, 1140, 1095):
+                            run(["xdotool", "mousemove", str(x), "453", "sleep", "0.12"])
                     time.sleep(0.2)
                 finally:
                     run(["xdotool", "mouseup", "1"])
@@ -294,6 +306,10 @@ Gtk.main()
                 screen.wait("remote view drop", lambda: destination.is_file()
                             and destination.read_bytes() == source.read_bytes(), timeout=12)
                 assert not screen.find("发送拖入的 1 个文件")
+                assert source.is_file() and source.stat().st_size == length
+                if index == 2:
+                    assert not target_visible()
+                    print("PASS minimized edge drop, copy and automatic dismissal", flush=True)
             finally:
                 drag.terminate()
     print("PASS repeated drag to the remote desktop, authenticated file window and matching bytes", flush=True)

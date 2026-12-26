@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../common.dart';
 import '../models/model.dart';
 import '../models/platform_model.dart';
@@ -35,6 +36,8 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
   bool _showing = false;
   bool _authorizing = false;
   bool _dragging = false;
+  bool _dropZone = false;
+  static const _dropChannel = MethodChannel('desktop_drop');
   bool get _wayland => isLinux && bind.mainCurrentIsWayland();
   FFI get ffi => widget.ffi;
   late final session = ffi.sessionId;
@@ -110,12 +113,36 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
       _filesAllowed &&
       _unavailable == null;
 
-  Future<void> _offer(DropDoneDetails details) async {
-    if (_dragging) setState(() => _dragging = false);
-    if (!_acceptsDrop || details.files.isEmpty) return;
+  Future<void> _showDropZone() async {
+    if (!_acceptsDrop || _dropZone) return;
+    _dropZone = true;
+    final owner = _timer;
     try {
-      final files = await localFiles(details.files.map((x) => x.path),
-          windowsTarget: ffi.ffiModel.isPeerWindows);
+      final paths = await _dropChannel
+          .invokeListMethod<String>('showEdgeDrop')
+          .timeout(const Duration(seconds: 15));
+      if (mounted && owner == _timer && paths != null) await _offer(paths);
+    } catch (_) {
+      if (mounted && owner == _timer) await _closeDropZone();
+    }
+  }
+
+  Future<void> _closeDropZone() async {
+    if (!_dropZone) return;
+    _dropZone = false;
+    try {
+      await _dropChannel.invokeMethod<void>('closeEdgeDrop');
+    } catch (_) {
+      // Window destruction also releases the native destination.
+    }
+  }
+
+  Future<void> _offer(Iterable<String> paths) async {
+    if (_dragging) setState(() => _dragging = false);
+    if (!_acceptsDrop || paths.isEmpty) return;
+    try {
+      final files =
+          await localFiles(paths, windowsTarget: ffi.ffiModel.isPeerWindows);
       if (!_acceptsDrop) return;
       await bind.directlinkRequest(
           input: jsonEncode({
@@ -148,6 +175,11 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
     try {
       final state = await _call(_unavailable == null ? 'poll' : 'stop');
       if (!mounted || timer != _timer) return;
+      if (state == 'drop_zone' && _filesAllowed) {
+        unawaited(_showDropZone());
+      } else if (_dropZone) {
+        unawaited(_closeDropZone());
+      }
       if (state == 'off') {
         timer.cancel();
         _timer = null;
@@ -178,6 +210,7 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
     _timer = null;
     _authorizing = false;
     if (mounted) _edge.value = null;
+    await _closeDropZone();
     try {
       await _call('stop');
     } catch (_) {
@@ -254,7 +287,7 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
           onDragExited: (_) {
             if (_dragging) setState(() => _dragging = false);
           },
-          onDragDone: _offer,
+          onDragDone: (details) => _offer(details.files.map((x) => x.path)),
           child: Stack(fit: StackFit.expand, children: [
             child!,
             if (_dragging && edge != null)

@@ -103,14 +103,15 @@ impl Dwell {
         edge: Edge,
         local: Rect,
         pos: Point,
-        dragging: bool,
+        blocked: bool,
         now: Instant,
+        delay: Duration,
     ) -> bool {
         let (distance, offset, span) = edge.coordinates(local, pos);
         if distance > 4 {
             self.armed = true;
         }
-        if dragging {
+        if blocked {
             self.armed = false;
         }
         if !self.armed || distance != 0 || offset < 24 || offset >= span - 24 {
@@ -118,7 +119,7 @@ impl Dwell {
             return false;
         }
         let since = *self.since.get_or_insert(now);
-        if now.duration_since(since) < DWELL {
+        if now.duration_since(since) < delay {
             return false;
         }
         *self = Self::default();
@@ -178,6 +179,7 @@ mod tests {
                 (x, y),
                 held,
                 now + Duration::from_millis(ms),
+                DWELL,
             )
         };
         assert!(!ready(0, -50, 50, false));
