@@ -54,21 +54,26 @@ class EdgeDrop {
     }
   }
 
- private:
-  static void Receive(GtkWidget*, GdkDragContext*, gint, gint,
-                      GtkSelectionData* data, guint, guint, gpointer user_data) {
+  static FlValue* LocalFiles(GtkSelectionData* data) {
     g_auto(GStrv) uris = gtk_selection_data_get_uris(data);
+    if (!uris || g_strv_length(uris) > 128) return fl_value_new_list();
     g_autoptr(FlValue) paths = fl_value_new_list();
-    for (int i = 0; uris && uris[i]; ++i) {
+    for (int i = 0; uris[i]; ++i) {
       g_autofree gchar* host = nullptr;
       g_autofree gchar* path = g_filename_from_uri(uris[i], &host, nullptr);
       if (!path || (host && g_ascii_strcasecmp(host, "localhost") != 0) ||
           !g_utf8_validate(path, -1, nullptr)) {
-        static_cast<EdgeDrop*>(user_data)->Close();
-        return;
+        return fl_value_new_list();
       }
       fl_value_append_take(paths, fl_value_new_string(path));
     }
+    return g_steal_pointer(&paths);
+  }
+
+ private:
+  static void Receive(GtkWidget*, GdkDragContext*, gint, gint,
+                      GtkSelectionData* data, guint, guint, gpointer user_data) {
+    g_autoptr(FlValue) paths = LocalFiles(data);
     static_cast<EdgeDrop*>(user_data)->Close(paths);
   }
 

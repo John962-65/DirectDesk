@@ -184,3 +184,42 @@ impl Drop for Pointer {
         self.detach();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_graphics::{
+        event::{CGEventType::*, CGMouseButton},
+        event_source::{CGEventSource, CGEventSourceStateID},
+        geometry::CGPoint,
+    };
+
+    #[test]
+    fn private_core_graphics_events_translate_without_posting_to_the_desktop() {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let event = CGEvent::new_mouse_event(
+            source,
+            MouseMoved,
+            CGPoint::new(30., 80.),
+            CGMouseButton::Left,
+        )
+        .unwrap();
+        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, -22);
+        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, 15);
+        assert_eq!(translate(MouseMoved, &event), Some(Input::Move(-22, 15)));
+        assert_eq!(
+            translate(LeftMouseDragged, &event),
+            Some(Input::Move(-22, 15))
+        );
+        assert_eq!(
+            translate(LeftMouseUp, &event),
+            Some(Input::Button(MOUSE_BUTTON_LEFT, false))
+        );
+        assert_eq!(
+            translate(RightMouseDown, &event),
+            Some(Input::Button(MOUSE_BUTTON_RIGHT, true))
+        );
+        assert_eq!(translate(TapDisabledByTimeout, &event), Some(Input::Escape));
+        assert_eq!(translate(KeyDown, &event), None);
+    }
+}

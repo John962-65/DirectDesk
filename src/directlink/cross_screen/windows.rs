@@ -4,7 +4,11 @@ use hbb_common::{
     anyhow::{anyhow, ensure},
     ResultType,
 };
-use std::{cell::RefCell, mem, ptr::null_mut};
+use std::{
+    cell::{Cell, RefCell},
+    mem,
+    ptr::null_mut,
+};
 use winapi::{
     shared::{
         minwindef::{LPARAM, LRESULT, WPARAM},
@@ -16,6 +20,7 @@ use winapi::{
 // A low-level mouse hook is called on the installing thread. Only enqueue here:
 // the network and the Flutter locks must never block the Windows hook chain.
 thread_local! {
+    static WHEEL: Cell<Point> = const { Cell::new((0, 0)) };
     static EVENTS: RefCell<Vec<Input>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -44,8 +49,21 @@ unsafe extern "system" fn mouse(code: i32, kind: WPARAM, data: LPARAM) -> LRESUL
             };
             Input::Button(button, kind == WM_XBUTTONDOWN)
         }
-        WM_MOUSEWHEEL => Input::Scroll(0, i32::from(high.signum())),
-        WM_MOUSEHWHEEL => Input::Scroll(-i32::from(high.signum()), 0),
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            // Precision wheels can send only part of a notch in each message.
+            let (mut x, mut y) = WHEEL.get();
+            if kind == WM_MOUSEWHEEL {
+                y += i32::from(high);
+            } else {
+                x -= i32::from(high);
+            }
+            let step = i32::from(WHEEL_DELTA);
+            WHEEL.set((x % step, y % step));
+            if x / step == 0 && y / step == 0 {
+                return 1;
+            }
+            Input::Scroll(x / step, y / step)
+        }
         _ => return CallNextHookEx(null_mut(), code, kind as _, data),
     };
     EVENTS.with(|events| events.borrow_mut().push(event));
@@ -121,6 +139,7 @@ impl Pointer {
             ensure!(platform::set_cursor_pos(x, y), "cannot move pointer");
             self.anchor = (x, y);
             SetCursor(null_mut());
+            WHEEL.set((0, 0));
             EVENTS.with(|events| events.borrow_mut().clear());
             self.hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
             ensure!(!self.hook.is_null(), "pointer grab unavailable");
@@ -168,5 +187,42 @@ impl Pointer {
 impl Drop for Pointer {
     fn drop(&mut self) {
         self.detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_preserves_partial_wheel_steps_and_extended_buttons() {
+        // Exercise the hook locally without installing it on the runner.
+        let dispatch = |message: u32, high: i16| {
+            let mut info: MSLLHOOKSTRUCT = unsafe { mem::zeroed() };
+            info.mouseData = (high as u32) << 16;
+            let result = unsafe { mouse(0, message as WPARAM, &info as *const _ as LPARAM) };
+            assert_eq!(result, 1);
+        };
+        dispatch(WM_MOUSEWHEEL, 30);
+        dispatch(WM_MOUSEHWHEEL, 60);
+        dispatch(WM_MOUSEWHEEL, 90);
+        dispatch(WM_MOUSEHWHEEL, 60);
+        dispatch(WM_MOUSEWHEEL, -240);
+        dispatch(WM_XBUTTONDOWN, 1);
+        dispatch(WM_XBUTTONUP, 1);
+        dispatch(WM_XBUTTONDOWN, 2);
+        dispatch(WM_XBUTTONUP, 2);
+        assert_eq!(
+            EVENTS.with(|events| mem::take(&mut *events.borrow_mut())),
+            vec![
+                Input::Scroll(0, 1),
+                Input::Scroll(-1, 0),
+                Input::Scroll(0, -2),
+                Input::Button(MOUSE_BUTTON_BACK, true),
+                Input::Button(MOUSE_BUTTON_BACK, false),
+                Input::Button(MOUSE_BUTTON_FORWARD, true),
+                Input::Button(MOUSE_BUTTON_FORWARD, false),
+            ]
+        );
     }
 }

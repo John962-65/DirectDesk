@@ -263,7 +263,7 @@ item = Gtk.EventBox()
 item.add(Gtk.Label(label="file"))
 item.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
 item.drag_source_add_uri_targets()
-item.connect("drag-data-get", lambda obj, ctx, data, info, t: data.set_uris([sys.argv[1]]))
+item.connect("drag-data-get", lambda obj, ctx, data, info, t: data.set_uris(sys.argv[1:]))
 window.add(item)
 window.show_all()
 Gtk.main()
@@ -271,13 +271,20 @@ Gtk.main()
     for index, length in enumerate((25073, 65539, 42613)):
         source = root / f"拖放 {index}.bin"
         source.write_bytes(secrets.token_bytes(length))
-        destination = Path.home() / source.name
-        assert not destination.exists()
+        sources = [source]
+        if index == 1:
+            second = root / "second #100%.txt"
+            second.write_bytes(secrets.token_bytes(4097))
+            sources.append(second)
+        destinations = [Path.home() / item.name for item in sources]
+        assert not any(item.exists() for item in destinations)
+        send = f"发送拖入的 {len(sources)} 个文件"
         run(["xdotool", "windowactivate", "--sync", win])
         if index == 2:
             run(["xdotool", "windowminimize", "--sync", win])
         time.sleep(0.35)
-        with subprocess.Popen(["/usr/bin/python3", "-c", drag_source, source.as_uri()]) as drag:
+        uris = [item.as_uri() for item in sources]
+        with subprocess.Popen(["/usr/bin/python3", "-c", drag_source, *uris]) as drag:
             try:
                 window = run(["xdotool", "search", "--sync", "--onlyvisible", "--name",
                               "^DirectDeskDragSource$"]).decode().strip()
@@ -299,13 +306,14 @@ Gtk.main()
                     time.sleep(0.2)
                 finally:
                     run(["xdotool", "mouseup", "1"])
-                screen.click("发送拖入的 1 个文件")
+                screen.click(send)
                 screen.see("确认发送")
-                assert not destination.exists()
+                assert not any(item.exists() for item in destinations)
                 screen.click("确认发送")
-                screen.wait("remote view drop", lambda: destination.is_file()
-                            and destination.read_bytes() == source.read_bytes(), timeout=12)
-                assert not screen.find("发送拖入的 1 个文件")
+                screen.wait("remote view drop", lambda: all(
+                    dest.is_file() and dest.read_bytes() == item.read_bytes()
+                    for item, dest in zip(sources, destinations)), timeout=12)
+                assert not screen.find(send)
                 assert source.is_file() and source.stat().st_size == length
                 if index == 2:
                     assert not target_visible()

@@ -9,7 +9,7 @@ diff --git a/windows/desktop_drop_plugin.cpp b/windows/desktop_drop_plugin.cpp
  
  namespace {
  
-@@ -97,9 +98,11 @@
+@@ -97,12 +98,15 @@
  
          ULONG Release() override;
  
@@ -21,15 +21,20 @@ diff --git a/windows/desktop_drop_plugin.cpp b/windows/desktop_drop_plugin.cpp
          FlutterMethodChannel channel_;
          HWND window_handle_;
          LONG ref_count_;
-@@ -126,6 +129,7 @@
++        bool registered_ = false;
+         bool need_revoke_ole_initialize_;
+     };
+ 
+@@ -126,6 +130,8 @@
      }
  
      DesktopDropPlugin::~DesktopDropPlugin() {
 +        target_->edge.Close();
++        if (target_->registered_) RevokeDragDrop(target_->window_handle_);
          target_->Release();
      }
  
-@@ -148,11 +152,17 @@
+@@ -148,11 +154,17 @@
              return;
          }
  
@@ -51,7 +56,26 @@ diff --git a/windows/desktop_drop_plugin.cpp b/windows/desktop_drop_plugin.cpp
  
          auto plugin = std::make_unique<DesktopDropPlugin>(drop_target);
  
-@@ -179,6 +189,8 @@
+@@ -164,14 +176,14 @@
+             std::move(channel)), window_handle_(window_handle), ref_count_(0), need_revoke_ole_initialize_(false) {
+         auto ret = RegisterDragDrop(window_handle_, this);
+         if (ret == E_OUTOFMEMORY) {
+-            OleInitialize(nullptr);
+-            ret = RegisterDragDrop(window_handle_, this);
+-            if (ret == 0) {
++            if (SUCCEEDED(OleInitialize(nullptr))) {
+                 need_revoke_ole_initialize_ = true;
++                ret = RegisterDragDrop(window_handle_, this);
+             }
+         }
+ 
+-        if (ret != 0) {
++        registered_ = SUCCEEDED(ret);
++        if (!registered_) {
+             std::cout << "RegisterDragDrop failed: " << ret << std::endl;
+         }
+     }
+@@ -179,6 +191,8 @@
      HRESULT DesktopDropTarget::DragEnter(IDataObject *pDataObj, DWORD grfKeyState, POINTL pt, DWORD *pdwEffect) {
          POINT point = {pt.x, pt.y};
          ScreenToClient(window_handle_, &point);
@@ -60,7 +84,7 @@ diff --git a/windows/desktop_drop_plugin.cpp b/windows/desktop_drop_plugin.cpp
          channel_->InvokeMethod("entered", std::make_unique<flutter::EncodableValue>(
                  flutter::EncodableList{
                          flutter::EncodableValue(double(point.x)),
-@@ -191,6 +203,8 @@
+@@ -191,6 +205,8 @@
      HRESULT DesktopDropTarget::DragOver(DWORD grfKeyState, POINTL pt, DWORD *pdwEffect) {
          POINT point = {pt.x, pt.y};
          ScreenToClient(window_handle_, &point);
@@ -69,7 +93,7 @@ diff --git a/windows/desktop_drop_plugin.cpp b/windows/desktop_drop_plugin.cpp
          channel_->InvokeMethod("updated", std::make_unique<flutter::EncodableValue>(
                  flutter::EncodableList{
                          flutter::EncodableValue(double(point.x)),
-@@ -207,38 +221,38 @@
+@@ -207,38 +223,39 @@
  
      HRESULT DesktopDropTarget::Drop(IDataObject *pDataObj, DWORD grfKeyState, POINTL pt, DWORD *pdwEffect) {
  
@@ -100,20 +124,20 @@ diff --git a/windows/desktop_drop_plugin.cpp b/windows/desktop_drop_plugin.cpp
 -                        list.push_back(flutter::EncodableValue(path));
 -                    }
 -                    GlobalUnlock(stgmed.hGlobal);
--                }
--
--                // release the data using the COM API
--                ReleaseStgMedium(&stgmed);
 +        STGMEDIUM stgmed{};
 +        if (*pdwEffect && pDataObj->GetData(&fmtetc, &stgmed) == S_OK) {
 +            auto files = reinterpret_cast<HDROP>(stgmed.hGlobal);
 +            auto count = DragQueryFileW(files, 0xFFFFFFFF, nullptr, 0);
++            if (count > 128) count = 0;
 +            for (UINT i = 0; i < count; ++i) {
 +                UINT length = DragQueryFileW(files, i, nullptr, 0);
 +                if (length == 0 || length > 32767) {
 +                    list.clear();
 +                    break;
-+                }
+                 }
+-
+-                // release the data using the COM API
+-                ReleaseStgMedium(&stgmed);
 +                std::wstring path(length + 1, L'\0');
 +                if (DragQueryFileW(files, i, path.data(), length + 1) != length) {
 +                    list.clear();
@@ -138,10 +162,18 @@ diff --git a/windows/desktop_drop_plugin.cpp b/windows/desktop_drop_plugin.cpp
      }
  
      HRESULT DesktopDropTarget::QueryInterface(const IID &iid, void **ppvObject) {
+@@ -268,7 +285,6 @@
+     }
+ 
+     DesktopDropTarget::~DesktopDropTarget() {
+-        RevokeDragDrop(window_handle_);
+         if (need_revoke_ole_initialize_) {
+             OleUninitialize();
+         }
 diff --git a/macos/Classes/DesktopDropPlugin.swift b/macos/Classes/DesktopDropPlugin.swift
 --- a/macos/Classes/DesktopDropPlugin.swift
 +++ b/macos/Classes/DesktopDropPlugin.swift
-@@ -1,44 +1,35 @@
+@@ -1,44 +1,36 @@
  import Cocoa
  import FlutterMacOS
  
@@ -164,6 +196,8 @@ diff --git a/macos/Classes/DesktopDropPlugin.swift b/macos/Classes/DesktopDropPl
 +  private let edge = EdgeDrop(frame: .zero)
  
 -public class DesktopDropPlugin: NSObject, FlutterPlugin {
++  deinit { edge.close() }
++
    public static func register(with registrar: FlutterPluginRegistrar) {
 -    guard let app = NSApplication.shared.delegate as? FlutterAppDelegate else { return }
 -    guard let flutterWindow = app.mainFlutterWindow else { return }
@@ -178,7 +212,7 @@ diff --git a/macos/Classes/DesktopDropPlugin.swift b/macos/Classes/DesktopDropPl
 +    let d = DropTarget(frame: view.bounds, channel: channel)
      d.autoresizingMask = [.width, .height]
  
-     d.registerForDraggedTypes(NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
+-    d.registerForDraggedTypes(NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
      d.registerForDraggedTypes([NSPasteboard.PasteboardType.fileURL])
  
 -    vc.view.addSubview(d)
@@ -199,17 +233,62 @@ diff --git a/macos/Classes/DesktopDropPlugin.swift b/macos/Classes/DesktopDropPl
    }
  }
  
-@@ -97,9 +88,7 @@
-       case let filePromiseReceiver as NSFilePromiseReceiver:
-         group.enter()
-         filePromiseReceiver.receivePromisedFiles(atDestination: self.destinationURL, options: [:], operationQueue: self.workQueue) { fileURL, error in
+@@ -68,51 +60,12 @@
+     channel.invokeMethod("exited", arguments: nil)
+   }
+ 
+-  /// Directory URL used for accepting file promises.
+-  private lazy var destinationURL: URL = {
+-    let destinationURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("Drops")
+-    try? FileManager.default.createDirectory(at: destinationURL, withIntermediateDirectories: true, attributes: nil)
+-    return destinationURL
+-  }()
+-
+-  /// Queue used for reading and writing file promises.
+-  private lazy var workQueue: OperationQueue = {
+-    let providerQueue = OperationQueue()
+-    providerQueue.qualityOfService = .userInitiated
+-    return providerQueue
+-  }()
+-
+   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+-    var urls = [String]()
+-
+-    let searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [
+-      .urlReadingFileURLsOnly: true,
+-    ]
+-
+-    let group = DispatchGroup()
+-
+-    // retrieve NSFilePromise.
+-    sender.enumerateDraggingItems(options: [], for: nil, classes: [NSFilePromiseReceiver.self, NSURL.self], searchOptions: searchOptions) { draggingItem, _, _ in
+-      switch draggingItem.item {
+-      case let filePromiseReceiver as NSFilePromiseReceiver:
+-        group.enter()
+-        filePromiseReceiver.receivePromisedFiles(atDestination: self.destinationURL, options: [:], operationQueue: self.workQueue) { fileURL, error in
 -          if let error = error {
 -            debugPrint("error: \(error)")
 -          } else {
-+          if error == nil {
-             urls.append(fileURL.path)
-           }
-           group.leave()
+-            urls.append(fileURL.path)
+-          }
+-          group.leave()
+-        }
+-      case let fileURL as URL:
+-        urls.append(fileURL.path)
+-      default: break
+-      }
++    guard let paths = EdgeDrop.localPaths(sender) else {
++      channel.invokeMethod("exited", arguments: nil)
++      return false
+     }
+-
+-    group.notify(queue: .main) {
+-      self.channel.invokeMethod("performOperation", arguments: urls)
+-    }
++    channel.invokeMethod("performOperation", arguments: paths)
+     return true
+   }
+ 
 diff --git a/linux/desktop_drop_plugin.cc b/linux/desktop_drop_plugin.cc
 --- a/linux/desktop_drop_plugin.cc
 +++ b/linux/desktop_drop_plugin.cc
@@ -229,7 +308,22 @@ diff --git a/linux/desktop_drop_plugin.cc b/linux/desktop_drop_plugin.cc
  };
  
  G_DEFINE_TYPE(DesktopDropPlugin, desktop_drop_plugin, g_object_get_type())
-@@ -49,10 +51,21 @@
+@@ -21,11 +23,10 @@
+                            gint x, gint y, GtkSelectionData *sdata, guint info,
+                            guint time, gpointer user_data) {
+   auto *channel = static_cast<FlMethodChannel *>(user_data);
+-  auto *data = gtk_selection_data_get_data(sdata);
+   double point[] = {double(x), double(y)};
+-  auto args = fl_value_new_list();
+-  fl_value_append(args, fl_value_new_string((gchar *) data));
+-  fl_value_append(args, fl_value_new_float_list(point, 2));
++  g_autoptr(FlValue) args = fl_value_new_list();
++  fl_value_append_take(args, EdgeDrop::LocalFiles(sdata));
++  fl_value_append_take(args, fl_value_new_float_list(point, 2));
+   fl_method_channel_invoke_method(channel, "performOperation_linux", args,
+                                   nullptr, nullptr, nullptr);
+ }
+@@ -49,10 +50,21 @@
  static void desktop_drop_plugin_handle_method_call(
      DesktopDropPlugin *self,
      FlMethodCall *method_call) {
@@ -252,7 +346,7 @@ diff --git a/linux/desktop_drop_plugin.cc b/linux/desktop_drop_plugin.cc
    G_OBJECT_CLASS(desktop_drop_plugin_parent_class)->dispose(object);
  }
  
-@@ -60,7 +73,9 @@
+@@ -60,7 +72,9 @@
    G_OBJECT_CLASS(klass)->dispose = desktop_drop_plugin_dispose;
  }
  
@@ -263,7 +357,7 @@ diff --git a/linux/desktop_drop_plugin.cc b/linux/desktop_drop_plugin.cc
  
  static void method_call_cb(FlMethodChannel *channel, FlMethodCall *method_call,
                             gpointer user_data) {
-@@ -73,10 +88,7 @@
+@@ -73,10 +87,7 @@
        g_object_new(desktop_drop_plugin_get_type(), nullptr));
  
    auto *fl_view = fl_plugin_registrar_get_view(registrar);
@@ -278,7 +372,13 @@ diff --git a/linux/desktop_drop_plugin.cc b/linux/desktop_drop_plugin.cc
 diff --git a/lib/src/channel.dart b/lib/src/channel.dart
 --- a/lib/src/channel.dart
 +++ b/lib/src/channel.dart
-@@ -31,8 +31,8 @@
+@@ -1,5 +1,3 @@
+-import 'dart:convert';
+-
+ import 'package:cross_file/cross_file.dart';
+ import 'package:flutter/services.dart';
+ import 'package:flutter/widgets.dart';
+@@ -31,8 +29,8 @@
      _channel.setMethodCallHandler((call) async {
        try {
          return await _handleMethodChannel(call);
@@ -289,16 +389,21 @@ diff --git a/lib/src/channel.dart b/lib/src/channel.dart
        }
      });
    }
-@@ -76,10 +76,9 @@
-         final paths = const LineSplitter().convert(text).map((e) {
-           try {
-             return Uri.tryParse(e)?.toFilePath() ?? '';
+@@ -71,16 +69,8 @@
+         break;
+       case "performOperation_linux":
+         // gtk notify 'exit' before 'performOperation'.
+-        final text = (call.arguments as List<dynamic>)[0] as String;
++        final paths = ((call.arguments as List<dynamic>)[0] as List).cast<String>();
+         final offset = ((call.arguments as List<dynamic>)[1] as List<dynamic>).cast<double>();
+-        final paths = const LineSplitter().convert(text).map((e) {
+-          try {
+-            return Uri.tryParse(e)?.toFilePath() ?? '';
 -          } catch (error, stacktrace) {
 -            debugPrint('failed to parse linux path: $error $stacktrace');
-+          } catch (_) {
-+            return '';
-           }
+-          }
 -          return '';
-         }).where((e) => e.isNotEmpty);
+-        }).where((e) => e.isNotEmpty);
          _notifyEvent(DropDoneEvent(
            location: Offset(offset[0], offset[1]),
+           files: paths.map((e) => XFile(e)).toList(),

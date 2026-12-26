@@ -70,7 +70,10 @@ impl Edge {
         } else {
             to.width
         };
-        let mapped = (i64::from(offset) * i64::from(span - 1) / i64::from(length - 1)) as i32;
+        // Truncating both ways slides the pointer along the seam on every
+        // round trip between displays with different pixel densities.
+        let range = i64::from(length - 1);
+        let mapped = ((i64::from(offset) * i64::from(span - 1) + range / 2) / range) as i32;
         // Land a little inwards to absorb residual movement and avoid a bounce.
         let inset = 12;
         let (x, y) = match self {
@@ -165,6 +168,39 @@ mod tests {
             let (distance, offset, span) = edge.coordinates(LOCAL, home);
             assert_eq!(distance, 12);
             assert!((offset - span / 2).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn repeated_crossings_do_not_drift_along_the_seam() {
+        let local = Rect {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 760,
+        };
+        let remote = Rect {
+            x: -640,
+            y: 0,
+            width: 640,
+            height: 480,
+        };
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            for (from, to) in [(local, remote), (remote, local)] {
+                let span = if edge.horizontal() {
+                    from.height
+                } else {
+                    from.width
+                };
+                for offset in 24..span - 24 {
+                    let start = from.clamp((from.x + offset, from.y + offset));
+                    let there = edge.crossing(from, to, start);
+                    let back = edge.home(to, from, there);
+                    let (_, returned, _) = edge.coordinates(from, back);
+                    assert!(returned.abs_diff(offset) <= 1);
+                    assert_eq!(edge.crossing(from, to, back), there);
+                }
+            }
         }
     }
 

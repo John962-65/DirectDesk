@@ -51,16 +51,24 @@ final class EdgeDrop: NSView {
     return sender.draggingSourceOperationMask.contains(.copy) ? .copy : []
   }
 
-  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+  static func localPaths(_ sender: NSDraggingInfo) -> [String]? {
     let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
     guard sender.draggingSourceOperationMask.contains(.copy),
           let urls = sender.draggingPasteboard.readObjects(
             forClasses: [NSURL.self], options: options) as? [URL],
-          !urls.isEmpty, urls.allSatisfy({ $0.isFileURL && ["", "localhost"].contains($0.host ?? "") }) else {
+          (1...128).contains(urls.count),
+          urls.allSatisfy({ $0.isFileURL && ["", "localhost"].contains($0.host ?? "") }) else {
+      return nil
+    }
+    return urls.map { $0.path }
+  }
+
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard let paths = EdgeDrop.localPaths(sender) else {
       close()
       return false
     }
-    close(urls.map { $0.path })
+    close(paths)
     return true
   }
 }
