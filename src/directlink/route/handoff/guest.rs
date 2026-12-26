@@ -226,9 +226,9 @@ impl Offer {
         let mut remote = None;
         if target.trickle {
             if let Stream::WebRTC(rtc) = &mut self.stream {
-                let (inbox, received) = trickle::channel(self.id);
+                let (inbox, mut received) = trickle::channel(self.id);
                 exchange.incoming = Some(inbox);
-                exchange.outgoing = Some(trickle::Local::new(self.id, rtc));
+                exchange.outgoing = Some(trickle::Local::new(self.id, rtc, &mut received));
                 remote = Some(received);
             }
         }
@@ -380,7 +380,7 @@ async fn respond(
     let mut stream = Stream::WebRTC(direct_stream(&offer, remote.is_some(), mapped_only).await?);
     if let Some(mut remote) = remote {
         let receiver = rtc(&mut stream)?.clone();
-        let mut local = trickle::Local::new(trial, &receiver);
+        let mut local = trickle::Local::new(trial, &receiver, &mut remote);
         reply(signal(trial, receiver.local_endpoint())?);
         // Keep ingestion pinned while sending local candidates. Adding a
         // remote candidate can yield after the inbox has already consumed it.

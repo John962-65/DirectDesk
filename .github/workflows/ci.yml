@@ -240,7 +240,9 @@ jobs:
           for mode in guest native ice ice-nat ice-nat-tun ice-blocked ice-forced paired trusted fallback forced late slow congested interrupted; do
             python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --id-mode "$mode"
           done
-          python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --id-mode ice-nat-alt --relay-delay-ms 50
+          for mode in ice-nat-alt ice-nat-dual ice-nat-v6 ice-nat-blocks ice-nat-backup ice-nat-campus ice-nat-campus-local ice-nat-campus-off; do
+            python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --id-mode "$mode" --relay-delay-ms 50
+          done
           for mode in paired trusted late; do
             python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service --id-mode "$mode"
           done

@@ -16,51 +16,166 @@ index 18324538..9e912965 100644
  arc-swap = "1"
  async-trait = "0.1"
 diff --git a/ice/src/agent/agent_gather.rs b/ice/src/agent/agent_gather.rs
-index 899908ad..3aac41fe 100644
+index 899908ad..d9ac13bd 100644
 --- a/ice/src/agent/agent_gather.rs
 +++ b/ice/src/agent/agent_gather.rs
-@@ -616,7 +616,19 @@ impl Agent {
+@@ -2,6 +2,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
+ use std::str::FromStr;
+ use std::sync::Arc;
+ 
++use tokio::sync::watch;
++
+ use util::vnet::net::*;
+ use util::Conn;
+ use waitgroup::WaitGroup;
+@@ -20,6 +22,52 @@ use crate::util::*;
+ 
+ const STUN_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
+ 
++// Sample all four local port blocks used by DirectLink's PBA tuner.
++// Only the socket we successfully bind is ever sent to a STUN server.
++// An explicit application port range always wins.
++const DIRECT_BLOCKS: [(u16, u16); 4] = [
++    (2048, 15872),
++    (16896, 32256),
++    (33280, 48640),
++    (49664, 65024),
++];
++
++// Keep a short head start for ordinary ICE. If the first configured server
++// is down, give other servers time for two retransmissions before starting
++// the four staggered checks. A network with no responder still gets fresh
++// source ports, with enough time left in the nine-second trial.
++type Responders = [Option<SocketAddr>; 2];
++
++async fn followup_servers(verified: &watch::Sender<Responders>, stagger_ms: u64) -> Responders {
++    tokio::time::sleep(Duration::from_millis(900)).await;
++    let mut rx = verified.subscribe();
++    let _ = tokio::time::timeout(
++        Duration::from_millis(1500),
++        rx.wait_for(|servers| servers[0].is_some()),
++    )
++    .await;
++    if stagger_ms != 0 {
++        tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
++    }
++    let servers = *rx.borrow();
++    servers
++}
++
++async fn bind_block(net: &Net, (low, high): (u16, u16)) -> Result<Arc<dyn Conn + Send + Sync>> {
++    use ::rand::Rng;
++    // Bounded retries also handle Windows reservations and busy local ports.
++    for _ in 0..4 {
++        let port = ::rand::thread_rng().gen_range(low..=high);
++        if let Ok(conn) = net
++            .bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
++            .await
++        {
++            return Ok(conn);
++        }
++    }
++    Err(Error::ErrPort)
++}
++
+ pub(crate) struct GatherCandidatesInternalParams {
+     pub(crate) udp_network: UDPNetwork,
+     pub(crate) candidate_types: Vec<CandidateType>,
+@@ -616,7 +664,21 @@ impl Agent {
                  continue;
              }
  
 -            for url in &urls {
-+            // Only a trickle-capable ID peer can use a late mapping. Two
-+            // small waves give restrictive NATs fresh local ports while the
-+            // authenticated relay stays active. Never guess a remote port.
-+            let retry =
-+                network_type.is_ipv4() && matches!(net.as_ref(), Net::DirectIfs(_, _, true));
-+            let extra = if retry { urls.len().min(4) } else { 0 };
-+            let immediate = urls.iter().map(|url| (url, 0));
++            // Extra sockets are useful only when a peer accepts late mappings.
++            let retry = network_type.is_ipv4()
++                && port_min == 0
++                && port_max == 0
++                && matches!(net.as_ref(), Net::DirectIfs(_, _, true));
++            let (verified, _) = watch::channel([None; 2]);
++            let immediate = urls.iter().map(|url| (url, None));
 +            let delayed = urls
 +                .iter()
-+                .take(extra)
-+                .enumerate()
-+                .map(|(i, url)| (url, if i < 2 { 2000 } else { 4400 }));
-+            for (url, delay_ms) in immediate.chain(delayed) {
++                .cycle()
++                .zip(DIRECT_BLOCKS.into_iter().zip([0, 225, 850, 1075]))
++                .take(if retry { DIRECT_BLOCKS.len() } else { 0 })
++                .map(|(url, attempt)| (url, Some(attempt)));
++            for (url, followup) in immediate.chain(delayed) {
++                let verified = verified.clone();
                  let network = network_type.to_string();
                  let is_ipv4 = network_type.is_ipv4();
                  let url = url.clone();
-@@ -627,6 +639,18 @@ impl Agent {
+@@ -627,45 +689,54 @@ impl Agent {
                  tokio::spawn(async move {
                      let _d = w;
  
+-                    let host_port = format!("{}:{}", url.host, url.port);
+-                    let server_addr = match net2.resolve_addr(is_ipv4, &host_port).await {
+-                        Ok(addr) => addr,
+-                        Err(err) => {
+-                            log::warn!(
+-                                "[{}]: failed to resolve stun host: {}: {}",
+-                                agent_internal2.get_name(),
+-                                host_port,
+-                                err
+-                            );
+-                            return Ok(());
 +                    let mut stop = agent_internal2.direct_stop.as_ref().map(|s| s.subscribe());
-+                    if let Some(stop) = &mut stop {
-+                        if *stop.borrow() {
-+                            return Ok(());
-+                        }
-+                        if delay_ms > 0 {
-+                            tokio::select! {
-+                                _ = stop.changed() => return Ok(()),
-+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
-+                            }
-+                        }
++                    if stop.as_ref().is_some_and(|s| *s.borrow()) {
++                        return Ok(());
 +                    }
-                     let host_port = format!("{}:{}", url.host, url.port);
-                     let server_addr = match net2.resolve_addr(is_ipv4, &host_port).await {
-                         Ok(addr) => addr,
-@@ -665,7 +689,16 @@ impl Agent {
++                    let [known, backup] =
++                        if let (Some((_, stagger)), Some(stop)) = (followup, &mut stop) {
++                            tokio::select! {
++                                biased;
++                                _ = stop.changed() => return Ok(()),
++                                servers = followup_servers(&verified, stagger) => servers,
++                            }
++                        } else {
++                            [None; 2]
++                        };
++                    let server_addr = if let Some(addr) = known {
++                        addr
++                    } else {
++                        let host_port = format!("{}:{}", url.host, url.port);
++                        match net2.resolve_addr(is_ipv4, &host_port).await {
++                            Ok(addr) => addr,
++                            Err(_) => return Ok(()),
                          }
+                     };
+ 
+-                    let conn: Arc<dyn Conn + Send + Sync> = match listen_udp_in_port_range(
+-                        &net2,
+-                        port_max,
+-                        port_min,
+-                        if is_ipv4 {
+-                            SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0)
++                    let conn = if let Some((range, _)) = followup {
++                        bind_block(&net2, range).await
++                    } else {
++                        let addr = if is_ipv4 {
++                            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+                         } else {
+-                            SocketAddr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0).into(), 0)
+-                        },
+-                    )
+-                    .await
+-                    {
+-                        Ok(conn) => conn,
+-                        Err(err) => {
+-                            log::warn!(
+-                                "[{}]: Failed to listen for {}: {}",
+-                                agent_internal2.get_name(),
+-                                server_addr,
+-                                err
+-                            );
+-                            return Ok(());
+-                        }
++                            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
++                        };
++                        listen_udp_in_port_range(&net2, port_max, port_min, addr).await
++                    };
++                    let Ok(conn) = conn else {
++                        return Ok(());
                      };
  
 -                    let xoraddr =
@@ -68,7 +183,7 @@ index 899908ad..3aac41fe 100644
 +                        tokio::select! {
 +                            biased;
 +                            _ = stop.changed() => return Ok(()),
-+                            result = direct_mapping(&conn, server_addr) => match result {
++                            result = direct_mapping(&conn, server_addr, backup) => match result {
 +                                Ok(address) => address,
 +                                Err(_) => return Ok(()),
 +                            }
@@ -77,7 +192,7 @@ index 899908ad..3aac41fe 100644
                          match get_xormapped_addr(&conn, server_addr, STUN_GATHER_TIMEOUT).await {
                              Ok(xoraddr) => xoraddr,
                              Err(err) => {
-@@ -678,7 +711,11 @@ impl Agent {
+@@ -678,8 +749,24 @@ impl Agent {
                                  );
                                  return Ok(());
                              }
@@ -88,13 +203,40 @@ index 899908ad..3aac41fe 100644
 +                        return Ok(());
 +                    }
  
++                    if retry && backup.is_none() {
++                        verified.send_if_modified(|servers| {
++                            if servers.contains(&Some(server_addr)) {
++                                return false;
++                            }
++                            let Some(slot) = servers.iter_mut().find(|addr| addr.is_none()) else {
++                                return false;
++                            };
++                            *slot = Some(server_addr);
++                            true
++                        });
++                    }
                      let (ip, port) = (xoraddr.ip, xoraddr.port);
  
+                     let laddr = conn.local_addr()?;
 diff --git a/ice/src/agent/agent_internal.rs b/ice/src/agent/agent_internal.rs
-index 6532f7f7..25f0d5b9 100644
+index 6532f7f7..9f92c87e 100644
 --- a/ice/src/agent/agent_internal.rs
 +++ b/ice/src/agent/agent_internal.rs
-@@ -66,6 +66,8 @@ pub struct AgentInternal {
+@@ -20,7 +20,13 @@ pub(crate) struct UfragPwd {
+     pub(crate) remote_pwd: String,
+ }
+ 
++// One new ordinary connectivity check per Ta across the entire direct
++// checklist, including trickled candidates (RFC 8445 section 14.2).
++const DIRECT_TA_MS: u64 = 50;
++
+ pub struct AgentInternal {
++    next_direct_check: AtomicU64,
++    last_direct_v6: AtomicBool,
+     // State owned by the taskLoop
+     pub(crate) on_connected_tx: Mutex<Option<mpsc::Sender<()>>>,
+     pub(crate) on_connected_rx: Mutex<Option<mpsc::Receiver<()>>>,
+@@ -66,6 +72,8 @@ pub struct AgentInternal {
      // the following variables won't be changed after init_with_defaults()
      pub(crate) insecure_skip_verify: bool,
      pub(crate) max_binding_requests: u16,
@@ -103,16 +245,42 @@ index 6532f7f7..25f0d5b9 100644
      pub(crate) host_acceptance_min_wait: Duration,
      pub(crate) srflx_acceptance_min_wait: Duration,
      pub(crate) prflx_acceptance_min_wait: Duration,
-@@ -127,6 +129,8 @@ impl AgentInternal {
+@@ -127,6 +135,10 @@ impl AgentInternal {
  
              //won't change after init_with_defaults()
              max_binding_requests: 0,
++            next_direct_check: AtomicU64::new(0),
++            last_direct_v6: AtomicBool::new(false),
 +            direct_stop: matches!(config.net.as_deref(), Some(Net::DirectIfs(..)))
 +                .then(|| tokio::sync::watch::Sender::new(false)),
              host_acceptance_min_wait: Duration::from_secs(0),
              srflx_acceptance_min_wait: Duration::from_secs(0),
              prflx_acceptance_min_wait: Duration::from_secs(0),
-@@ -338,6 +342,9 @@ impl AgentInternal {
+@@ -179,12 +191,7 @@ impl AgentInternal {
+             }
+         }
+ 
+-        log::debug!(
+-            "Started agent: isControlling? {}, remoteUfrag: {}, remotePwd: {}",
+-            is_controlling,
+-            remote_ufrag,
+-            remote_pwd
+-        );
++        log::debug!("Started ICE agent, controlling={is_controlling}");
+         self.set_remote_credentials(remote_ufrag, remote_pwd)
+             .await?;
+         self.is_controlling.store(is_controlling, Ordering::SeqCst);
+@@ -273,6 +280,9 @@ impl AgentInternal {
+                         ConnectionState::New | ConnectionState::Checking => {
+                             // While connecting, check candidates more frequently
+                             update_interval(check_interval);
++                            if ai.direct_stop.is_some() {
++                                update_interval(Duration::from_millis(DIRECT_TA_MS));
++                            }
+                         }
+                         ConnectionState::Connected | ConnectionState::Disconnected => {
+                             update_interval(keepalive_interval);
+@@ -338,6 +348,9 @@ impl AgentInternal {
          if let Some(p) = p {
              p.nominated.store(true, Ordering::SeqCst);
              self.agent_conn.selected_pair.store(Some(p));
@@ -122,36 +290,88 @@ index 6532f7f7..25f0d5b9 100644
  
              self.update_connection_state(ConnectionState::Connected)
                  .await;
-@@ -376,6 +383,10 @@ impl AgentInternal {
-                     self.get_name(),
-                 );
-             }
-+            let direct_ms = self
-+                .direct_stop
-+                .as_ref()
-+                .map(|_| self.start_time.lock().elapsed().as_millis() as u64);
-             for p in &mut *checklist {
-                 let p_state = p.state.load(Ordering::SeqCst);
-                 if p_state == CandidatePairState::Waiting as u8 {
-@@ -394,6 +405,17 @@ impl AgentInternal {
-                     p.state
-                         .store(CandidatePairState::Failed as u8, Ordering::SeqCst);
-                 } else {
-+                    if let Some(now) = direct_ms {
-+                        // New candidates wake every pair. Pace retries by time,
-+                        // not by how many adapters or STUN replies there are.
-+                        if now < p.next_direct_check_ms.load(Ordering::Relaxed) {
-+                            continue;
-+                        }
-+                        let attempt = p.binding_request_count.load(Ordering::Relaxed);
-+                        let backoff = 200u64 << attempt.min(3);
-+                        p.next_direct_check_ms
-+                            .store(now + backoff, Ordering::Relaxed);
-+                    }
-                     p.binding_request_count.fetch_add(1, Ordering::SeqCst);
-                     let local = p.local.clone();
-                     let remote = p.remote.clone();
-@@ -566,6 +588,12 @@ impl AgentInternal {
+@@ -360,7 +373,71 @@ impl AgentInternal {
+         }
+     }
+ 
++    // Only a Binding request that passed the ICE username and integrity
++    // checks can trigger a reverse check. Use the same Ta as ordinary checks.
++    pub(super) fn trigger_direct(&self, pair: &CandidatePair) {
++        if pair.state.load(Ordering::Acquire) != CandidatePairState::Succeeded as u8 {
++            pair.next_direct_check_ms.store(0, Ordering::Relaxed);
++            pair.direct_triggered.store(true, Ordering::Release);
++            self.request_connectivity_check();
++        }
++    }
++
++    // Alternate address families when both have work. Prefer authenticated
++    // triggers, then fresh and port-preserving pairs before long-shot retries.
++    async fn ping_next_direct(&self) {
++        let pair = {
++            let pairs = self.agent_conn.checklist.lock().await;
++            let now = self.start_time.lock().elapsed().as_millis() as u64;
++            if now < self.next_direct_check.load(Ordering::Relaxed) {
++                return;
++            }
++            let last_v6 = self.last_direct_v6.load(Ordering::Relaxed);
++            let Some(pair) = pairs
++                .iter()
++                .filter(|pair| {
++                    let state = pair.state.load(Ordering::Acquire);
++                    (state == CandidatePairState::Waiting as u8
++                        || state == CandidatePairState::InProgress as u8)
++                        && pair.binding_request_count.load(Ordering::Relaxed)
++                            <= self.max_binding_requests
++                        && pair.next_direct_check_ms.load(Ordering::Relaxed) <= now
++                })
++                .min_by_key(|pair| {
++                    let attempt = pair.binding_request_count.load(Ordering::Relaxed);
++                    (
++                        !pair.direct_triggered.load(Ordering::Acquire),
++                        pair.direct_v6 == last_v6,
++                        attempt.saturating_add(u16::from(pair.direct_order)),
++                        attempt,
++                        pair.next_direct_check_ms.load(Ordering::Relaxed),
++                    )
++                })
++            else {
++                return;
++            };
++            self.last_direct_v6.store(pair.direct_v6, Ordering::Relaxed);
++            pair.direct_triggered.store(false, Ordering::Relaxed);
++            let _ = pair.state.compare_exchange(
++                CandidatePairState::Waiting as u8,
++                CandidatePairState::InProgress as u8,
++                Ordering::SeqCst,
++                Ordering::Relaxed,
++            );
++            self.next_direct_check
++                .store(now + DIRECT_TA_MS, Ordering::Relaxed);
++            let attempt = pair.binding_request_count.fetch_add(1, Ordering::Relaxed);
++            pair.next_direct_check_ms
++                .store(now + (250u64 << attempt.min(3)), Ordering::Relaxed);
++            Arc::clone(pair)
++        };
++        self.ping_candidate(&pair.local, &pair.remote).await;
++    }
++
+     pub(crate) async fn ping_all_candidates(&self) {
++        if self.direct_stop.is_some() {
++            return self.ping_next_direct().await;
++        }
+         log::trace!("[{}]: pinging all candidates", self.get_name(),);
+ 
+         let mut pairs: Vec<(
+@@ -512,7 +589,7 @@ impl AgentInternal {
+         }
+     }
+ 
+-    fn request_connectivity_check(&self) {
++    pub(super) fn request_connectivity_check(&self) {
+         let _ = self.force_candidate_contact_tx.try_send(true);
+     }
+ 
+@@ -566,6 +643,12 @@ impl AgentInternal {
          let network_type = c.network_type();
          {
              let mut local_candidates = self.local_candidates.lock().await;
@@ -164,7 +384,7 @@ index 6532f7f7..25f0d5b9 100644
              if let Some(cands) = local_candidates.get(&network_type) {
                  for cand in cands {
                      if cand.equal(&**c) {
-@@ -619,6 +647,9 @@ impl AgentInternal {
+@@ -619,6 +702,9 @@ impl AgentInternal {
                  return Err(Error::ErrClosed);
              }
              done_tx.take();
@@ -174,39 +394,242 @@ index 6532f7f7..25f0d5b9 100644
          };
          self.delete_all_candidates().await;
          {
+@@ -922,7 +1008,7 @@ impl AgentInternal {
+             }
+ 
+             if remote_candidate.is_none() {
+-                let (ip, port, network_type) = (remote.ip(), remote.port(), NetworkType::Udp4);
++                let (ip, port, network_type) = (remote.ip(), remote.port(), local.network_type());
+ 
+                 let prflx_candidate_config = CandidatePeerReflexiveConfig {
+                     base_config: CandidateBaseConfig {
+diff --git a/ice/src/agent/agent_selector.rs b/ice/src/agent/agent_selector.rs
+index 72ba1c5f..da54bd2c 100644
+--- a/ice/src/agent/agent_selector.rs
++++ b/ice/src/agent/agent_selector.rs
+@@ -107,6 +107,39 @@ impl AgentInternal {
+         }
+     }
+ 
++    // Only DirectDesk's authenticated desktop creates a DirectIfs agent.
++    // Prefer a verified low RTT pair before committing to one nomination.
++    // The original priority breaks ties within a small jitter band.
++    async fn nomination_candidate(&self) -> Option<Arc<CandidatePair>> {
++        if self.direct_stop.is_none() {
++            let pair = self.agent_conn.get_best_valid_candidate_pair().await?;
++            return (self.is_nominatable(&pair.local) && self.is_nominatable(&pair.remote))
++                .then_some(pair);
++        }
++        let checklist = self.agent_conn.checklist.lock().await;
++        let best = checklist
++            .iter()
++            .filter(|p| p.state.load(Ordering::Acquire) == CandidatePairState::Succeeded as u8)
++            .min_by_key(|p| {
++                let rtt = p.direct_rtt_us.load(Ordering::Relaxed);
++                (rtt / 5000, std::cmp::Reverse(p.priority()))
++            })?;
++        let rtt = best.direct_rtt_us.load(Ordering::Relaxed);
++        // A fast LAN or WAN is ready now. For a slow host path allow
++        // STUN's 0.5 s and 1.5 s retransmissions to produce a better pair.
++        // The deadline runs from ICE start, never from the last candidate.
++        let host_pair = best.local.candidate_type() == CandidateType::Host
++            && best.remote.candidate_type() == CandidateType::Host;
++        let wait_ms = match (host_pair, rtt) {
++            (_, 0..=20_000) => 0,
++            (true, 75_001..) => 2200,
++            (true, _) => 650,
++            (false, _) => 200,
++        };
++        (self.start_time.lock().elapsed() >= Duration::from_millis(wait_ms))
++            .then(|| Arc::clone(best))
++    }
++
+     async fn nominate_pair(&self) {
+         let result = {
+             let nominated_pair = self.nominated_pair.lock().await;
+@@ -244,32 +277,12 @@ impl ControllingSelector for AgentInternal {
+             }
+         } else if nominated_pair_is_some {
+             self.nominate_pair().await;
++        } else if let Some(pair) = self.nomination_candidate().await {
++            pair.nominated.store(true, Ordering::SeqCst);
++            *self.nominated_pair.lock().await = Some(pair);
++            self.nominate_pair().await;
+         } else {
+-            let has_nominated_pair =
+-                if let Some(p) = self.agent_conn.get_best_valid_candidate_pair().await {
+-                    self.is_nominatable(&p.local) && self.is_nominatable(&p.remote)
+-                } else {
+-                    false
+-                };
+-
+-            if has_nominated_pair {
+-                if let Some(p) = self.agent_conn.get_best_valid_candidate_pair().await {
+-                    log::trace!(
+-                        "Nominatable pair found, nominating ({}, {})",
+-                        p.local,
+-                        p.remote
+-                    );
+-                    p.nominated.store(true, Ordering::SeqCst);
+-                    {
+-                        let mut nominated_pair = self.nominated_pair.lock().await;
+-                        *nominated_pair = Some(p);
+-                    }
+-                }
+-
+-                self.nominate_pair().await;
+-            } else {
+-                self.ping_all_candidates().await;
+-            }
++            self.ping_all_candidates().await;
+         }
+     }
+ 
+@@ -328,8 +341,19 @@ impl ControllingSelector for AgentInternal {
+             let selected_pair_is_none = self.agent_conn.get_selected_pair().is_none();
+ 
+             if let Some(p) = self.find_pair(local, remote).await {
++                let sample = self.direct_stop.is_some()
++                    && selected_pair_is_none
++                    && !pending_request.is_use_candidate;
++                if sample {
++                    // Message integrity, transaction and response source were checked above.
++                    let elapsed = pending_request.timestamp.elapsed().as_micros() as u64;
++                    p.direct_rtt_us.fetch_min(elapsed, Ordering::Relaxed);
++                }
+                 p.state
+                     .store(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
++                if sample {
++                    self.request_connectivity_check();
++                }
+                 log::trace!(
+                     "Found valid candidate pair: {}, p.state: {}, isUseCandidate: {}, {}",
+                     p,
+@@ -375,6 +399,11 @@ impl ControllingSelector for AgentInternal {
+                 nominated_pair_is_none,
+                 //self.agent_conn.get_selected_pair().await.is_none() //, {}
+             );
++            // Direct trials use one serialized nomination path in contact_candidates.
++            if self.direct_stop.is_some() {
++                self.trigger_direct(&p);
++                return;
++            }
+             if p.state.load(Ordering::SeqCst) == CandidatePairState::Succeeded as u8
+                 && nominated_pair_is_none
+                 && self.agent_conn.get_selected_pair().is_none()
+@@ -544,7 +573,11 @@ impl ControlledSelector for AgentInternal {
+             }
+ 
+             self.send_binding_success(m, local, remote).await;
+-            self.ping_candidate(local, remote).await;
++            if self.direct_stop.is_some() {
++                self.trigger_direct(&p);
++            } else {
++                self.ping_candidate(local, remote).await;
++            }
+         }
+     }
+ }
 diff --git a/ice/src/candidate/mod.rs b/ice/src/candidate/mod.rs
-index dbc814d6..12a4fc41 100644
+index dbc814d6..94567ce9 100644
 --- a/ice/src/candidate/mod.rs
 +++ b/ice/src/candidate/mod.rs
-@@ -232,6 +232,7 @@ pub struct CandidatePair {
+@@ -232,6 +232,11 @@ pub struct CandidatePair {
      pub remote: Arc<dyn Candidate + Send + Sync>,
      pub local: Arc<dyn Candidate + Send + Sync>,
      pub(crate) binding_request_count: AtomicU16,
 +    pub(crate) next_direct_check_ms: portable_atomic::AtomicU64,
++    pub(crate) direct_order: u8,
++    pub(crate) direct_v6: bool,
++    pub(crate) direct_triggered: AtomicBool,
++    pub(crate) direct_rtt_us: portable_atomic::AtomicU64,
      pub(crate) state: AtomicU8, // convert it to CandidatePairState,
      pub(crate) nominated: AtomicBool,
      pub(crate) nominate_on_binding_success: AtomicBool,
-@@ -245,6 +246,7 @@ impl Default for CandidatePair {
+@@ -245,6 +250,11 @@ impl Default for CandidatePair {
              local: Arc::new(CandidateBase::default()),
              state: AtomicU8::new(CandidatePairState::Waiting as u8),
              binding_request_count: AtomicU16::new(0),
 +            next_direct_check_ms: portable_atomic::AtomicU64::new(0),
++            direct_order: 0,
++            direct_v6: false,
++            direct_triggered: AtomicBool::new(false),
++            direct_rtt_us: portable_atomic::AtomicU64::new(u64::MAX),
              nominated: AtomicBool::new(false),
              nominate_on_binding_success: AtomicBool::new(false),
          }
-@@ -298,6 +300,7 @@ impl CandidatePair {
+@@ -285,6 +295,49 @@ impl PartialEq for CandidatePair {
+     }
+ }
+ 
++// Check same-network hosts and port-preserving mappings first. The
++// controlling agent still nominates only on authenticated measured RTT.
++fn direct_order(local: &dyn Candidate, remote: &dyn Candidate) -> u8 {
++    use CandidateType::*;
++    match (local.candidate_type(), remote.candidate_type()) {
++        (_, PeerReflexive) => 0,
++        (Host, Host) if local.addr().is_ipv6() => 1,
++        (Host, Host) => {
++            let same_lan = match (local.addr().ip(), remote.addr().ip()) {
++                (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
++                    a.octets()[..3] == b.octets()[..3]
++                }
++                _ => false,
++            };
++            if same_lan {
++                1
++            } else {
++                4
++            }
++        }
++        (Host, ServerReflexive)
++            if matches!(remote.addr().ip(), std::net::IpAddr::V4(ip)
++            if ip.is_private() || ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])) =>
++        {
++            2
++        }
++        (ServerReflexive, ServerReflexive) => {
++            let preserves =
++                |c: &dyn Candidate| c.related_address().is_some_and(|a| a.port == c.port());
++            if preserves(local) && preserves(remote) {
++                if matches!(remote.addr().ip(), std::net::IpAddr::V4(ip) if ip.is_private()) {
++                    1
++                } else {
++                    2
++                }
++            } else {
++                3
++            }
++        }
++        _ => 5,
++    }
++}
++
+ impl CandidatePair {
+     #[must_use]
+     pub fn new(
+@@ -293,11 +346,16 @@ impl CandidatePair {
+         controlling: bool,
+     ) -> Self {
+         Self {
++            direct_order: direct_order(local.as_ref(), remote.as_ref()),
++            direct_v6: local.addr().is_ipv6(),
++            direct_triggered: AtomicBool::new(false),
+             ice_role_controlling: AtomicBool::new(controlling),
+             remote,
              local,
              state: AtomicU8::new(CandidatePairState::Waiting as u8),
              binding_request_count: AtomicU16::new(0),
 +            next_direct_check_ms: portable_atomic::AtomicU64::new(0),
++            direct_rtt_us: portable_atomic::AtomicU64::new(u64::MAX),
              nominated: AtomicBool::new(false),
              nominate_on_binding_success: AtomicBool::new(false),
          }
 diff --git a/ice/src/util/mod.rs b/ice/src/util/mod.rs
-index 58cdfd03..a30bb620 100644
+index 58cdfd03..23c36f72 100644
 --- a/ice/src/util/mod.rs
 +++ b/ice/src/util/mod.rs
-@@ -66,6 +66,36 @@ pub async fn get_xormapped_addr(
+@@ -66,6 +66,63 @@ pub async fn get_xormapped_addr(
  
  const MAX_MESSAGE_SIZE: usize = 1280;
  
@@ -215,16 +638,36 @@ index 58cdfd03..a30bb620 100644
 +pub(crate) async fn direct_mapping(
 +    conn: &Arc<dyn Conn + Send + Sync>,
 +    server: SocketAddr,
++    backup: Option<SocketAddr>,
 +) -> Result<XorMappedAddress> {
 +    let mut request = Message::new();
 +    request.build(&[Box::new(BINDING_REQUEST), Box::new(TransactionId::new())])?;
++    let mut alternate = Message::new();
++    if backup.is_some() {
++        alternate.build(&[Box::new(BINDING_REQUEST), Box::new(TransactionId::new())])?;
++    }
 +    let mut buf = [0u8; MAX_MESSAGE_SIZE];
 +    for delay in [500, 1000, 2000] {
-+        conn.send_to(&request.raw, server).await?;
++        // A server may rate-limit additional source ports. Reuse this
++        // socket with a second verified responder only after a lost reply.
++        let first = conn.send_to(&request.raw, server).await;
++        if let Some(other) = backup.filter(|_| delay > 500 || first.is_err()) {
++            let second = conn.send_to(&alternate.raw, other).await;
++            if first.is_err() && second.is_err() {
++                return Err(Error::Other("no STUN route".into()));
++            }
++        } else {
++            first?;
++        }
 +        let until = tokio::time::Instant::now() + Duration::from_millis(delay);
 +        while let Ok(received) = tokio::time::timeout_at(until, conn.recv_from(&mut buf)).await {
 +            let (size, source) = received?;
-+            if source != server || size < 20 || buf[4..20] != request.raw[4..20] {
++            if size < 20 {
++                continue;
++            }
++            let primary = source == server && buf[4..20] == request.raw[4..20];
++            let secondary = Some(source) == backup && buf[4..20] == alternate.raw[4..20];
++            if !primary && !secondary {
 +                continue;
 +            }
 +            let mut response = Message::new();
@@ -233,8 +676,15 @@ index 58cdfd03..a30bb620 100644
 +                continue;
 +            }
 +            let mut address = XorMappedAddress::default();
-+            address.get_from(&response)?;
-+            return Ok(address);
++            if address.get_from(&response).is_ok()
++                && address.ip.is_ipv4() == server.is_ipv4()
++                && !address.ip.is_unspecified()
++                && !address.ip.is_multicast()
++                && !address.ip.is_loopback()
++                && address.port >= 1024
++            {
++                return Ok(address);
++            }
 +        }
 +    }
 +    Err(Error::Other("STUN binding timed out".into()))

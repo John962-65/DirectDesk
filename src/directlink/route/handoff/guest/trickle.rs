@@ -2,7 +2,12 @@
 //! An older endpoint still gets the original complete SDP exchange.
 use super::{session, signal, Message, ResultType, Uuid, WebRTCStream};
 use hbb_common::tokio::sync::mpsc;
-use std::{future::pending, net::IpAddr};
+use std::{
+    future::pending,
+    net::{IpAddr, SocketAddrV4},
+};
+
+mod campus;
 
 pub(super) const PREFIX: &str = "trickle:";
 const LIMIT: usize = 24;
@@ -44,36 +49,55 @@ pub(super) fn candidate(json: &str) -> Option<bool> {
 // must leave the next candidate queued and the connection attempt alive.
 pub(super) struct Local {
     id: Uuid,
-    rx: Option<mpsc::UnboundedReceiver<String>>,
+    rx: mpsc::UnboundedReceiver<String>,
     remaining: usize,
     hosts: usize,
+    hints: mpsc::Receiver<campus::Announcement>,
+    sent_hosts: Vec<SocketAddrV4>,
 }
 
 impl Local {
-    pub fn new(id: Uuid, rtc: &WebRTCStream) -> Self {
+    pub fn new(id: Uuid, rtc: &WebRTCStream, remote: &mut Remote) -> Self {
         Self {
             id,
-            rx: rtc.take_local_ice_rx(),
+            rx: rtc
+                .take_local_ice_rx()
+                .unwrap_or_else(|| mpsc::unbounded_channel().1),
             remaining: LIMIT,
             hosts: 0,
+            hints: remote.hints.take().unwrap_or_else(|| mpsc::channel(2).1),
+            sent_hosts: Vec::new(),
         }
     }
 
     pub async fn next(&mut self) -> Message {
-        if let Some(rx) = self.rx.as_mut() {
-            while self.remaining > 0 {
-                let Some(json) = rx.recv().await else { break };
-                // Reserve space for late STUN mappings on machines with many
-                // local adapters. The host list often arrives in one burst.
-                match candidate(&json) {
-                    Some(false) if self.hosts < LIMIT - 8 => self.hosts += 1,
-                    Some(true) => {}
-                    _ => continue,
+        while self.remaining > 0 {
+            let json = hbb_common::tokio::select! {
+                Some(hint) = self.hints.recv() => {
+                    if let Some(message) = hint.encode(&self.sent_hosts)
+                        .and_then(|json| signal(self.id, &json).ok()) {
+                        self.remaining -= 1;
+                        return message;
+                    }
+                    continue;
                 }
-                if let Ok(message) = signal(self.id, &json) {
-                    self.remaining -= 1;
-                    return message;
+                Some(json) = self.rx.recv() => json,
+                else => break,
+            };
+            // Reserve slots for eight STUN mappings and two router hints.
+            match candidate(&json) {
+                Some(false) if self.hosts < LIMIT - 10 => {
+                    self.hosts += 1;
+                    if let Some(host) = campus::host(&json) {
+                        self.sent_hosts.push(host);
+                    }
                 }
+                Some(true) => {}
+                _ => continue,
+            }
+            if let Ok(message) = signal(self.id, &json) {
+                self.remaining -= 1;
+                return message;
             }
         }
         pending().await
@@ -89,17 +113,25 @@ pub(super) struct Inbox {
 pub(super) struct Remote {
     rx: mpsc::Receiver<String>,
     pub mapped: bool,
+    campus: campus::Routes,
+    hints: Option<mpsc::Receiver<campus::Announcement>>,
 }
 
 pub(super) fn channel(id: Uuid) -> (Inbox, Remote) {
     let (tx, rx) = mpsc::channel(LIMIT);
+    let (sender, hints) = mpsc::channel(2);
     (
         Inbox {
             id,
             tx,
             remaining: LIMIT,
         },
-        Remote { rx, mapped: false },
+        Remote {
+            rx,
+            mapped: false,
+            campus: campus::Routes::new(sender),
+            hints: Some(hints),
+        },
     )
 }
 
@@ -122,14 +154,27 @@ impl Inbox {
 
 impl Remote {
     pub async fn add(&mut self, rtc: &WebRTCStream) -> ResultType<()> {
-        if let Some(json) = self.rx.recv().await {
-            if let Some(mapped) = candidate(&json) {
-                rtc.add_remote_ice_candidate(&json).await?;
-                self.mapped |= mapped;
+        hbb_common::tokio::select! {
+            Some(json) = self.rx.recv() => {
+                if let Some(mapped) = candidate(&json) {
+                    rtc.add_remote_ice_candidate(&json).await?;
+                    if mapped {
+                        self.mapped = true;
+                        self.campus.mapped(&json);
+                    } else if let Some(host) = campus::host(&json) {
+                        self.campus.advertised_host(host);
+                    }
+                } else {
+                    self.campus.hint(&json);
+                }
             }
-            return Ok(());
+            () = self.campus.resolve() => {}
         }
-        pending().await
+        while let Some(extra) = self.campus.next() {
+            // Supplemental hints cannot interrupt ordinary trickle ICE.
+            let _ = rtc.add_remote_ice_candidate(&extra).await;
+        }
+        Ok(())
     }
 }
 
@@ -145,11 +190,13 @@ mod tests {
         let id = Uuid::new_v4();
         let mut local = Local {
             id,
-            rx: Some(rx),
+            rx,
             remaining: LIMIT,
             hosts: 0,
+            hints: mpsc::channel(2).1,
+            sent_hosts: Vec::new(),
         };
-        for i in 0..LIMIT + 8 {
+        for i in 0..LIMIT + 10 {
             let kind = if i < LIMIT { "host" } else { "srflx" };
             let port = 40000 + i;
             tx.send(format!(
@@ -170,7 +217,7 @@ mod tests {
             assert_eq!(session(&data[..16]), Some(id));
             mappings += usize::from(candidate(std::str::from_utf8(&data[16..]).unwrap()).unwrap());
         }
-        assert_eq!(mappings, 8);
+        assert_eq!(mappings, 10);
     }
 
     #[test]

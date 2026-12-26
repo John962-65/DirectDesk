@@ -680,6 +680,27 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets(
+      'only local mapping or reachability failures show the uplink hint',
+      (tester) async {
+    Future<void> show(String status) => tester.pumpWidget(MaterialApp(
+          home: TrialMetrics(
+              {'directdesk_trial': status}, (key, value) => Text(value)),
+        ));
+    for (final state in [
+      'ice_local_mapping',
+      'ice_no_mapping',
+      'ice_unreachable'
+    ]) {
+      await show(state);
+      expect(find.text('常规 → WebRTC'), findsOneWidget);
+    }
+    for (final state in ['ice_peer_mapping', 'ice_identity', 'ice', 'slow']) {
+      await show(state);
+      expect(find.text('常规 → WebRTC'), findsNothing);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
   testWidgets('relay monitor distinguishes a slow trial from ordinary retries',
       (tester) async {
     Future<void> show(String status, String ms) => tester.pumpWidget(

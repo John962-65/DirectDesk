@@ -98,7 +98,7 @@ diff --git a/flutter/lib/desktop/pages/desktop_setting_page.dart b/flutter/lib/d
 index 77d445f..819a588 100644
 --- a/flutter/lib/desktop/pages/desktop_setting_page.dart
 +++ b/flutter/lib/desktop/pages/desktop_setting_page.dart
-@@ -953,6 +953,16 @@
+@@ -953,6 +953,25 @@
          isServer: false,
          update: (_) => setState(() {}),
        ),
@@ -112,10 +112,19 @@ index 77d445f..819a588 100644
 +            'allow-directdesk-id-uplink',
 +            isServer: false,
 +          )),
++      if (!isWeb && isDesktop && mainGetLocalBoolOptionSync(kOptionEnableWebrtc))
++        Tooltip(
++          message: '登录后只读查询路由器。双方上级私网前缀相同时，通过加密会话交换路由器地址并测试已验证的 UDP 端口。',
++          child: _OptionCheckBox(
++            context,
++            'ID 直连尝试校内或同一上级私网',
++            'enable-directdesk-id-campus',
++            isServer: false,
++          )),
        () {
          final enabled = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
          final isOptFixed = isOptionFixed(kOptionRelayFallbackDelay);
-@@ -1463,9 +1473,11 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
+@@ -1463,9 +1482,11 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
      bool enabled = !locked;
      return _Card(title: 'Security', children: [
        shareRdp(context, enabled),

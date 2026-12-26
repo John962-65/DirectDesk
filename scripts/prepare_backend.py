@@ -62,7 +62,7 @@ def prepare_webrtc():
         raise RuntimeError("Unexpected WebRTC source")
     git(source, "restore", "--source=HEAD", "--", "util/Cargo.toml", "util/src/vnet/net.rs",
         "ice/Cargo.toml", "ice/src/agent/agent_gather.rs", "ice/src/agent/agent_internal.rs",
-        "ice/src/candidate/mod.rs", "ice/src/util/mod.rs")
+        "ice/src/agent/agent_selector.rs", "ice/src/candidate/mod.rs", "ice/src/util/mod.rs")
     for patch in ("webrtc-util-udp-device.patch", "webrtc-ice-stun.patch"):
         git(source, "apply", "--whitespace=nowarn", str(ROOT / "patches" / patch))
 
@@ -73,7 +73,7 @@ def main():
     # Keep the accepted core-v0.2.0 base immutable and apply the protocol extension locally.
     core = ROOT / "build/directlink"
     checkout(ROOT / "upstream/directlink", core, "be56eb8113f421365843c9314fe7324ab55dc128")
-    core_patches = [ROOT / f"patches/directlink-core-v0.2.0-{name}.patch" for name in ("m4", "routes", "campus", "child-wait", "wake", "proxy")]
+    core_patches = [ROOT / f"patches/directlink-core-v0.2.0-{name}.patch" for name in ("m4", "routes", "campus", "child-wait", "wake", "proxy", "ice")]
     paths = sorted({line.split(" b/", 1)[1] for patch in core_patches
                     for line in patch.read_text(encoding="utf-8").splitlines()
                     if line.startswith("diff --git ")})

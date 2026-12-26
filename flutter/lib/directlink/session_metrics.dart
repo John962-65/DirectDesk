@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -87,10 +88,21 @@ class TrialMetrics extends StatelessWidget {
   Widget build(BuildContext context) {
     final trial = RouteTrial.fromEvent(event);
     if (trial == null) return const SizedBox.shrink();
+    final checkUplink = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux) &&
+        const {'ice_unreachable', 'ice_local_mapping', 'ice_no_mapping'}
+            .contains(event['directdesk_trial']);
     return Column(mainAxisSize: MainAxisSize.min, children: [
       row('当前线路', '中继'),
       row('直连检测', trial.label),
       if (trial.millis != null) row(trial.metric, '${trial.millis} ms'),
+      if (checkUplink)
+        Tooltip(
+          message: '多网卡或 VPN 可能让打洞和直连走不同出口。可在设置 → 常规 → WebRTC 检查出口网卡选项。'
+              '启用该选项可能绕过系统 TUN。',
+          child: row('多网卡排查', '常规 → WebRTC'),
+        ),
     ]);
   }
 }

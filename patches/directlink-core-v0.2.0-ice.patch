@@ -1,0 +1,97 @@
+diff --git a/crates/directlink-core/src/lib.rs b/crates/directlink-core/src/lib.rs
+--- a/crates/directlink-core/src/lib.rs
++++ b/crates/directlink-core/src/lib.rs
+@@ -6,7 +6,7 @@
+ pub mod devices;
+ pub mod diagnostics;
+ mod discovery;
+-pub use discovery::{AuthMetadata, Authorization};
++pub use discovery::{id_router_address, AuthMetadata, Authorization};
+ pub mod easytier_cli;
+ pub mod forwarder;
+ mod maintenance;
+diff --git a/crates/directlink-core/src/discovery/mod.rs b/crates/directlink-core/src/discovery/mod.rs
+--- a/crates/directlink-core/src/discovery/mod.rs
++++ b/crates/directlink-core/src/discovery/mod.rs
+@@ -4,6 +4,7 @@
+ mod beacon;
+ mod connectors;
+ mod igd;
++pub use igd::id_router_address;
+ 
+ use crate::{
+     config::{Profile, Protocol, METADATA_PORT},
+diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-core/src/discovery/igd.rs
+--- a/crates/directlink-core/src/discovery/igd.rs
++++ b/crates/directlink-core/src/discovery/igd.rs
+@@ -46,14 +46,39 @@
+     service: &'static str,
+     local: Ipv4Addr,
+ }
++/// Read the default gateway's WAN address for an authorized desktop trial.
++/// Only the gateway may answer. No mappings are inspected or changed here.
++pub fn id_router_address() -> Option<(Ipv4Addr, Ipv4Addr, Network)> {
++    let std::net::IpAddr::V4(ip) = directlink_platform::wifi::default_gateway()?.ip else {
++        return None;
++    };
++    let network = Network::read(crate::config::DEFAULT_SUBNET.parse().ok()?);
++    if !network.on_link(ip) {
++        return None;
++    }
++    let router = Gateway::find_on(&network, Some(ip)).ok()?;
++    Some((router.wan().ok()?, router.local, network))
++}
++
+ impl Gateway {
+-    fn find(network: &Network) -> Result<Self> {
++    fn wan(&self) -> Result<Ipv4Addr> {
++        let xml = self.call("GetExternalIPAddress", "")?;
++        let doc = Document::parse(&xml)?;
++        Ok(value(&doc, "NewExternalIPAddress")
++            .ok_or_else(|| anyhow!("no WAN address"))?
++            .parse()?)
++    }
++
++    fn find_on(network: &Network, expected: Option<Ipv4Addr>) -> Result<Self> {
+         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+         socket.set_multicast_ttl_v4(1)?;
+         socket.set_read_timeout(Some(Duration::from_millis(1300)))?;
+         // Bind outbound discovery to each connected LAN, including hosts with a proxy default route.
+         let socket = socket2::Socket::from(socket);
+         for (_, net) in &network.links {
++            if expected.is_some_and(|ip| !net.contains(&ip)) {
++                continue;
++            }
+             if socket.set_multicast_if_v4(&net.addr()).is_ok() {
+                 let _ = socket.send_to(
+                     SEARCH,
+@@ -67,7 +92,7 @@
+             let (n, SocketAddr::V4(peer)) = socket.recv_from(&mut buf)? else {
+                 continue;
+             };
+-            if !network.on_link(*peer.ip()) {
++            if expected.is_some_and(|ip| ip != *peer.ip()) || !network.on_link(*peer.ip()) {
+                 continue;
+             }
+             let location = std::str::from_utf8(&buf[..n]).ok().and_then(|s| {
+@@ -207,7 +232,7 @@
+         listeners: &[String],
+         profile: &crate::config::Profile,
+     ) -> Result<Self> {
+-        let gateway = Gateway::find(network)?;
++        let gateway = Gateway::find_on(network, None)?;
+         let ports = Ports::for_ip(listeners, gateway.local);
+         ensure!(
+             ports.tcp != 0 && ports.udp != 0,
+@@ -257,10 +282,7 @@
+         Ok(())
+     }
+     pub fn renew(&mut self, profile: &crate::config::Profile) -> Result<()> {
+-        let xml = self.gateway.call("GetExternalIPAddress", "")?;
+-        let wan = value(&Document::parse(&xml)?, "NewExternalIPAddress")
+-            .ok_or_else(|| anyhow!("no WAN address"))?
+-            .parse::<Ipv4Addr>()?;
++        let wan = self.gateway.wan()?;
+         ensure!(
+             super::campus_address(profile, wan),
+             "WAN outside campus network"

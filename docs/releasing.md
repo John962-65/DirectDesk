@@ -36,6 +36,18 @@ Use `--id-mode ice-nat --relay-delay-ms 400` for a full ID desktop across two po
 
 Run `--id-mode ice-nat-alt --relay-delay-ms 50` to keep a 350 ms host path available while a faster 30 ms IPv4 route opens across both NATs. The monitor must report the slow trial and its measured RTT on the relayed desktop. The next ICE attempt uses only mapped IPv4 sockets, with the same local uplink policy. The test checks relay closure, both gateway counters, fresh frames and mouse input in the original window. A failed mapping attempt restores the full candidate set. ICE retries also respect the responder's five-second offer interval.
 
+The 50 ms ICE check pacing follows RFC 8445 section 14.2 and the dual-stack test exercises the address-family interleaving described in RFC 8421. Port-block sampling and measured-RTT nomination are DirectDesk policies.
+
+Run each of the following ID modes with `--relay-delay-ms 50`. The test holds back the candidate preview until the first relayed frame is visible, then checks relay closure, two fresh video colors, mouse input and UDP counters on the expected interfaces.
+
+* `ice-nat-dual` keeps a 350 ms IPv6 route open while IPv4 STUN replies arrive late. The first trial must choose the 30 ms IPv4 mappings.
+* `ice-nat-v6` reverses the preference with a 16 ms IPv6 path and slow IPv4.
+* `ice-nat-blocks` gives each router a different port-preserving range and an unreachable first STUN URL on the controller. The only usable server drops a packet and sends invalid responses before the valid mapping.
+* `ice-nat-backup` lets the first STUN server respond until the only usable source block. A second responder must map the same bound socket to complete the trial.
+* `ice-nat-campus` disables public hairpinning and rewrites the outer ports. Two mock gateways allow read-only WAN queries. Only traffic between their private uplinks can deliver the guest desktop.
+* `ice-nat-campus-local` blocks STUN on both routers. Only previously signaled gateway-facing host ports can complete the trial.
+* `ice-nat-campus-off` disables campus trials on the controller. The relay must stay in use until the public path becomes available.
+
 The separate backend `--nat` fixture checks bidirectional guest data behind two port-restricted NATs while a simulated TUN captures unbound UDP. It drops the first STUN request, sends stale, wrong-type and wrong-source replies, and exercises both complete descriptions and a trial where only late mappings are exchanged.
 
 Run `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --outage` to measure visible recovery. The isolated three-node fixture keeps a connected TCP relay with 25 ms per hop and 35 ms one-way UDP. After login it blackholes the UDP path, changes the receiver desktop and requires fresh pixels in the same window within two seconds. It exercises pointer input over the standby route and then restores UDP. Only fixture Sidecars have automatic peer discovery suppressed.

@@ -11,10 +11,10 @@ index fe09dab5..5d0e9378 100644
  winapi = { version = "0.3.9", features = [
      "basetsd",
 diff --git a/util/src/vnet/net.rs b/util/src/vnet/net.rs
-index 7378e711..5f4d7429 100644
+index 7378e711..1e3d6dac 100644
 --- a/util/src/vnet/net.rs
 +++ b/util/src/vnet/net.rs
-@@ -391,11 +391,42 @@ pub struct NetConfig {
+@@ -391,11 +391,43 @@ pub struct NetConfig {
      pub static_ip: String,
  }
  
@@ -40,7 +40,8 @@ index 7378e711..5f4d7429 100644
 +            IP_UNICAST_IF,
 +            bytes.as_ptr(),
 +            bytes.len() as i32,
-+        ) == SOCKET_ERROR {
++        ) == SOCKET_ERROR
++        {
 +            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
 +        }
 +    }
@@ -57,7 +58,7 @@ index 7378e711..5f4d7429 100644
  }
  
  impl Net {
-@@ -467,6 +498,13 @@ impl Net {
+@@ -467,6 +499,13 @@ impl Net {
          }
      }
  
@@ -71,7 +72,7 @@ index 7378e711..5f4d7429 100644
      // Interfaces returns a list of the system's network interfaces.
      pub async fn get_interfaces(&self) -> Vec<Interface> {
          match self {
-@@ -474,7 +512,7 @@ impl Net {
+@@ -474,7 +513,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.get_interfaces().to_vec()
              }
@@ -80,7 +81,7 @@ index 7378e711..5f4d7429 100644
          }
      }
  
-@@ -485,7 +523,7 @@ impl Net {
+@@ -485,7 +524,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.get_interface(ifc_name).await
              }
@@ -89,7 +90,7 @@ index 7378e711..5f4d7429 100644
                  for ifc in ifs {
                      if ifc.name == ifc_name {
                          return Some(ifc.clone());
-@@ -500,7 +538,7 @@ impl Net {
+@@ -500,7 +539,7 @@ impl Net {
      pub fn is_virtual(&self) -> bool {
          match self {
              Net::VNet(_) => true,
@@ -98,7 +99,7 @@ index 7378e711..5f4d7429 100644
          }
      }
  
-@@ -510,7 +548,7 @@ impl Net {
+@@ -510,7 +549,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.resolve_addr(use_ipv4, address).await
              }
@@ -107,21 +108,32 @@ index 7378e711..5f4d7429 100644
          }
      }
  
-@@ -520,7 +558,21 @@ impl Net {
+@@ -520,7 +559,32 @@ impl Net {
                  let net = vnet.lock().await;
                  net.bind(addr).await
              }
 -            Net::Ifs(_) => Ok(Arc::new(UdpSocket::bind(addr).await?)),
 +            Net::Ifs(_) | Net::DirectIfs(..) => {
 +                let socket = UdpSocket::bind(addr).await?;
-+                // Only wildcard IPv4 binds are used for STUN and its peer
-+                // checks. Host candidates keep their individual interfaces.
-+                #[cfg(any(windows, target_os = "linux"))]
++                // Also pin the matching LAN socket on Linux. Policy routing
++                // can otherwise divert an address-bound campus check to TUN.
++                #[cfg(target_os = "linux")]
++                if let Net::DirectIfs(interfaces, Some(uplink), _) = self {
++                    let matching = addr.is_ipv4()
++                        && interfaces.iter().any(|iface| {
++                            iface.name() == uplink
++                                && iface
++                                    .addrs()
++                                    .iter()
++                                    .any(|network| network.addr() == addr.ip())
++                        });
++                    if addr.ip() == Ipv4Addr::UNSPECIFIED || matching {
++                        socket.bind_device(Some(uplink.as_bytes()))?;
++                    }
++                }
++                #[cfg(windows)]
 +                if let Net::DirectIfs(_, Some(uplink), _) = self {
 +                    if addr.ip() == Ipv4Addr::UNSPECIFIED {
-+                        #[cfg(target_os = "linux")]
-+                        socket.bind_device(Some(uplink.as_bytes()))?;
-+                        #[cfg(windows)]
 +                        set_ipv4_interface(&socket, *uplink)?;
 +                    }
 +                }
@@ -130,7 +142,7 @@ index 7378e711..5f4d7429 100644
          }
      }
  
-@@ -534,7 +586,7 @@ impl Net {
+@@ -534,7 +598,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.dail(use_ipv4, remote_addr).await
              }
@@ -139,7 +151,7 @@ index 7378e711..5f4d7429 100644
                  let any_ip = if use_ipv4 {
                      Ipv4Addr::new(0, 0, 0, 0).into()
                  } else {
-@@ -553,7 +605,7 @@ impl Net {
+@@ -553,7 +617,7 @@ impl Net {
      pub fn get_nic(&self) -> Result<Arc<Mutex<dyn Nic + Send + Sync>>> {
          match self {
              Net::VNet(vnet) => Ok(Arc::clone(vnet) as Arc<Mutex<dyn Nic + Send + Sync>>),
