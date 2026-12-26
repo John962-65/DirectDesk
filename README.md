@@ -82,9 +82,10 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「设置 → 常规 → We
 
 两台电脑摆在一起时，先通过设备 ID 或私网设备卡片登录远程桌面。在远控工具栏选择 **鼠标跨屏**，指定远端屏幕的位置并开启。每次会话默认关闭，每次可控制一台电脑的一块显示器。
 
-- 移到本机屏幕对应的外边缘，停留约 180 毫秒。沿相邻边移回或按 **Esc** 返回本机。四角留出 24 像素，拖动远端窗口时松开鼠标再跨回。
-- 按住 **Shift** 移到同一边缘，或选择 **鼠标跨屏 → 跨屏传文件**。在有文件传输权限的窗口打开远端目标目录，拖入文件，或在本机文件管理器中复制文件后点 **粘贴文件**。核对来源和目标目录再确认发送。一次最多 128 个普通文件。反向传输可选中远端文件，使用文件窗口的下载按钮。
-- 切换标签、断线、撤销控制权限会停止跨屏。相对鼠标模式与跨屏互斥。Windows 使用当前桌面，macOS 需要辅助功能权限。Linux 主控端的全局边缘切换需要 X11，Wayland 可用文件传输。
+- 把鼠标移到指定的本机屏幕外边缘，停留约 180 毫秒。沿相邻边移回本机。四角各留出 24 像素，拖动远端窗口时先松开鼠标再跨回。切换标签、断线、撤销控制权限会停止跨屏。
+- 开启跨屏后，可把文件拖到远控画面。文件窗口通过身份验证后，选择远端目录并点 **发送拖入的文件**，核对来源和目标后确认。待选文件列表仅保存在本机内存，限同一台设备领取一次，90 秒后过期。
+- 也可点 **鼠标跨屏 → 跨屏传文件**，把本机文件拖入远端目录，或在本机文件管理器中复制后点 **粘贴文件**。每次最多 128 个普通文件。反向传输时选中远端文件，使用下载按钮。
+- Windows、macOS 和 Linux X11 支持 **Esc** 返回与 **Shift** 加边缘打开文件传输。macOS 需要辅助功能权限。Linux Wayland 需要桌面支持并授权 InputCapture 和 EIS，仅申请鼠标权限。沿原边移回或静止 30 秒即可返回。缺少该接口时可用文件窗口传输，或登录 X11 桌面。相对鼠标模式与跨屏互斥。
 
 ### 弱网和画面流畅度
 
@@ -156,9 +157,11 @@ DirectDesk tries the private path for up to three seconds before login. If the f
 
 Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
 
-**Mouse sharing across screens.** Connect by ID or private device card and authenticate. Select **鼠标跨屏** (Mouse sharing) in the remote toolbar, choose the adjacent screen position and enable it for this session. Pause at that physical edge for 180 ms. Move back across the seam or press **Esc** to return. One remote display is active at a time. Changing tabs, disconnecting or losing input permission ends sharing. macOS requires Accessibility permission. On Linux the controlling desktop needs X11 for edge capture.
+**Mouse sharing across screens.** Authenticate by ID or a private device card. Choose **鼠标跨屏** (Mouse sharing) in the remote toolbar, select where the remote display sits and enable sharing. Pause at that physical edge for 180 ms. Move back across the seam to return. The corners have a 24 px dead zone. One remote display is active per session. Changing tabs, disconnecting or losing control permission ends sharing.
 
-**Move files between computers.** Hold **Shift** at the same edge or click **跨屏传文件** (Transfer files). Select a remote folder in the authorized file window. Drop local files there or copy them in the local file manager and click **粘贴文件** (Paste files). Review the source and destination before sending up to 128 regular files. Use the download action for the reverse direction. The file window also works on Wayland.
+**Platform controls.** Windows, macOS and Linux X11 support **Esc** to return and **Shift** at the edge to open the file window. Grant Accessibility permission on macOS. On Wayland, allow pointer capture through a desktop with InputCapture and EIS. Move back through the seam or let the pointer rest for 30 seconds. The file window also works without the portal.
+
+**Move files between computers.** With sharing enabled, drop files onto the remote view. Choose a destination in the authenticated file window, select **发送拖入的文件** (Send dropped files), review the paths and confirm. The list is kept in local memory for one use by the matching peer and expires in 90 seconds. You can also select **跨屏传文件** (Transfer files), drop files into the remote folder or copy them locally and select **粘贴文件** (Paste files). Send up to 128 regular files per operation. Use the download action for the reverse direction.
 
 **Pair and connect.** On the first device, open **设置 → 配对与网络** (Settings → Pairing and network) and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control under **设置 → 安全与访问** (Settings → Security and access) on the destination, then select its card on the controller. Home shows up to four paired devices with reachable peers first. Open **我的设备** (My devices) for the full list and contacts. Right-click a device or use its menu for SSH, the saved SSH username and wake requests. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
 

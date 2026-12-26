@@ -19,11 +19,15 @@ class ScreenChooser extends StatefulWidget {
     this.edge,
     required this.filesAllowed,
     this.unavailable,
+    this.wayland = false,
+    this.authorizing = false,
   });
 
   final ScreenEdge? edge;
   final bool filesAllowed;
   final String? unavailable;
+  final bool wayland;
+  final bool authorizing;
 
   @override
   State<ScreenChooser> createState() => _ScreenChooserState();
@@ -100,11 +104,19 @@ class _ScreenChooserState extends State<ScreenChooser> {
               const SizedBox(height: 8),
               side(ScreenEdge.bottom),
               const SizedBox(height: 16),
-              Text(
-                  '移到本机屏幕${selected.label}边缘稍停即可控制远端。沿原边移回或按 Esc 返回。最小化后依然可用。'),
+              if (widget.authorizing)
+                const Text('正在等待系统授权使用鼠标…')
+              else if (widget.wayland)
+                Text(
+                    'Wayland 需要系统授权。移到本机屏幕${selected.label}边缘稍停即可控制远端。沿原边返回，静止 30 秒后自动返回。')
+              else
+                Text(
+                    '移到本机屏幕${selected.label}边缘稍停即可控制远端。沿原边移回或按 Esc 返回。最小化后依然可用。'),
               if (widget.filesAllowed) ...[
                 const SizedBox(height: 8),
-                const Text('按住 Shift 移到该边缘打开文件传输。将文件拖到远端目录，或复制后点「粘贴文件」。'),
+                Text(widget.wayland
+                    ? '可把文件拖入远控画面，再选目录并确认。也可点「跨屏传文件」。'
+                    : '可把文件拖入远控画面，再选目录并确认。按住 Shift 移到该边缘可打开文件窗口。'),
               ],
             ] else
               Text(widget.unavailable!),

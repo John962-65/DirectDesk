@@ -10,6 +10,8 @@ mod native;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
+#[cfg(target_os = "linux")]
+mod wayland;
 
 use crate::{
     common::input::*,
@@ -31,6 +33,16 @@ use std::{
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
+    OfferFiles {
+        session: SessionID,
+        paths: Vec<String>,
+    },
+    DroppedFiles {
+        session: SessionID,
+    },
+    CheckFiles {
+        session: SessionID,
+    },
     CopiedFiles {
         session: SessionID,
     },
@@ -49,6 +61,7 @@ pub(super) enum Request {
 }
 
 struct Owner {
+    offer: Option<files::Offer>,
     session: SessionID,
     remote: Rect,
     state: Arc<Mutex<State>>,
@@ -62,6 +75,8 @@ struct State {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
+    #[cfg(target_os = "linux")]
+    Authorizing,
     Local,
     Remote,
     Files,
@@ -124,6 +139,20 @@ pub(super) fn shutdown() {
 pub(super) fn handle(request: Request) -> ResultType<String> {
     let mut result = "off";
     match request {
+        Request::OfferFiles { session, paths } => {
+            let mut owner = OWNER.lock().unwrap();
+            let o = owner
+                .as_mut()
+                .filter(|o| o.session == session && !o.thread.is_finished())
+                .ok_or_else(|| anyhow!("screen sharing ended"))?;
+            o.offer = Some(files::Offer::new(session, paths)?);
+            return Ok("true".to_owned());
+        }
+        Request::CheckFiles { session } | Request::DroppedFiles { session } => {
+            let take = matches!(request, Request::DroppedFiles { .. });
+            let mut owner = OWNER.lock().unwrap();
+            return files::offered(owner.as_mut(), session, take);
+        }
         Request::CopiedFiles { session } => return files::read(session),
         Request::Start {
             session: id,
@@ -147,22 +176,31 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
             let thread = thread::Builder::new()
                 .name("screen-edge".into())
                 .spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    if crate::platform::linux::current_is_wayland()
+                        || !crate::platform::linux::is_x11()
+                    {
+                        control.lock().unwrap().status = Status::Authorizing;
+                        ready.send("authorizing")?;
+                        return wayland::run(&control, &session, id, remote, edge);
+                    }
                     let mut pointer = native::Pointer::open()?;
-                    ready.send(())?;
+                    ready.send("local")?;
                     run(&mut pointer, &control, &session, id, remote, edge)
                 })?;
             let next = Owner {
+                offer: None,
                 session: id,
                 remote,
                 state,
                 thread,
             };
-            if started.recv_timeout(Duration::from_secs(3)).is_err() {
+            let Ok(status) = started.recv_timeout(Duration::from_secs(3)) else {
                 next.stop()?;
                 return Err(anyhow!("pointer unavailable"));
-            }
+            };
             *owner = Some(next);
-            result = "local";
+            result = status;
         }
         Request::Stop { session } => {
             let mut owner = OWNER.lock().unwrap();
@@ -174,11 +212,16 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
         }
         Request::Poll { session, remote } => {
             let mut owner = OWNER.lock().unwrap();
-            if let Some(o) = owner.as_ref().filter(|o| o.session == session) {
+            if let Some(o) = owner.as_mut().filter(|o| o.session == session) {
+                if o.offer.as_ref().is_some_and(files::Offer::expired) {
+                    o.offer = None;
+                }
                 let mut state = o.state.lock().unwrap();
                 state.last_poll = Some(Instant::now());
                 result = match state.status {
                     _ if o.thread.is_finished() || o.remote != remote => "off",
+                    #[cfg(target_os = "linux")]
+                    Status::Authorizing => "authorizing",
                     Status::Files => {
                         state.status = Status::Local;
                         "files"
@@ -198,6 +241,11 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
     Ok(serde_json::to_string(result)?)
 }
 
+fn active_session(state: &Mutex<State>, session: &FlutterSession, id: SessionID) -> bool {
+    let last = state.lock().unwrap().last_poll;
+    last.is_some_and(|poll| poll.elapsed() <= Duration::from_secs(4)) && allowed(session, id)
+}
+
 fn run(
     pointer: &mut native::Pointer,
     state: &Mutex<State>,
@@ -208,19 +256,7 @@ fn run(
 ) -> ResultType<()> {
     let mut dwell = Dwell::default();
     let mut capture: Option<Capture> = None;
-    loop {
-        {
-            let state = state.lock().unwrap();
-            if state
-                .last_poll
-                .is_none_or(|poll| poll.elapsed() > Duration::from_secs(4))
-            {
-                break;
-            }
-        }
-        if !allowed(session, id) {
-            break;
-        }
+    while active_session(state, session, id) {
         if let Some(active) = &mut capture {
             for event in pointer.events()? {
                 if active.process(event) {
@@ -247,17 +283,7 @@ fn run(
                     }
                 } else {
                     pointer.grab(local)?;
-                    let pos = edge.crossing(local, remote, sample.pos);
-                    let active = Capture {
-                        session,
-                        edge,
-                        local,
-                        remote,
-                        pos,
-                        buttons: 0,
-                    };
-                    active.send(MOUSE_TYPE_MOVE, pos);
-                    capture = Some(active);
+                    capture = Some(Capture::enter(session, edge, local, remote, sample.pos));
                     state.lock().unwrap().status = Status::Remote;
                 }
             }
@@ -280,10 +306,30 @@ struct Capture<'a> {
     local: Rect,
     remote: Rect,
     pos: Point,
-    buttons: i32,
+    buttons: HeldButtons,
 }
 
-impl Capture<'_> {
+impl<'a> Capture<'a> {
+    fn enter(
+        session: &'a FlutterSession,
+        edge: Edge,
+        local: Rect,
+        remote: Rect,
+        at: Point,
+    ) -> Self {
+        let pos = edge.crossing(local, remote, at);
+        let active = Self {
+            session,
+            edge,
+            local,
+            remote,
+            pos,
+            buttons: HeldButtons::default(),
+        };
+        active.send(MOUSE_TYPE_MOVE, pos);
+        active
+    }
+
     fn send(&self, mask: i32, (x, y): Point) {
         self.session
             .send_mouse(mask, x, y, false, false, false, false);
@@ -296,17 +342,17 @@ impl Capture<'_> {
                     self.pos.0 + dx.clamp(-131072, 131072),
                     self.pos.1 + dy.clamp(-131072, 131072),
                 );
-                if self.buttons == 0 && self.edge.returning(self.remote, next) {
+                if self.buttons.0 == 0 && self.edge.returning(self.remote, next) {
                     return true;
                 }
                 self.pos = self.remote.clamp(next);
                 self.send(MOUSE_TYPE_MOVE, self.pos);
             }
             Input::Button(button, down) => {
-                if (self.buttons & button != 0) != down {
-                    self.buttons ^= button;
-                    let kind = if down { MOUSE_TYPE_DOWN } else { MOUSE_TYPE_UP };
-                    self.send((button << 3) | kind, self.pos);
+                let kind = if down { MOUSE_TYPE_DOWN } else { MOUSE_TYPE_UP };
+                let mask = (button << 3) | kind;
+                if self.buttons.update(mask) {
+                    self.send(mask, self.pos);
                 }
             }
             Input::Scroll(x, y) => self.send(MOUSE_TYPE_WHEEL, (x, y)),
@@ -318,16 +364,74 @@ impl Capture<'_> {
 
 impl Drop for Capture<'_> {
     fn drop(&mut self) {
-        for button in [
-            MOUSE_BUTTON_LEFT,
-            MOUSE_BUTTON_RIGHT,
-            MOUSE_BUTTON_WHEEL,
-            MOUSE_BUTTON_BACK,
-            MOUSE_BUTTON_FORWARD,
-        ] {
-            if self.buttons & button != 0 {
-                self.send((button << 3) | MOUSE_TYPE_UP, self.pos);
+        for mask in self.buttons.releases() {
+            self.send(mask, self.pos);
+        }
+    }
+}
+
+// Track only buttons pressed by this session. After revocation the receiver
+// can no longer accept a final mouse-up from the sender.
+#[derive(Default)]
+pub(crate) struct HeldButtons(i32);
+
+const BUTTONS: [i32; 5] = [
+    MOUSE_BUTTON_LEFT,
+    MOUSE_BUTTON_RIGHT,
+    MOUSE_BUTTON_WHEEL,
+    MOUSE_BUTTON_BACK,
+    MOUSE_BUTTON_FORWARD,
+];
+
+impl HeldButtons {
+    pub(crate) fn update(&mut self, mask: i32) -> bool {
+        let button = mask >> 3;
+        let before = self.0;
+        if BUTTONS.contains(&button) {
+            match mask & MOUSE_TYPE_MASK {
+                MOUSE_TYPE_DOWN => self.0 |= button,
+                MOUSE_TYPE_UP => self.0 &= !button,
+                _ => {}
             }
         }
+        before != self.0
+    }
+
+    pub(crate) fn releases(&mut self) -> impl Iterator<Item = i32> {
+        let held = std::mem::take(&mut self.0);
+        BUTTONS
+            .into_iter()
+            .filter(move |button| held & button != 0)
+            .map(|button| (button << 3) | MOUSE_TYPE_UP)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_only_buttons_still_held_by_this_session_once() {
+        let mut first = HeldButtons::default();
+        let mut second = HeldButtons::default();
+        for button in BUTTONS {
+            let mask = (button << 3) | MOUSE_TYPE_DOWN;
+            assert!(first.update(mask));
+            assert!(!first.update(mask));
+        }
+        assert!(first.update((MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_UP));
+        assert!(!first.update((MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_WHEEL));
+        assert!(!first.update((3 << 3) | MOUSE_TYPE_DOWN));
+        assert!(second.update((MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_DOWN));
+        let remaining = first.releases().collect::<Vec<_>>();
+        assert_eq!(remaining.len(), 4);
+        assert!(remaining
+            .iter()
+            .all(|mask| mask & MOUSE_TYPE_MASK == MOUSE_TYPE_UP));
+        assert!(first.releases().next().is_none());
+        assert_eq!(
+            second.releases().collect::<Vec<_>>(),
+            vec![(MOUSE_BUTTON_LEFT << 3) | MOUSE_TYPE_UP]
+        );
     }
 }

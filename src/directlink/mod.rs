@@ -2,7 +2,7 @@
 mod attached;
 pub(crate) mod channel;
 mod clipboard;
-mod cross_screen;
+pub(crate) mod cross_screen;
 mod desktop;
 pub(crate) mod directory;
 pub(crate) mod listener;

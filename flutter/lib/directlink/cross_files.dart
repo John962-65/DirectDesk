@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:get/get.dart' show Obx;
+import 'package:get/get.dart' show Obx, RxInt, Worker, ever;
 import 'package:path/path.dart' as path;
 
 import '../common.dart';
@@ -27,7 +27,7 @@ Future<SelectedItems> localFiles(Iterable<String> paths,
     final name = path.basename(source);
     if (!DownloadPaths.validName(name, windows: windowsTarget) ||
         (windowsTarget &&
-            RegExp(r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
+            RegExp(r'^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(\.|$)',
                     caseSensitive: false)
                 .hasMatch(name)) ||
         name.contains(RegExp(r'[\x00-\x1f\u202a-\u202e\u2066-\u2069]')) ||
@@ -47,8 +47,16 @@ Future<SelectedItems> localFiles(Iterable<String> paths,
 }
 
 Future<void> sendCrossScreenFiles(BuildContext context, FileModel model,
-    {Iterable<String>? dropped}) async {
+    {Iterable<String>? dropped, bool claimDrop = false}) async {
+  final session = model.sessionId;
   final remote = model.remoteController;
+  Future<String> request(String action) => bind.directlinkRequest(
+          input: jsonEncode({
+        'cross_screen': {
+          'action': action,
+          'session': session.toString(),
+        }
+      }));
   final destination = remote.directoryData();
   final path = destination.directory.path;
   if (path.isEmpty || (destination.options.isWindows && path == '/')) {
@@ -56,21 +64,16 @@ Future<void> sendCrossScreenFiles(BuildContext context, FileModel model,
     return;
   }
   try {
+    if (dropped != null) await request('check_files');
     final sources = dropped ??
-        (jsonDecode(await bind.directlinkRequest(
-          input: jsonEncode({
-            'cross_screen': {
-              'action': 'copied_files',
-              'session': model.sessionId.toString(),
-            }
-          }),
-        )) as List)
+        (jsonDecode(await request(claimDrop ? 'dropped_files' : 'copied_files'))
+                as List)
             .cast<String>();
     final selected =
         await localFiles(sources, windowsTarget: destination.options.isWindows);
-    if (!context.mounted) return;
+    if (!context.mounted || model.sessionId != session) return;
     if (selected.items.isEmpty) {
-      showToast('请先在本机复制文件，或将文件拖到远端目录。');
+      showToast(claimDrop ? '文件已过期，请重新拖入。' : '请先在本机复制文件，或将文件拖到远端目录。');
       return;
     }
     final confirmed = await showDialog<bool>(
@@ -108,22 +111,75 @@ Future<void> sendCrossScreenFiles(BuildContext context, FileModel model,
       ),
     );
     if (confirmed != true || !context.mounted) return;
-    if (remote.directory.value.path != path) {
+    if (model.sessionId != session || remote.directory.value.path != path) {
       showToast('远端目录已变化，请重新确认。');
       return;
     }
     final verified = await localFiles(selected.items.map((file) => file.path),
         windowsTarget: destination.options.isWindows);
-    if (!context.mounted || remote.directory.value.path != path) return;
+    await request('check_files');
+    if (!context.mounted ||
+        model.sessionId != session ||
+        remote.directory.value.path != path) return;
     await model.localController.sendFiles(verified, destination);
   } catch (_) {
     if (context.mounted) showToast('无法发送，请检查文件和传输权限。一次最多选择 128 个普通文件。');
   }
 }
 
-class CrossScreenPaste extends StatelessWidget {
+class CrossScreenPaste extends StatefulWidget {
   const CrossScreenPaste(this.model, {super.key});
   final FileModel model;
+
+  // The application can reuse an existing file window for a second drop.
+  static final incoming = RxInt(0);
+
+  @override
+  State<CrossScreenPaste> createState() => _CrossScreenPasteState();
+}
+
+class _CrossScreenPasteState extends State<CrossScreenPaste> {
+  late final Worker _incoming;
+  late final Worker _directory;
+  int _count = 0;
+  int _check = 0;
+
+  FileModel get model => widget.model;
+
+  @override
+  void initState() {
+    super.initState();
+    _incoming = ever(CrossScreenPaste.incoming, (_) => _update());
+    _directory = ever(model.remoteController.directory, (_) => _update());
+    _update();
+  }
+
+  Future<void> _update() async {
+    final revision = ++_check;
+    if (model.remoteController.directory.value.path.isEmpty) return;
+    int count;
+    try {
+      count = jsonDecode(await bind.directlinkRequest(
+          input: jsonEncode({
+        'cross_screen': {
+          'action': 'check_files',
+          'session': model.sessionId.toString(),
+        }
+      }))) as int;
+    } catch (_) {
+      count = 0;
+    }
+    if (mounted && revision == _check && _count != count) {
+      setState(() => _count = count);
+    }
+  }
+
+  @override
+  void dispose() {
+    _incoming.dispose();
+    _directory.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => Obx(() {
@@ -131,11 +187,26 @@ class CrossScreenPaste extends StatelessWidget {
         final directory = destination.directory.path;
         final available = directory.isNotEmpty &&
             !(destination.options.isWindows && directory == '/');
-        return OutlinedButton.icon(
-          icon: const Icon(Icons.content_paste, size: 17),
-          label: Text(available ? '粘贴文件' : '等待远端目录'),
-          onPressed:
-              available ? () => sendCrossScreenFiles(context, model) : null,
-        );
+        return Column(mainAxisSize: MainAxisSize.min, children: [
+          if (_count > 0)
+            FilledButton.icon(
+              icon: const Icon(Icons.upload_file, size: 17),
+              label: Text('发送拖入的 $_count 个文件'),
+              onPressed: !available
+                  ? null
+                  : () async {
+                      setState(() => _count = 0);
+                      await sendCrossScreenFiles(context, model,
+                          claimDrop: true);
+                      if (mounted) await _update();
+                    },
+            ),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.content_paste, size: 17),
+            label: Text(available ? '粘贴文件' : '等待远端目录'),
+            onPressed:
+                available ? () => sendCrossScreenFiles(context, model) : null,
+          ),
+        ]);
       });
 }

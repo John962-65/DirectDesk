@@ -97,3 +97,114 @@ diff --git a/flutter/lib/desktop/pages/file_manager_page.dart b/flutter/lib/desk
  }
  
  class FileManagerView extends StatefulWidget {
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -425,6 +425,8 @@
+     audio_sender: Option<MediaSender>,
+     // audio by the remote peer/client
+     tx_input: std_mpsc::Sender<MessageInput>,
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    held_buttons: crate::directlink::cross_screen::HeldButtons,
+     // handle input messages
+     video_ack_required: bool,
+     server_audit_conn: String,
+@@ -676,6 +678,8 @@
+             #[cfg(not(any(target_os = "android", target_os = "ios")))]
+             show_my_cursor: false,
+             tx_input,
++            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++            held_buttons: Default::default(),
+             video_ack_required: false,
+             server_audit_conn: "".to_owned(),
+             server_audit_file: "".to_owned(),
+@@ -845,6 +849,9 @@
+                             }
+                             if &name == "keyboard" {
+                                 conn.keyboard = enabled;
++                                if !enabled {
++                                    conn.release_mouse_buttons();
++                                }
+                                 conn.send_permission(Permission::Keyboard, enabled).await;
+                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
+                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
+@@ -2507,6 +2514,14 @@
+         }
+     }
+ 
++    fn release_mouse_buttons(&mut self) {
++        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++        for mask in self.held_buttons.releases() {
++            let msg = MouseEvent { mask, ..Default::default() };
++            self.input_mouse(msg, self.inner.id(), String::new(), 0, true, false);
++        }
++    }
++
+     fn peer_keyboard_enabled(&self) -> bool {
+         self.keyboard && !self.disable_keyboard
+     }
+@@ -3409,6 +3424,8 @@
+                     }
+                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                     if self.peer_keyboard_enabled() {
++                        #[cfg(feature = "flutter")]
++                        self.held_buttons.update(me.mask);
+                         if is_left_up(&me) {
+                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
+                         } else {
+@@ -5274,6 +5291,9 @@
+         if let Ok(q) = o.disable_keyboard.enum_value() {
+             if q != BoolOption::NotSet {
+                 self.disable_keyboard = q == BoolOption::Yes;
++                if self.disable_keyboard {
++                    self.release_mouse_buttons();
++                }
+                 if let Some(s) = self.server.upgrade() {
+                     s.write().unwrap().subscribe(
+                         super::clipboard_service::NAME,
+@@ -7073,6 +7093,7 @@
+     fn drop(&mut self) {
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         self.release_pressed_modifiers();
++        self.release_mouse_buttons();
+ 
+         if let Some(s) = self.terminal_generic_service.as_ref() {
+             s.join();
+diff --git a/flutter/lib/desktop/pages/file_manager_tab_page.dart b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+--- a/flutter/lib/desktop/pages/file_manager_tab_page.dart
++++ b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+@@ -12,6 +12,7 @@
+ import 'package:get/get.dart';
+ 
+ import '../../models/platform_model.dart';
++import '../../directlink/cross_files.dart';
+ 
+ /// File Transfer for multi tabs
+ class FileManagerTabPage extends StatefulWidget {
+@@ -68,12 +69,13 @@
+ 
+     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
+       debugPrint(
+-          "[FileTransfer] call ${call.method} with args ${call.arguments} from window $fromWindowId to ${windowId()}");
++          "[FileTransfer] call ${call.method} from window $fromWindowId to ${windowId()}");
+       // for simplify, just replace connectionId
+       if (call.method == kWindowEventNewFileTransfer) {
+         final args = jsonDecode(call.arguments);
+         final id = args['id'];
+         windowOnTop(windowId());
++        CrossScreenPaste.incoming.value++;
+         tabController.add(TabInfo(
+             key: id,
+             label: id,
+diff --git a/flutter/lib/desktop/pages/desktop_home_page.dart b/flutter/lib/desktop/pages/desktop_home_page.dart
+--- a/flutter/lib/desktop/pages/desktop_home_page.dart
++++ b/flutter/lib/desktop/pages/desktop_home_page.dart
+@@ -808,7 +808,7 @@
+     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
+       if (!isChattyMethod(call.method)) {
+         debugPrint(
+-          "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
++          "[Main] call ${call.method} from window $fromWindowId");
+       }
+       if (call.method == kWindowMainWindowOnTop) {
+         windowOnTop(null);

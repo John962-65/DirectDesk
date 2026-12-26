@@ -49,11 +49,32 @@ void main() {
     await tester.tap(find.text('关闭跨屏'));
     await tester.pumpAndSettle();
     expect(result, (ScreenAction.disable, ScreenEdge.bottom));
-    await open(blocked: 'X11 required');
+    await open(blocked: 'Missing mouse permission');
     expect(find.text('开启跨屏'), findsNothing);
     await tester.tap(find.text('跨屏传文件'));
     await tester.pumpAndSettle();
     expect(result?.$1, ScreenAction.files);
+  });
+
+  testWidgets('Wayland offers pointer-only instructions and file actions',
+      (tester) async {
+    await tester.pumpWidget(const MaterialApp(
+      home: Scaffold(body: ScreenChooser(wayland: true, filesAllowed: true)),
+    ));
+    expect(find.textContaining('Wayland'), findsOneWidget);
+    expect(find.textContaining('Shift'), findsNothing);
+    expect(find.textContaining('Esc'), findsNothing);
+    expect(find.text('跨屏传文件'), findsOneWidget);
+    await tester.pumpWidget(const MaterialApp(
+      home: Scaffold(
+          body: ScreenChooser(
+              wayland: true,
+              filesAllowed: true,
+              edge: ScreenEdge.top,
+              authorizing: true)),
+    ));
+    expect(find.textContaining('等待系统授权'), findsOneWidget);
+    expect(find.text('关闭跨屏'), findsOneWidget);
   });
 
   test('a drop is an upload of local files, never a remote read', () async {
@@ -76,11 +97,24 @@ void main() {
       await expectLater(
           localFiles([bad], windowsTarget: true), throwsFormatException);
     }
+    final other = await Directory(path.join(dir.path, 'other')).create();
+    final duplicate = await File(path.join(other.path, '屏幕 1.TXT')).create();
+    await expectLater(
+        localFiles([file.path, duplicate.path], windowsTarget: true),
+        throwsFormatException);
     if (!Platform.isWindows) {
       final link = await Link('${dir.path}/link').create(file.path);
       final ads = await File('${dir.path}/a:b').create();
       final device = await File('${dir.path}/CON.txt').create();
-      for (final bad in [link.path, ads.path, device.path]) {
+      final deviceWithSpace = await File('${dir.path}/NUL .readme').create();
+      final deviceWithSuperscript = await File('${dir.path}/COM¹.txt').create();
+      for (final bad in [
+        link.path,
+        ads.path,
+        device.path,
+        deviceWithSpace.path,
+        deviceWithSuperscript.path
+      ]) {
         await expectLater(
             localFiles([bad], windowsTarget: true), throwsFormatException);
       }

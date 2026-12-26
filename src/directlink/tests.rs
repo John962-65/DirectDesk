@@ -750,6 +750,21 @@ mod isolated {
                     crate::flutter::connection_manager::cm_init();
                     Ok(Value::Null)
                 }
+                Some("fixture_mouse") => {
+                    use crate::ui_cm_interface::{get_clients_state, switch_permission};
+                    let clients: Vec<Value> = serde_json::from_str(&get_clients_state())?;
+                    let id = clients
+                        .iter()
+                        .find(|c| {
+                            c["authorized"] == true
+                                && c["disconnected"] == false
+                                && c["is_file_transfer"] == false
+                        })
+                        .and_then(|c| c["id"].as_i64())
+                        .ok_or_else(|| hbb_common::anyhow::anyhow!("no authorized desktop"))?;
+                    switch_permission(id as i32, "keyboard".into(), q["enabled"] == true);
+                    Ok(Value::Null)
+                }
                 Some("fixture_password") => {
                     Ok(json!(hbb_common::password_security::temporary_password()))
                 }

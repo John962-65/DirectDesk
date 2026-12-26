@@ -19,6 +19,7 @@ pub(in crate::directlink) struct Rect {
 }
 
 pub(super) type Point = (i32, i32);
+pub(super) const DWELL: Duration = Duration::from_millis(180);
 
 impl Rect {
     pub fn valid(self) -> bool {
@@ -117,7 +118,7 @@ impl Dwell {
             return false;
         }
         let since = *self.since.get_or_insert(now);
-        if now.duration_since(since) < Duration::from_millis(180) {
+        if now.duration_since(since) < DWELL {
             return false;
         }
         *self = Self::default();

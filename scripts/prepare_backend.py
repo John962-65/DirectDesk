@@ -117,7 +117,10 @@ def main():
     manifest = manifest.replace('uuid = { version = "1.3"', 'uuid = { version = "=1.29.3"')
     manifest = manifest.replace('ctrlc = "3.2"', 'ctrlc = { version = "3.2", features = ["termination"] }')
     linux = '[target.\'cfg(target_os = "linux")\'.dependencies]'
-    manifest = manifest.replace(linux, linux + '\nscreen-x11 = { package = "x11rb", version = "0.13" }')
+    manifest = manifest.replace(linux, linux + """
+screen-x11 = { package = "x11rb", version = "0.13" }
+ashpd = { version = "=0.9.3", default-features = false, features = ["tokio"] }
+reis = { version = "=0.4.0", features = ["tokio"] }""")
     windows = '[target.\'cfg(target_os = "windows")\'.dependencies]'
     manifest = manifest.replace(windows, windows + '\nsocket2 = "0.6"')
     manifest = manifest.replace('winapi = { version = "0.3", features = [\n', 'winapi = { version = "0.3", features = [\n    "winsock2",\n', 1)

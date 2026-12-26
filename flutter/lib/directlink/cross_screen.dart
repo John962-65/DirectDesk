@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 import '../common.dart';
 import '../models/model.dart';
 import '../models/platform_model.dart';
+import 'cross_files.dart';
 import 'screen_chooser.dart';
 
 /// Lives above the collapsible toolbar. The GUI owns one physical screen edge.
@@ -31,6 +33,9 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
   Timer? _timer;
   bool _polling = false;
   bool _showing = false;
+  bool _authorizing = false;
+  bool _dragging = false;
+  bool get _wayland => isLinux && bind.mainCurrentIsWayland();
   FFI get ffi => widget.ffi;
   late final session = ffi.sessionId;
 
@@ -44,9 +49,6 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
     }
     if (ffi.inputModel.relativeMouseMode.value) {
       return '请先关闭相对鼠标模式。';
-    }
-    if (isLinux && bind.mainCurrentIsWayland()) {
-      return '本机使用 Wayland。请登录 X11 桌面后开启屏幕边缘切换，文件传输仍然可用。';
     }
     if (ffi.ffiModel.pi.getCurDisplays().length != 1) {
       return '请先选择一块远端显示器。';
@@ -99,6 +101,36 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
     }
   }
 
+  bool get _acceptsDrop =>
+      mounted &&
+      !_showing &&
+      _edge.value != null &&
+      !_authorizing &&
+      widget.selected() &&
+      _filesAllowed &&
+      _unavailable == null;
+
+  Future<void> _offer(DropDoneDetails details) async {
+    if (_dragging) setState(() => _dragging = false);
+    if (!_acceptsDrop || details.files.isEmpty) return;
+    try {
+      final files = await localFiles(details.files.map((x) => x.path),
+          windowsTarget: ffi.ffiModel.isPeerWindows);
+      if (!_acceptsDrop) return;
+      await bind.directlinkRequest(
+          input: jsonEncode({
+        'cross_screen': {
+          'action': 'offer_files',
+          'session': session.toString(),
+          'paths': files.items.map((file) => file.path).toList(),
+        }
+      }));
+      if (_acceptsDrop) await _openFiles();
+    } catch (_) {
+      if (mounted) showToast('无法接收拖入的文件，请检查权限并选择最多 128 个普通文件。');
+    }
+  }
+
   Future<void> _openFiles() async {
     _showing = true;
     try {
@@ -118,14 +150,23 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
       if (!mounted || timer != _timer) return;
       if (state == 'off') {
         timer.cancel();
+        _timer = null;
         _edge.value = null;
+        _authorizing = false;
+      } else if (_authorizing && state != 'authorizing') {
+        _authorizing = false;
+        showToast('跨屏已开启 · ${_edge.value?.label}边缘 · 沿原边返回');
       } else if (state == 'files' && !_showing) {
         unawaited(_openFiles());
       }
     } catch (_) {
       if (mounted && timer == _timer) {
         await _stop();
-        if (mounted) showToast('跨屏已停止，请检查当前会话与系统输入权限。');
+        if (mounted) {
+          showToast(_wayland
+              ? 'Wayland 跨屏已停止。请检查系统的输入捕获授权，或切换到 X11 桌面。'
+              : '跨屏已停止，请检查当前会话与系统输入权限。');
+        }
       }
     } finally {
       _polling = false;
@@ -135,6 +176,7 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
   Future<void> _stop() async {
     _timer?.cancel();
     _timer = null;
+    _authorizing = false;
     if (mounted) _edge.value = null;
     try {
       await _call('stop');
@@ -152,6 +194,8 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
           builder: (_) => ScreenChooser(
                 edge: _edge.value,
                 filesAllowed: _filesAllowed,
+                wayland: _wayland,
+                authorizing: _authorizing,
                 unavailable: _unavailable,
               ));
       if (!mounted || choice == null) return;
@@ -162,15 +206,19 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
           await _stop();
         case ScreenAction.enable:
           if (_unavailable != null) return;
-          await _call('start', choice.$2);
+          _timer?.cancel();
+          _timer = null;
+          final status = await _call('start', choice.$2);
           if (!mounted) {
             await _stop();
             return;
           }
+          _authorizing = status == 'authorizing';
           _edge.value = choice.$2;
-          _timer?.cancel();
           _timer = Timer.periodic(const Duration(milliseconds: 300), _poll);
-          showToast('跨屏已开启 · ${choice.$2.label}边缘 · Esc 返回');
+          showToast(_authorizing
+              ? '等待系统授权使用鼠标。'
+              : '跨屏已开启 · ${choice.$2.label}边缘 · Esc 返回');
       }
     } catch (_) {
       await _stop();
@@ -191,7 +239,48 @@ class _CrossScreenHostState extends State<CrossScreenHost> {
   }
 
   @override
-  Widget build(BuildContext context) => widget.child;
+  Widget build(BuildContext context) {
+    if (!isDesktop || isWeb) return widget.child;
+    return ValueListenableBuilder<ScreenEdge?>(
+      valueListenable: _edge,
+      child: widget.child,
+      builder: (context, edge, child) {
+        final colors = Theme.of(context).colorScheme;
+        return DropTarget(
+          enable: edge != null,
+          onDragEntered: (_) {
+            if (_acceptsDrop) setState(() => _dragging = true);
+          },
+          onDragExited: (_) {
+            if (_dragging) setState(() => _dragging = false);
+          },
+          onDragDone: _offer,
+          child: Stack(fit: StackFit.expand, children: [
+            child!,
+            if (_dragging && edge != null)
+              IgnorePointer(
+                  child: Container(
+                margin: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                    color: colors.primary.withOpacity(.12),
+                    border: Border.all(width: 2, color: colors.primary),
+                    borderRadius: BorderRadius.circular(12)),
+                alignment: Alignment.center,
+                child: const Card(
+                    child: Padding(
+                  padding: EdgeInsets.all(20),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(Icons.drive_file_move_outline),
+                    SizedBox(width: 10),
+                    Text('松开后选择远端目录并确认发送'),
+                  ]),
+                )),
+              )),
+          ]),
+        );
+      },
+    );
+  }
 }
 
 class CrossScreenButton extends StatelessWidget {
@@ -204,7 +293,7 @@ class CrossScreenButton extends StatelessWidget {
     return ValueListenableBuilder<ScreenEdge?>(
       valueListenable: host._edge,
       builder: (context, edge, _) => IconButton(
-        tooltip: edge == null ? '鼠标跨屏' : '鼠标跨屏已开启 · ${edge.label}',
+        tooltip: edge == null ? '鼠标跨屏' : '鼠标跨屏 · ${edge.label}',
         constraints: const BoxConstraints.tightFor(width: 32, height: 32),
         padding: EdgeInsets.zero,
         iconSize: 19,

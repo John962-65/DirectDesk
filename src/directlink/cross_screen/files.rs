@@ -1,11 +1,71 @@
 //! Read file references only on an explicit paste in an authenticated file window.
+use super::{allowed, ConnType, Owner};
 use crate::flutter::sessions;
 use hbb_common::{
     anyhow::{anyhow, ensure},
     ResultType, SessionID,
 };
+use std::time::{Duration, Instant};
 
-pub(super) fn read(id: SessionID) -> ResultType<String> {
+// Keep paths in the originating process. Only an authenticated file window
+// for the same peer can claim a drop, once, before its short lease expires.
+pub(super) struct Offer {
+    peer: String,
+    created: Instant,
+    paths: Vec<String>,
+}
+
+impl Offer {
+    pub(super) fn new(id: SessionID, paths: Vec<String>) -> ResultType<Self> {
+        desktop_allowed(id)?;
+        let peer = sessions::get_peer_id_by_session_id(&id, ConnType::DEFAULT_CONN)
+            .ok_or_else(|| anyhow!("desktop closed"))?;
+        ensure!((1..=128).contains(&paths.len()), "invalid file count");
+        ensure!(
+            paths.iter().all(|p| std::path::Path::new(p).is_absolute()),
+            "local files required"
+        );
+        Ok(Self {
+            peer,
+            created: Instant::now(),
+            paths,
+        })
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        self.created.elapsed() >= Duration::from_secs(90)
+    }
+}
+
+fn desktop_allowed(id: SessionID) -> ResultType<()> {
+    let session =
+        sessions::get_session_by_session_id(&id).ok_or_else(|| anyhow!("desktop closed"))?;
+    ensure!(
+        allowed(&session, id) && *session.server_file_transfer_enabled.read().unwrap(),
+        "files disabled"
+    );
+    Ok(())
+}
+
+pub(super) fn offered(owner: Option<&mut Owner>, id: SessionID, take: bool) -> ResultType<String> {
+    check(id)?;
+    let peer = sessions::get_peer_id_by_session_id(&id, ConnType::FILE_TRANSFER)
+        .ok_or_else(|| anyhow!("file window closed"))?;
+    if let Some(o) = owner.filter(|o| !o.thread.is_finished()) {
+        if let Some(offer) = o.offer.as_ref().filter(|f| f.peer == peer && !f.expired()) {
+            desktop_allowed(o.session)?;
+            if !take {
+                return Ok(offer.paths.len().to_string());
+            }
+            let paths = serde_json::to_string(&offer.paths)?;
+            o.offer = None;
+            return Ok(paths);
+        }
+    }
+    Ok(if take { "[]" } else { "0" }.to_owned())
+}
+
+fn check(id: SessionID) -> ResultType<()> {
     let session =
         sessions::get_session_by_session_id(&id).ok_or_else(|| anyhow!("file window closed"))?;
     ensure!(
@@ -19,7 +79,13 @@ pub(super) fn read(id: SessionID) -> ResultType<String> {
             && session.lc.read().unwrap().peer_info.is_some(),
         "file transfer unavailable"
     );
+    Ok(())
+}
+
+pub(super) fn read(id: SessionID) -> ResultType<String> {
+    check(id)?;
     let paths = copied()?;
+    check(id)?;
     ensure!(paths.len() <= 128, "too many files");
     Ok(serde_json::to_string(&paths)?)
 }

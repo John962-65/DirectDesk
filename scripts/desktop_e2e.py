@@ -247,7 +247,59 @@ class Screen:
         )
 
 
-def check_cross_screen(screen, win, remote_display, root):
+def check_view_drops(screen, win, root):
+    """Run a GTK file drag from outside the app into the authenticated desktop."""
+    drag_source = """
+import gi
+import sys
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+
+window = Gtk.Window(title="DirectDeskDragSource")
+window.set_decorated(False)
+window.set_default_size(72, 72)
+window.move(32, 240)
+item = Gtk.EventBox()
+item.add(Gtk.Label(label="file"))
+item.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
+item.drag_source_add_uri_targets()
+item.connect("drag-data-get", lambda obj, ctx, data, info, t: data.set_uris([sys.argv[1]]))
+window.add(item)
+window.show_all()
+Gtk.main()
+"""
+    for index, length in enumerate((25073, 65539)):
+        source = root / f"拖放 {index}.bin"
+        source.write_bytes(secrets.token_bytes(length))
+        destination = Path.home() / source.name
+        assert not destination.exists()
+        run(["xdotool", "windowactivate", "--sync", win])
+        time.sleep(0.35)
+        with subprocess.Popen(["/usr/bin/python3", "-c", drag_source, source.as_uri()]) as drag:
+            try:
+                window = run(["xdotool", "search", "--sync", "--onlyvisible", "--name",
+                              "^DirectDeskDragSource$"]).decode().strip()
+                run(["xdotool", "mousemove", "--window", window, "33", "35", "sleep", "0.2", "mousedown", "1"])
+                try:
+                    for x, y in [(110, 280), (180, 310), (300, 331), (585, 450), (610, 450)]:
+                        time.sleep(0.18)
+                        run(["xdotool", "mousemove", str(x), str(y)])
+                    time.sleep(0.2)
+                finally:
+                    run(["xdotool", "mouseup", "1"])
+                screen.click("发送拖入的 1 个文件")
+                screen.see("确认发送")
+                assert not destination.exists()
+                screen.click("确认发送")
+                screen.wait("remote view drop", lambda: destination.is_file()
+                            and destination.read_bytes() == source.read_bytes(), timeout=12)
+                assert not screen.find("发送拖入的 1 个文件")
+            finally:
+                drag.terminate()
+    print("PASS repeated drag to the remote desktop, authenticated file window and matching bytes", flush=True)
+
+
+def check_cross_screen(screen, win, remote_display, root, host):
     def pointer(remote=False):
         env = dict(os.environ, DISPLAY=remote_display) if remote else os.environ
         pos = run(["xdotool", "getmouselocation", "--shell"], env=env)
@@ -307,6 +359,30 @@ def check_cross_screen(screen, win, remote_display, root):
     print("PASS repeat crossing and Escape", flush=True)
     move(1150, 450)
     time.sleep(0.2)
+    move(1199, 450)
+    screen.wait("capture before revoke", lambda: pointer() == (600, 450), timeout=5)
+    run(["xdotool", "mousedown", "1"])
+    try:
+        screen.wait("button pressed before revoke", remote_button, timeout=4)
+        host.call("fixture_mouse", enabled=False)
+        screen.wait("local pointer released on revoke", lambda: pointer()[0] > 1170, timeout=5)
+        print("PASS revoke released physical capture", flush=True)
+        screen.wait("remote button released on revoke", lambda: not remote_button(), timeout=3)
+        print("PASS revoke released held button", flush=True)
+    finally:
+        run(["xdotool", "mouseup", "1"])
+    host.call("fixture_mouse", enabled=True)
+    move(1150, 450)
+    time.sleep(0.5)
+    move(1199, 450)
+    time.sleep(0.6)
+    assert pointer() == (1199, 450), "permission restoration resumed sharing without consent"
+    print("PASS granting access again requires new opt-in", flush=True)
+    run(["xdotool", "mousemove", "--window", win, "550", "58"])
+    screen.click("鼠标跨屏")
+    screen.click("开启跨屏")
+    move(1150, 450)
+    time.sleep(0.2)
     run(["xdotool", "keydown", "Shift_L", "mousemove", "1199", "450", "sleep", "0.45", "keyup", "Shift_L"])
     screen.see("粘贴文件")
     source = root / "edge test.bin"
@@ -319,8 +395,16 @@ def check_cross_screen(screen, win, remote_display, root):
         try:
             clip.stdin.write((source.as_uri() + "\r\n").encode())
             clip.stdin.close()
-            screen.wait("file clipboard ready", lambda: source.as_uri().encode() in run(
-                ["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"]))
+
+            def copied():
+                # xclip can still be negotiating clipboard ownership.
+                result = subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
+                )
+                return result.returncode == 0 and source.as_uri().encode() in result.stdout
+
+            screen.wait("file clipboard ready", copied, timeout=8)
             screen.click("粘贴文件")
             screen.see("确认发送")
             screen.click("取消", exact=True)
@@ -331,6 +415,7 @@ def check_cross_screen(screen, win, remote_display, root):
             clip.terminate()
     screen.wait("cross-screen file content", lambda: destination.is_file() and destination.read_bytes() == source.read_bytes())
     print("PASS Shift+edge, cancel, authorized file transfer, confirmed contents", flush=True)
+    check_view_drops(screen, win, root)
     move(1150, 450)
     time.sleep(0.2)
     move(1199, 450)
@@ -851,7 +936,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 assert relay_active()
                 screen.see("中继")
                 print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
-                pointer = check_cross_screen(screen, win, remote_display, root)
+                pointer = check_cross_screen(screen, win, remote_display, root, host)
             host.exit()
             if id_mode == "guest":
                 screen.wait("pointer released on disconnect", lambda: pointer()[0] > 1170, timeout=8)
