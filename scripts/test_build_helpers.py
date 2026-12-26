@@ -30,6 +30,24 @@ class WindowsInstallState(unittest.TestCase):
             with self.subTest(fields=list(extra)), self.assertRaises(ValueError):
                 configure_id_msi.profile_text(json.dumps({**profile, **extra}))
 
+    def test_registry_order_uses_numeric_string_ids(self):
+        # The rc.6 installer reuses ID 3 after keys 589 and 593. FileCost
+        # rejects the appended row with error 2211 even if the text exports match.
+        for keys, width, order in [
+            ([589, 593, 3], 2, [2, 0, 1]),
+            ([3, 589, 593], 2, [0, 1, 2]),
+            ([255, 256, 65537, 5], 3, [3, 0, 1, 2]),
+        ]:
+            with self.subTest(width=width, keys=keys):
+                ids = b"".join(key.to_bytes(width, "little") for key in keys)
+                stream = ids + bytes((4 * width + 2) * len(keys))
+                self.assertEqual(configure_id_msi.registry_order(stream, len(keys)), order)
+
+    def test_registry_order_rejects_invalid_keys_and_layout(self):
+        for data in [b"", bytes(24), b"\x05\x00\x05\x00" + bytes(20), bytes(23)]:
+            with self.assertRaises(ValueError):
+                configure_id_msi.registry_order(data, 2)
+
     def test_install_stamp_matches_native_library(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

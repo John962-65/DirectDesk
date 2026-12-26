@@ -14,6 +14,8 @@ import uuid
 
 
 INSTALL = r"Software\DirectDesk\InstallState\DirectDesk"
+# MSI compound storage encodes the table name "Registry" two letters per code unit.
+REGISTRY_STREAM = "\u4840\u421b\u432a\u45f6\u4735"
 
 
 def profile_text(raw):
@@ -56,6 +58,38 @@ def guid():
     return "{" + str(uuid.uuid4()).upper() + "}"
 
 
+def registry_order(data, count):
+    # MSI stores columns consecutively. Registry starts with its string-ID primary
+    # key and contains five string references and one 16-bit Root per row.
+    if count <= 0 or len(data) not in (count * 12, count * 17):
+        raise ValueError("Unexpected Registry stream size")
+    width = 2 if len(data) == count * 12 else 3
+    keys = [int.from_bytes(data[i:i + width], "little") for i in range(0, count * width, width)]
+    if 0 in keys or len(set(keys)) != count:
+        raise ValueError("Invalid Registry primary keys")
+    return sorted(range(count), key=keys.__getitem__)
+
+
+def ordered_registry(msi, rows):
+    try:
+        import olefile
+    except ImportError:
+        raise SystemExit("Install python3-olefile to verify Windows Installer table order.") from None
+
+    if rows[0].split("\t") != ["Registry", "Root", "Key", "Name", "Value", "Component_"]:
+        raise ValueError("Unexpected Registry schema")
+    with olefile.OleFileIO(str(msi)) as storage:
+        data = storage.openstream(REGISTRY_STREAM).read()
+    order = registry_order(data, len(rows) - 3)
+    return rows[:3] + [rows[i + 3] for i in order]
+
+
+def import_table(msi, name, rows):
+    data = msi.parent / (name + ".idt")
+    data.write_bytes(("\r\n".join(rows) + "\r\n").encode())
+    run("msibuild", msi, "-i", data)
+
+
 def customize(source, profile, target):
     settings = profile_text(profile.read_bytes())
     if source.resolve() == target.resolve() or source.suffix.lower() != ".msi":
@@ -81,18 +115,25 @@ def customize(source, profile, target):
         work = Path(tmp)
         out = work / "configured.msi"
         shutil.copyfile(source, out)
-        for name, rows in (("Registry", registry), ("Property", properties)):
-            data = work / (name + ".idt")
-            data.write_bytes(("\r\n".join(rows) + "\r\n").encode())
-            run("msibuild", out, "-i", data)
-            if sorted(table(out, name)) != sorted(rows):
-                raise ValueError(f"Failed to verify {name} table")
+        import_table(out, "Registry", registry)
+        import_table(out, "Property", properties)
+        # libmsi can reuse a low vacant string ID for the appended record.
+        # Reimport in physical primary-key order or Windows fails FileCost with 2211.
+        actual = table(out, "Registry")
+        ordered = ordered_registry(out, actual)
+        if ordered != actual:
+            import_table(out, "Registry", ordered)
         # Installer caches packages by GUID. Never reuse the original product or package code.
         revision = guid()
         run("msibuild", out, "-s", "DirectDesk", "DirectDesk contributors", "x64;1033", revision)
         summary = run("msiinfo", "suminfo", out)
         if revision.encode() not in summary or b"x64;1033" not in summary:
             raise ValueError("Incorrect MSI summary")
+        actual = table(out, "Registry")
+        if actual != ordered_registry(out, actual) or sorted(actual) != sorted(registry):
+            raise ValueError("Invalid Registry table order or contents")
+        if sorted(table(out, "Property")) != sorted(properties):
+            raise ValueError("Failed to verify Property table")
         for name in run("msiinfo", "tables", source).decode().splitlines():
             if name not in ("_SummaryInformation", "Registry", "Property"):
                 if sorted(table(source, name)) != sorted(table(out, name)):
