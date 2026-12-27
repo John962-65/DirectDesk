@@ -5,7 +5,7 @@ use crate::common::input::*;
 use ashpd::{
     desktop::{
         remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop},
-        PersistMode, Session,
+        PersistMode, Session as PortalSession,
     },
     WindowIdentifier,
 };
@@ -15,10 +15,9 @@ use hbb_common::{
 };
 use std::{sync::Arc, time::Duration};
 
-type Grant = Session<'static, RemoteDesktop<'static>>;
-
 pub struct Pointer {
-    grant: Option<Grant>,
+    // Keep the portal type distinct from RustDesk's Session in cbindgen.
+    grant: Option<PortalSession<'static, RemoteDesktop<'static>>>,
     portal: Arc<RemoteDesktop<'static>>,
     area: Rect,
     last: Option<(i32, i32)>,
