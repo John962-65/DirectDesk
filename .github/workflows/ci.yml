@@ -1,8 +1,12 @@
-name: DirectDesk backend
+name: DirectDesk native desktop
 on:
   pull_request:
   workflow_dispatch:
     inputs:
+      mobile_bridge:
+        type: boolean
+        description: Also generate and validate the Flutter mobile bindings
+        default: false
       windows_only:
         type: boolean
         description: Use only the Windows desktop runner
@@ -58,21 +62,21 @@ jobs:
       - name: Compile the public embedded interface
         working-directory: ${{ runner.temp }}/public-core
         run: cargo build --locked -p directlink-bridge
-  bridge:
-    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
+  mobile-bridge:
+    if: github.event_name == 'workflow_dispatch' && inputs.mobile_bridge
     runs-on: ubuntu-22.04
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with: {submodules: recursive, persist-credentials: false}
-      - run: python3 scripts/prepare_backend.py
+      - run: python3 scripts/prepare_backend.py --mobile
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with: {toolchain: '1.89.0', components: rustfmt}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with: {workspaces: ".", shared-key: m2-frb-1.80.1}
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with: {channel: stable, flutter-version: '3.22.3', cache: true}
-      - name: Generate the release's native bridge with upstream's locked generator
+      - name: Generate the mobile bindings with the pinned generator
         working-directory: build/rustdesk
         run: |
           sudo apt-get -qq update
@@ -94,7 +98,6 @@ jobs:
             build/rustdesk/flutter/lib/generated_bridge*.dart
             build/rustdesk/flutter/macos/Runner/bridge_generated.h
   desktop:
-    needs: bridge
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     strategy:
       fail-fast: false
@@ -104,8 +107,8 @@ jobs:
       TRIPLET: >-
         ${{ fromJSON('{"windows-2022":"x64-windows-static","ubuntu-22.04":"x64-linux","macos-26-intel":"x64-osx","macos-15":"arm64-osx"}')[matrix.os] }}
     runs-on: ${{ matrix.os }}
-    # The Intel macOS runner needs longer for a cold release build and Rust test link.
-    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 210 || 110 }}
+    # Include time for a cold release link and the isolated Linux transport matrix.
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 210 || 145 }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with: {submodules: recursive, persist-credentials: false}
@@ -118,20 +121,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: python scripts/prepare_backend.py
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with: {name: directdesk-bridge, path: build/rustdesk}
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with: {toolchain: '1.89.0'}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with: {workspaces: ". -> build/rustdesk/target"}
-      # v2.24.0 can extract the SDK using tar.exe on Windows runners without unzip.
-      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
-        with: {channel: stable, flutter-version: '3.24.5', cache: true}
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get -qq update
-          sudo apt-get install -yqq clang cmake ninja-build nasm bubblewrap iproute2 nftables xvfb xauth gnome-keyring dbus-x11 openbox xdotool xclip x11-utils x11-xserver-utils at-spi2-core python3-pyatspi python3-pil libgl1-mesa-dri fonts-noto-cjk libclang-dev libgtk-3-dev libasound2-dev libpulse-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xtest0-dev libxdo-dev libxfixes-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev libva-dev libdrm-dev libvdpau-dev libwayland-dev wayland-protocols
+          sudo apt-get install -yqq clang cmake ninja-build nasm bubblewrap iproute2 nftables xvfb xauth gnome-keyring dbus-x11 openbox xdotool xclip x11-utils x11-xserver-utils at-spi2-core python3-pyatspi python3-pil libgl1-mesa-dri libxkbcommon-dev libegl1-mesa-dev libx11-dev fonts-noto-cjk libclang-dev libgtk-3-dev libasound2-dev libpulse-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xtest0-dev libxdo-dev libxfixes-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev libva-dev libdrm-dev libvdpau-dev libwayland-dev wayland-protocols
       - name: macOS NASM 2.16.03
         if: runner.os == 'macOS' && runner.arch == 'X64'
         run: |
@@ -142,20 +140,6 @@ jobs:
       - name: Apple Silicon assembler
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: command -v nasm || brew install nasm
-      - name: Windows Flutter engine from the locked upstream release recipe
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          curl.exe -fsSLo engine.zip https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip
-          if ((Get-FileHash engine.zip).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'Engine digest mismatch' }
-          Expand-Archive engine.zip -DestinationPath engine
-          Copy-Item engine/* "$env:FLUTTER_ROOT/bin/cache/artifacts/engine/windows-x64-release/" -Force -Recurse
-      - name: Apply upstream Flutter SDK patch
-        shell: bash
-        run: |
-          patch="$PWD/build/rustdesk/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
-          root="$(dirname "$(dirname "$(which flutter)")")"
-          git -C "$root" apply --reverse --check "$patch" 2>/dev/null || git -C "$root" apply "$patch"
       - name: Cache installed codec libraries
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         id: codecs
@@ -186,10 +170,7 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: 'false'
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
         run: python scripts/build_backend.py
-      - name: Flutter desktop interaction tests
-        working-directory: build/rustdesk/flutter
-        run: flutter test --no-pub
-      - name: Embedded backend unit tests
+      - name: Native desktop and engine unit tests
         working-directory: build/rustdesk
         env:
           VCPKG_ROOT: ${{ github.workspace }}/vcpkg
@@ -198,13 +179,12 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
         shell: bash
         run: |
+          cargo test --locked --release -p directdesk
           features=$(python ../../scripts/build_backend.py --print-features)
-          cargo test --locked --release --lib --features "$features" -- directlink:: platform::gtk_sudo:: client::video_pipeline:: server::video_qos:: flutter::linux_texture:: client::io_loop::tests::
+          cargo test --locked --release --lib --features "$features" -- directlink:: native:: platform::gtk_sudo:: client::video_pipeline:: server::video_qos:: client::io_loop::tests:: client::login_method::
           cargo test --locked --release --lib -p directlink-core -p directlink-bridge -p directlink-platform
           if [[ "$RUNNER_OS" == Linux ]]; then
             cargo test --locked --release -p scrap --features hwcodec --lib -- video_locality:: x11::capturer::changes::
-            cmake --build flutter/build/linux/x64/release --target directdesk_texture_test
-            G_DEBUG=fatal-criticals flutter/build/linux/x64/release/directdesk_texture_test
           fi
       - name: Check installed Windows sidecars and PE imports
         if: runner.os == 'Windows'
@@ -213,8 +193,8 @@ jobs:
           ./scripts/clean_windows.ps1
           python -m pip install --disable-pip-version-check pefile==2024.8.26
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $dir = "build/rustdesk/flutter/build/windows/x64/runner/Release"
-          python scripts/pe_imports.py "$dir/sidecar/easytier-core.exe" "$dir/sidecar/easytier-cli.exe" "$dir/librustdesk.dll" "$dir/rustdesk.exe"
+          $dir = "build/native"
+          python scripts/pe_imports.py "$dir/sidecar/easytier-core.exe" "$dir/sidecar/easytier-cli.exe" "$dir/DirectDesk.exe" "$dir/dylib_virtual_display.dll"
       - name: Isolated two-instance RustDesk session
         if: runner.os == 'Linux'
         working-directory: build/rustdesk
@@ -227,27 +207,27 @@ jobs:
           features=$(python3 ../../scripts/build_backend.py --print-features)
           cargo test --locked --release --lib --features "$features" --no-run --message-format=json > "$RUNNER_TEMP/directdesk-artifacts.jsonl"
           binary=$(jq -rs '[.[] | select(.reason=="compiler-artifact" and .target.name=="librustdesk" and .profile.test and .executable!=null) | .executable] | if length==1 then .[0] else error("ambiguous test binary") end' "$RUNNER_TEMP/directdesk-artifacts.jsonl")
-          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar
-          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --udp
-          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --routes --one-way-ms 35 --relay-hop-ms 25
-          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --adaptive
-          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --nat
-          python3 ../../scripts/backend_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --wake
-          python3 ../../scripts/service_e2e.py "$binary" flutter/build/linux/x64/release/bundle/sidecar --accounts
-          python3 ../../scripts/lan_screen_e2e.py flutter/build/linux/x64/release/bundle
-          python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle
-          python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --outage
-          python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service
+          python3 ../../scripts/backend_e2e.py "$binary" ../native/sidecar
+          python3 ../../scripts/backend_e2e.py "$binary" ../native/sidecar --udp
+          python3 ../../scripts/backend_e2e.py "$binary" ../native/sidecar --routes --one-way-ms 35 --relay-hop-ms 25
+          python3 ../../scripts/backend_e2e.py "$binary" ../native/sidecar --adaptive
+          python3 ../../scripts/backend_e2e.py "$binary" ../native/sidecar --nat
+          python3 ../../scripts/backend_e2e.py "$binary" ../native/sidecar --wake
+          python3 ../../scripts/service_e2e.py "$binary" ../native/sidecar --accounts
+          python3 ../../scripts/lan_screen_e2e.py ../native
+          python3 ../../scripts/desktop_e2e.py "$binary" ../native
+          python3 ../../scripts/desktop_e2e.py "$binary" ../native --outage
+          python3 ../../scripts/desktop_e2e.py "$binary" ../native --service
           for mode in guest native ice ice-nat ice-nat-tun ice-blocked ice-forced paired trusted fallback forced late slow congested interrupted; do
-            python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --id-mode "$mode"
+            python3 ../../scripts/desktop_e2e.py "$binary" ../native --id-mode "$mode"
           done
           for mode in ice-nat-alt ice-nat-dual ice-nat-v6 ice-nat-dtls ice-nat-dtls4 \
               ice-nat-sync ice-nat-blocks ice-nat-backup ice-nat-cold ice-nat-campus ice-nat-campus-local \
               ice-nat-campus-off ice-nat-uplink ice-nat-pmp ice-nat-uplink-off; do
-            python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --id-mode "$mode" --relay-delay-ms 50
+            python3 ../../scripts/desktop_e2e.py "$binary" ../native --id-mode "$mode" --relay-delay-ms 50
           done
           for mode in paired trusted late; do
-            python3 ../../scripts/desktop_e2e.py "$binary" flutter/build/linux/x64/release/bundle --service --id-mode "$mode"
+            python3 ../../scripts/desktop_e2e.py "$binary" ../native --service --id-mode "$mode"
           done
       - name: Build and reopen Debian, AppImage and headless packages
         if: inputs.release_tag != '' && runner.os == 'Linux'

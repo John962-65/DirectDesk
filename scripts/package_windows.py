@@ -87,15 +87,14 @@ def main():
     with tempfile.TemporaryDirectory(dir=DIST.parent) as temp:
         work = Path(temp)
         msi, exe = (work / (stem + suffix) for suffix in (".msi", ".exe"))
-        source = DESKTOP / "flutter/build/windows/x64/runner/Release"
+        source = DESKTOP.parent / "native"
         payload = work / "payload"
         shutil.copytree(source, payload, ignore=shutil.ignore_patterns("*.pdb", "*.ilk", "*.lib", "*.exp"))
-        (payload / "rustdesk.exe").rename(payload / "DirectDesk.exe")
         stage_licenses(payload / "licenses")
-        # A test build can regenerate version.rs after the release DLL was linked.
+        # A test build can regenerate version.rs after the release binary was linked.
         date = build_date(DESKTOP.parent / "windows-version.rs")
-        if date.encode() not in (payload / "librustdesk.dll").read_bytes():
-            raise ValueError("Build date differs from the packaged desktop library")
+        if date.encode() not in (payload / "DirectDesk.exe").read_bytes():
+            raise ValueError("Build date differs from the packaged desktop executable")
         harvest(payload, work / "files.wxs", date)
         defs = ["-arch", "x64", "-d", f"Version={product}", "-d", f"Icon={DESKTOP / 'res/icon.ico'}"]
         subprocess.run(["wix", "build", *defs, "-pdbtype", "none", PACKAGING / "windows/installer.wxs",

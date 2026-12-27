@@ -82,8 +82,7 @@ def stage(destination, key=None, *, work_dir=None, cache_dir=None):
         if cache_dir is None:
             extract(ready, pins)
         else:
-            # Flutter deletes its previous bundle during build. Verify the persistent
-            # pair first and recheck the copied bytes before installing them.
+            # Recheck both the persistent pair and the staged bytes.
             cached = cache_dir / key
             stage(cached, key)
             for name, digest in files.items():

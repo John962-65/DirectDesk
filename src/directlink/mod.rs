@@ -31,6 +31,8 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
+#[cfg(feature = "native")]
+pub(crate) use worker::shutdown as worker_shutdown;
 pub(crate) use worker::{events, request, startup};
 
 const SERVICE: &str = "rustdesk";

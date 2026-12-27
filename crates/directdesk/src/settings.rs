@@ -1,0 +1,410 @@
+use crate::{
+    backend::{list, text, Action, Backend},
+    theme,
+};
+use eframe::egui::{self, Ui};
+use engine::flutter_ffi as api;
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+pub const PERMISSIONS: [(&str, &str); 7] = [
+    ("enable-keyboard", "键盘和鼠标"),
+    ("enable-clipboard", "剪贴板"),
+    ("enable-file-transfer", "文件传输"),
+    ("enable-audio", "声音"),
+    ("enable-camera", "摄像头"),
+    ("enable-terminal", "终端"),
+    ("enable-tunnel", "TCP 隧道"),
+];
+
+pub struct Signaling {
+    pub mode: String,
+    addresses: String,
+}
+impl Default for Signaling {
+    fn default() -> Self {
+        Self {
+            mode: "lan".into(),
+            addresses: String::new(),
+        }
+    }
+}
+impl Signaling {
+    pub fn seeds(&self) -> Vec<&str> {
+        let mut seeds = Vec::new();
+        if self.mode != "lan" {
+            for address in self
+                .addresses
+                .split(|c: char| c.is_whitespace() || c == ',')
+            {
+                if !address.is_empty() && !seeds.contains(&address) {
+                    seeds.push(address);
+                }
+            }
+        }
+        seeds
+    }
+    pub fn ready(&self) -> bool {
+        self.mode == "lan" || !self.seeds().is_empty()
+    }
+    pub fn show(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (mode, title) in [
+                ("lan", "仅局域网"),
+                ("community", "社区公共打洞"),
+                ("self-hosted", "自建中继"),
+            ] {
+                ui.selectable_value(&mut self.mode, mode.into(), title);
+            }
+        });
+        theme::note(
+            ui,
+            match self.mode.as_str() {
+                "lan" => "同网段设备通过局域网发现，无需服务器。",
+                "community" => "公共节点仅用于打洞撮合。数据端到端加密，只允许直连。",
+                _ => "优先直连，直连失败时允许通过自建中继转发。",
+            },
+        );
+        if self.mode != "lan" {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.addresses)
+                    .desired_width(ui.available_width())
+                    .desired_rows(2)
+                    .hint_text("输入节点地址，每行一个"),
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Settings {
+    acceleration: Value,
+    signaling: Signaling,
+    transport: String,
+    cidrs: String,
+    confirm_restart: bool,
+    password: Zeroizing<String>,
+    repeat: Zeroizing<String>,
+    confirm_password: bool,
+    access: Value,
+    approval: Option<String>,
+    verification: Option<String>,
+}
+
+impl Settings {
+    pub fn clear_password(&mut self) {
+        self.password = Zeroizing::default();
+        self.repeat = Zeroizing::default();
+        self.confirm_password = false;
+    }
+    pub fn clear_network(&mut self) {
+        self.acceleration = Value::Null;
+        self.signaling = Signaling::default();
+        self.transport.clear();
+        self.cidrs.clear();
+        self.confirm_restart = false;
+    }
+
+    pub fn update_acceleration(&mut self, value: Value) {
+        if self.acceleration.is_null() {
+            self.signaling.mode = text(&value, "mode").into();
+            self.signaling.addresses = list(&value, "relays")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.transport = text(&value, "transport").into();
+            self.cidrs = list(&value["options"], "direct_cidrs")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        self.acceleration = value;
+    }
+
+    pub fn update_access(&mut self, options: Value) {
+        self.access = options;
+    }
+    pub fn security(&mut self, ui: &mut Ui, backend: &mut Backend) {
+        if self.access.is_null() {
+            theme::note(ui, "正在读取访问设置…");
+            return;
+        }
+        theme::card(ui, |ui| {
+            theme::label(ui, "ID 访问");
+            let approval = self
+                .approval
+                .get_or_insert_with(|| text(&self.access["approve-mode"], "value").to_owned());
+            let verification = self.verification.get_or_insert_with(|| {
+                text(&self.access["verification-method"], "value").to_owned()
+            });
+            if !["password", "click"].contains(&approval.as_str()) {
+                *approval = "both".into();
+            }
+            if !["use-temporary-password", "use-permanent-password"]
+                .contains(&verification.as_str())
+            {
+                *verification = "use-both-passwords".into();
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("连接确认");
+                for (value, title) in [
+                    ("both", "确认或密码"),
+                    ("click", "仅本机确认"),
+                    ("password", "仅密码"),
+                ] {
+                    ui.selectable_value(approval, value.into(), title);
+                }
+            });
+            if approval != "click" {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("允许密码");
+                    for (value, title) in [
+                        ("use-both-passwords", "两者均可"),
+                        ("use-temporary-password", "一次性密码"),
+                        ("use-permanent-password", "固定密码"),
+                    ] {
+                        ui.selectable_value(verification, value.into(), title);
+                    }
+                });
+            }
+            if ui
+                .add_enabled(
+                    self.access["approve-mode"]["fixed"] != true
+                        && self.access["verification-method"]["fixed"] != true
+                        && !backend.busy("options"),
+                    egui::Button::new("保存访问方式"),
+                )
+                .clicked()
+            {
+                backend.submit(
+                    "options",
+                    Action::Options(vec![
+                        ("approve-mode".into(), approval.clone()),
+                        ("verification-method".into(), verification.clone()),
+                    ]),
+                );
+            }
+            ui.separator();
+            if !self.confirm_password {
+                if ui.button("设置固定密码").clicked() {
+                    self.confirm_password = true;
+                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut *self.password)
+                            .password(true)
+                            .hint_text("输入新密码")
+                            .char_limit(128),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut *self.repeat)
+                            .password(true)
+                            .hint_text("再次输入")
+                            .char_limit(128),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.clear_password();
+                    }
+                    if theme::primary(ui, "确认设置").clicked() {
+                        if self.password.is_empty() || self.password != self.repeat {
+                            backend.error = Some("请填写两次相同的新密码");
+                        } else {
+                            backend.submit(
+                                "set_password",
+                                Action::SetPassword(std::mem::take(&mut self.password)),
+                            );
+                            self.clear_password();
+                        }
+                    }
+                });
+            }
+        });
+        theme::card(ui, |ui| {
+            theme::label(ui, "本机允许的操作");
+            ui.horizontal_wrapped(|ui| {
+                for (key, title) in PERMISSIONS {
+                    let mut enabled = self.access[key]["value"] != "N";
+                    ui.add_enabled_ui(
+                        self.access[key]["fixed"] != true && !backend.busy("options"),
+                        |ui| {
+                            if ui.checkbox(&mut enabled, title).changed() {
+                                backend.submit(
+                                    "options",
+                                    Action::Options(vec![(
+                                        key.into(),
+                                        if enabled { "Y" } else { "N" }.into(),
+                                    )]),
+                                );
+                            }
+                        },
+                    );
+                }
+            });
+        });
+    }
+
+    pub fn acceleration(&mut self, ui: &mut Ui, backend: &mut Backend, online: bool) {
+        theme::card(ui, |ui| {
+            theme::label(ui, "ID 直连");
+            for (key, title, default) in [
+                ("enable-webrtc", "WebRTC 打洞", true),
+                ("enable-directdesk-id-campus", "局域网和上级私网直连", true),
+                ("allow-directdesk-id-uplink", "直连优先使用出口网卡", false),
+            ] {
+                let value = api::main_get_local_option(key.into()).0;
+                let mut enabled = if default { value != "N" } else { value == "Y" };
+                if ui.checkbox(&mut enabled, title).changed() {
+                    api::main_set_local_option(key.into(), if enabled { "Y" } else { "N" }.into());
+                }
+            }
+            theme::note(ui,"使用出口网卡可能绕过系统 TUN。开启上级私网直连时，已认证的对端可以获得路由器的映射地址。");
+        });
+        if !online || self.acceleration.is_null() {
+            theme::note(
+                ui,
+                if online {
+                    "正在读取私网设置…"
+                } else {
+                    "加入私有网络后可管理隧道和代理协同。"
+                },
+            );
+            return;
+        }
+        let status = &self.acceleration["status"];
+        let proxy = &status["proxy"];
+        let discovery = &status["discovery"];
+        let pba = &status["pba"];
+        let options = &self.acceleration["options"];
+        let mut changes = None;
+        theme::card(ui, |ui| {
+            theme::label(ui, "Clash Verge / Mihomo");
+            ui.label(format!(
+                "控制器 {}   ·   {}   ·   TUN {}",
+                text(proxy, "controller"),
+                text(proxy, "state"),
+                match proxy["tun_enabled"].as_bool() {
+                    Some(true) => "开启",
+                    Some(false) => "关闭",
+                    None => "未知",
+                }
+            ));
+            toggle(
+                ui,
+                options,
+                "proxy_guard",
+                "自动维护直连排除规则",
+                &mut changes,
+            );
+            ui.collapsing(
+                format!("当前排除列表（{}）", list(proxy, "exclusions").len()),
+                |ui| {
+                    for address in list(proxy, "exclusions").iter().filter_map(Value::as_str) {
+                        ui.label(address);
+                    }
+                },
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut self.cidrs)
+                    .desired_width(ui.available_width())
+                    .desired_rows(2)
+                    .hint_text("自定义直连 CIDR，每行一个"),
+            );
+            if ui.button("保存直连网段").clicked() {
+                let mut next = options.clone();
+                next["direct_cidrs"] = json!(self.cidrs.split_whitespace().collect::<Vec<_>>());
+                changes = Some(next);
+            }
+        });
+        theme::card(ui, |ui| {
+            theme::label(ui, "直连加速");
+            toggle(ui, options, "bind_device", "绑定出站网卡", &mut changes);
+            toggle(ui, options, "lan", "局域网广播发现", &mut changes);
+            toggle(ui, options, "upnp", "校园网 UPnP 映射", &mut changes);
+            theme::note(
+                ui,
+                format!(
+                    "局域网 {}   ·   路由器 {}   ·   已管理连接 {}",
+                    text(discovery, "lan"),
+                    text(discovery, "gateway"),
+                    discovery["owned_connectors"]
+                ),
+            );
+            toggle(ui, options, "pba", "CGNAT PBA 端口块探测", &mut changes);
+            ui.label(text(pba, "state"));
+            for block in list(pba, "blocks") {
+                ui.label(format!(
+                    "Block {}   {}–{}   {}",
+                    block["block"],
+                    block["first"],
+                    block["last"],
+                    text(block, "mapping")
+                ));
+            }
+            if let Some(command) = pba["command"].as_str() {
+                ui.monospace(command);
+            }
+        });
+        if let Some(options) = changes {
+            backend.network("set_acceleration", json!({"options":options}));
+        }
+        theme::card(ui, |ui| {
+            theme::label(ui, "私网信令与传输");
+            self.signaling.show(ui);
+            ui.horizontal(|ui| {
+                for protocol in ["kcp", "quic", "plain"] {
+                    ui.selectable_value(
+                        &mut self.transport,
+                        protocol.to_owned(),
+                        protocol.to_uppercase(),
+                    );
+                }
+            });
+            if self.confirm_restart {
+                ui.colored_label(theme::ERROR, "应用会重启隧道并断开现有私网会话。");
+                ui.horizontal(|ui|{
+                    if ui.button("取消").clicked(){self.confirm_restart=false;}
+                    if ui.button("确认应用").clicked() {
+                        backend.network("set_signaling",json!({"mode":self.signaling.mode,"relays":self.signaling.seeds(),"transport":self.transport}));
+                        self.confirm_restart=false;
+                    }
+                });
+            } else if ui
+                .add_enabled(self.signaling.ready(), egui::Button::new("应用信令设置"))
+                .clicked()
+            {
+                self.confirm_restart = true;
+            }
+        });
+    }
+}
+
+fn toggle(ui: &mut Ui, options: &Value, key: &str, title: &str, changes: &mut Option<Value>) {
+    let mut enabled = options[key] == true;
+    if ui.checkbox(&mut enabled, title).changed() {
+        let mut next = options.clone();
+        next[key] = Value::Bool(enabled);
+        *changes = Some(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lan_drops_seeds_and_public_modes_require_an_address() {
+        let mut s = Signaling {
+            mode: "lan".into(),
+            addresses: "udp://example.test:3100, udp://example.test:3100".into(),
+        };
+        assert!(s.seeds().is_empty());
+        s.mode = "community".into();
+        assert_eq!(s.seeds(), ["udp://example.test:3100"]);
+        s.addresses.clear();
+        assert!(!s.ready());
+    }
+}

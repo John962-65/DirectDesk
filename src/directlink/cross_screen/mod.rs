@@ -65,6 +65,24 @@ pub(super) enum Request {
     },
 }
 
+/// Physical position of the drag on the active virtual desktop. Query only
+/// when the local pointer actor has armed an edge drop.
+#[cfg(feature = "native")]
+pub(crate) fn drop_position(width: i32, height: i32) -> Option<(i32, i32)> {
+    let sample = native::Pointer::open().ok()?.sample().ok()?;
+    if !sample.dragging || !sample.local.valid() {
+        return None;
+    }
+    let area = sample.local;
+    let origin = |pos: i32, start: i32, size: i32, span: i32| {
+        (pos - span / 2).clamp(start, start + (size - span).max(0))
+    };
+    Some((
+        origin(sample.pos.0, area.x, area.width, width),
+        origin(sample.pos.1, area.y, area.height, height),
+    ))
+}
+
 struct Owner {
     // A desktop can restart sharing with the same session ID. Never let a
     // confirmation from the previous activation authorize a new one.

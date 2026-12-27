@@ -130,17 +130,15 @@ FRAME_COLORS = ((204, 38, 156), (38, 200, 136))
 SAMPLE_SIZE = (80, 60)
 
 
-def password_field_point(image):
-    # RustDesk 1.5.4 excludes DialogTextField from Linux semantics. Inside this
-    # fixture's centered dialog, only the editor has a wide, filled interior.
-    pixels = image.load()
-    width, height = image.size
-    fills = {(239, 239, 242), (36, 37, 43)}  # MyTheme inputDecorationTheme, light and dark
-    for y in range(height // 3, 2 * height // 3, 4):
-        xs = [x for x in range(width // 4, 3 * width // 4, 4)
-              if pixels[x, y - 8] in fills and pixels[x, y + 8] in fills]
-        if len(xs) >= 40:  # At least 160 pixels wide across two rows 16 pixels apart.
-            return (xs[0] + xs[-1]) // 2, y
+def activate_accessibility():
+    import pyatspi
+
+    # AccessKit registers a window when an assistive client is listening.
+    for name in ("IsEnabled", "ScreenReaderEnabled"):
+        run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus",
+             "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Set",
+             "org.a11y.Status", name, "<true>"])
+    pyatspi.Registry.getDesktop(0)
 
 
 def frame_hits(colors, target):
@@ -174,7 +172,7 @@ class Screen:
                 return node
 
     def hardware_codec(self):
-        # Flutter may expose multiple monitor rows as a single accessible name.
+        # A status line can contain several measurements.
         for node in self.nodes():
             codec = re.search(r"\bH26[45]\b", node.name or "")
             if codec:
@@ -192,8 +190,8 @@ class Screen:
 
     def timeout_summary(self):
         # Only log recognized UI labels. An arbitrary accessible name can contain an invite or password.
-        labels = ("Password required", "Remember password", "Wrong password", "Logging in",
-                  "Connection error", "Home", "Cancel", "OK", "Continue",
+        labels = ("输入访问密码", "在这台设备上记住密码", "密码错误", "正在连接",
+                  "连接失败", "首页", "取消", "确定", "继续", "等待画面", "等待对方确认",
                   "远程控制", "我的设备", "连接设置", "输入对方 ID", "设置", "前往配对",
                   "我的私网设备", "安全与访问", "复制本机 ID", "最近连接",
                   "等待私网直连", "测试直连速度", "验证直连画面", "直连延迟较高",
@@ -230,6 +228,23 @@ class Screen:
         return self.wait(
             "visible control: " + text, lambda: self.find(text, exact), timeout=30
         )
+
+    def editor_text(self, label):
+        # An empty AccessKit editor can advertise its placeholder before
+        # the text interface appears. Retry against a fresh node.
+        for node in self.nodes():
+            if node.name == label:
+                try:
+                    return node.queryText().getText(0, -1)
+                except NotImplementedError:
+                    continue
+
+    def focus_editor(self, win, text):
+        node = self.see(text, exact=True)
+        x, y, w, h = node.queryComponent().getExtents(self.at.WINDOW_COORDS)
+        assert w > 0 and h > 0
+        run(["xdotool", "windowactivate", "--sync", win, "mousemove", "--window", win,
+             str(x + w // 2), str(y + h // 2), "click", "1", "sleep", "0.2"])
 
     def click(self, text, exact=False):
         node = self.see(text, exact)
@@ -280,7 +295,8 @@ def check_view_drops(screen, win, root, host, enable_sharing):
             sources.append(second)
         destinations = [Path.home() / item.name for item in sources]
         assert not any(item.exists() for item in destinations)
-        send = f"发送拖入的 {len(sources)} 个文件"
+        send = "发送拖入的文件"
+        screen.click("123456789", exact=True)
         run(["xdotool", "windowactivate", "--sync", win])
         if index == 2:
             run(["xdotool", "windowminimize", "--sync", win])
@@ -312,7 +328,7 @@ def check_view_drops(screen, win, root, host, enable_sharing):
                 finally:
                     run(["xdotool", "mouseup", "1"])
                 screen.click(send)
-                screen.see("接收设备")
+                screen.see("发送至")
                 screen.see("确认发送")
                 assert not any(item.exists() for item in destinations)
                 if index == 0:
@@ -322,7 +338,9 @@ def check_view_drops(screen, win, root, host, enable_sharing):
                     time.sleep(1)
                     host.call("fixture_mouse", enabled=True)
                     run(["xdotool", "windowactivate", "--sync", win])
+                    screen.click("123456789", exact=True)
                     enable_sharing()
+                    screen.click("123456789 · 传输文件", exact=True)
                     screen.click("确认发送")
                     rejected = destinations[0]
                     continue
@@ -330,7 +348,7 @@ def check_view_drops(screen, win, root, host, enable_sharing):
                 screen.wait("remote view drop", lambda: all(
                     dest.is_file() and dest.read_bytes() == item.read_bytes()
                     for item, dest in zip(sources, destinations)), timeout=12)
-                assert not screen.find(send)
+                screen.wait("drop consumed once", lambda: not screen.find(send), timeout=3)
                 assert source.is_file() and source.stat().st_size == length
                 if index == 2:
                     assert not target_visible()
@@ -341,7 +359,7 @@ def check_view_drops(screen, win, root, host, enable_sharing):
     print("PASS prior confirmation invalidated on revoke and re-enable, fresh drops match", flush=True)
 
 
-def check_cross_screen(screen, win, remote_display, root, host, *, direct):
+def check_cross_screen(screen, win, remote_display, root, host, *, direct, password_login):
     def pointer(remote=False):
         env = dict(os.environ, DISPLAY=remote_display) if remote else os.environ
         pos = run(["xdotool", "getmouselocation", "--shell"], env=env)
@@ -434,8 +452,11 @@ def check_cross_screen(screen, win, remote_display, root, host, *, direct):
     move(1150, 450)
     time.sleep(0.2)
     run(["xdotool", "keydown", "Shift_L", "mousemove", "1199", "450", "sleep", "0.45", "keyup", "Shift_L"])
+    screen.wait("authorized file session or its challenge", lambda: screen.find("输入访问密码") or screen.find("粘贴文件"))
+    if screen.find("输入访问密码"):
+        password_login()
     screen.see("粘贴文件")
-    screen.see("sender-home")
+    screen.see("/tmp/session")
     assert not screen.find("No active console user logged on")
     source = root / "edge test.bin"
     source.write_bytes(secrets.token_bytes(131079))
@@ -468,6 +489,7 @@ def check_cross_screen(screen, win, remote_display, root, host, *, direct):
     screen.wait("cross-screen file content", lambda: destination.is_file() and destination.read_bytes() == source.read_bytes())
     print("PASS Shift+edge, cancel, authorized file transfer, confirmed contents", flush=True)
     check_view_drops(screen, win, root, host, enable_sharing)
+    screen.click("123456789", exact=True)
     move(1150, 450)
     time.sleep(0.2)
     move(1199, 450)
@@ -628,9 +650,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         # Exercise the installed Linux agent's LAN listener policy in a private mount.
         app = Path("/usr/local/directdesk") if managed else root / "bundle"
         app.mkdir()
-        shutil.copy2(bundle / "rustdesk", app / "rustdesk")
-        for part in ["lib", "data"]:
-            (app / part).symlink_to(bundle / part)
+        shutil.copy2(bundle / "directdesk", app / "directdesk")
         (app / "sidecar").mkdir()
         cli = app / "sidecar/easytier-cli"
         if id_mode == "fallback":
@@ -724,21 +744,18 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             local_home.mkdir()
             (local_home / "Downloads").mkdir()
             env["HOME"] = str(local_home)
-        # Register the assistive client before the Flutter engine creates its semantics tree.
-        import pyatspi
-
-        pyatspi.Registry.getDesktop(0)
+        activate_accessibility()
         if managed:
             stale = client_config / "directdesk" / "DirectDesk2.toml"
             stale.parent.mkdir(exist_ok=True)
             if not id_mode:
                 stale.write_text('[options]\ndirect-server = "Y"\ndirect-access-port = "21118"\n')
-            service = background(stack, [app / "rustdesk", "--service"], env)
+            service = background(stack, [app / "directdesk", "--service"], env)
             wait("protected service listener", lambda: Path("/tmp/DirectDesk-service/ipc_service").is_socket())
             # The sandbox has no logind seat to launch the display agent.
-            agent = background(stack, [app / "rustdesk", "--server"], env)
+            agent = background(stack, [app / "directdesk", "--server"], env)
             wait("display agent IPC", lambda: Path("/tmp/DirectDesk-0/ipc").is_socket())
-        client = background(stack, [*client_ns, app / "rustdesk"], env)
+        client = background(stack, [*client_ns, app / "directdesk"], env)
         screen = Screen(client)
 
         def windows():
@@ -760,31 +777,24 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         run(
             ["xdotool", "windowsize", win, "1100", "800", "windowmove", win, "10", "10"]
         )
-        screen.see("前往配对")
+        screen.see("远程控制")
         check_activation_bus(client)
         screen.see("输入对方 ID")
         assert sum("输入对方 ID" in (node.name or "") for node in screen.nodes()) == 1
         assert screen.find("DirectLink", exact=True) is None
-        assert screen.find("代理与加速") is None
+        assert screen.find("代理与加速") is not None
         assert not any("directlink-" in (node.name or "").lower() for node in screen.nodes())
         print("PASS single home, one ID field and no internal targets", flush=True)
         if not managed:
-            # SelectableText exposes the number through AT-SPI Text, not its name.
-            def displays_fixture_id():
-                return any(node.getRoleName() == "text" and
-                           node.queryText().getText(0, -1) == "321 654 987"
-                           for node in screen.nodes())
-
-            screen.wait("local device ID displayed", displays_fixture_id, timeout=15)
-            screen.click("复制本机 ID")
+            screen.see("321654987", exact=True)
+            screen.click("复制 ID")
             assert run(["xclip", "-selection", "clipboard", "-o"]).strip() == b"321654987"
             run(["xdotool", "windowactivate", "--sync", win])
-            screen.click("输入对方 ID")
+            screen.focus_editor(win, "输入对方 ID")
             run(["xdotool", "key", "--clearmodifiers", "ctrl+v"])
 
             def id_pasted():
-                field = screen.find("输入对方 ID")
-                return field and field.queryText().getText(0, -1) == "321654987"
+                return screen.editor_text("输入对方 ID") == "321654987"
 
             screen.wait("ID pasted", id_pasted, timeout=10)
             run(["xdotool", "key", "--clearmodifiers", "Return"])
@@ -803,26 +813,27 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         def connect_id():
             if id_mode in ("forced", "ice-forced"):
                 assert 'force-always-relay = "Y"' in (peers / "123456789.toml").read_text()
-            screen.click("输入对方 ID")
+            screen.focus_editor(win, "输入对方 ID")
             run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
             run(["xdotool", "type", "--clearmodifiers", "--delay", "35", "123 456 789"])
+            # AT-SPI can retain a placeholder-only text interface after switching
+            # pages. Select and copy just the synthetic ID to verify real input.
+            run(["xdotool", "key", "--clearmodifiers", "ctrl+a", "ctrl+c"])
             screen.wait("synthetic device ID entered", lambda:
-                        screen.find("输入对方 ID").queryText().getText(0, -1) == "123 456 789", timeout=8)
+                        run(["xclip", "-selection", "clipboard", "-o"]).strip() == b"123 456 789",
+                        timeout=8)
             run(["xdotool", "key", "--clearmodifiers", "Return"])
 
         def password_login():
-            screen.see("Password")
-            screen.see("Remember password", exact=True)
-            run(["xdotool", "windowactivate", "--sync", win])
-            x, y = screen.wait("painted password editor", lambda: password_field_point(screen.screenshot()), timeout=20)
-            run(["xdotool", "mousemove", str(x), str(y), "click", "1"])
-            # Wait for the animated dialog to take focus even on a busy
-            # software-rendering runner. The password only crosses stdin.
+            screen.see("输入访问密码")
+            screen.see("在这台设备上记住密码", exact=True)
+            screen.focus_editor(win, "访问密码输入框")
             run(["xdotool", "sleep", "0.25", "key", "--clearmodifiers", "ctrl+a"])
             run(["xdotool", "type", "--clearmodifiers", "--delay", "80", "--file", "-"],
                 input=display.call("fixture_password").encode())
             run(["xdotool", "sleep", "0.2", "key", "--clearmodifiers", "Return"])
-            screen.wait("password dialog closed", lambda: screen.find("Remember password", exact=True) is None, timeout=30)
+            screen.wait("password dialog closed", lambda: screen.find("在这台设备上记住密码", exact=True) is None, timeout=30)
+            print("PASS password prompt and submission",flush=True)
 
         def check_pointer(measure=None):
             # Only the fixture displays are visible in this network/mount namespace.
@@ -874,15 +885,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         if ice or id_mode in ("guest", "native"):
             if id_mode == "native":
                 screen.see("最近连接")
-                screen.see("test")
-                screen.click("显示一次性密码")
-                screen.see("隐藏一次性密码")
-                screen.click("ID 访问与密码")
-                screen.click("Home", exact=True)
-                screen.see("显示一次性密码")
-                assert screen.find("隐藏一次性密码") is None
-                print("PASS native security settings tab hides the one-time password", flush=True)
-                screen.click("123 456 789")
+                screen.click("显示", exact=True)
+                screen.see("隐藏", exact=True)
+                screen.click("安全与访问")
+                screen.click("远程控制", exact=True)
+                screen.see("显示", exact=True)
+                assert screen.find("隐藏", exact=True) is None
+                print("PASS security settings hide the one-time password", flush=True)
+                screen.click("123456789", exact=True)
                 print("PASS recent device selected without retyping its ID", flush=True)
             else:
                 connect_id()
@@ -939,7 +949,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                             assert not screen.find("直连延迟较高"), "selected a slow path"
                             assert not screen.find("正在试测 IPv4 公网映射"), "missed first nomination"
                             assert not screen.find("已有映射，直连未通"), "missed usable port block"
-                        assert not screen.find("Remember password", exact=True)
+                        assert not screen.find("在这台设备上记住密码", exact=True)
                         if not relay_active():
                             return True
                         run(["xsetroot", "-display", remote_display, "-solid", "#cc269c"])
@@ -972,7 +982,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                         assert nat_lab.peer_udp_packets() == [0, 0], "public hairpin was available"
                     path = "IPv6" if over_v6 else "both NAT gateways"
                     print(f"PASS post-switch traffic over {path} in both directions", flush=True)
-                assert not screen.find("Remember password", exact=True)
+                assert not screen.find("在这台设备上记住密码", exact=True)
                 assert windows() == [win] and not (root / "client.pid").exists()
                 assert relay_active() == (id_mode == "ice-forced")
                 print(f"PASS {id_mode} keeps real video and mouse input in the original guest session", flush=True)
@@ -980,13 +990,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 assert not relay_active(), "a faster relay displaced the signed direct connection"
                 assert run(["ss", "-Hnt", "state", "established", "sport", "=", f':{authority["direct"]}']).strip()
                 screen.see("直连")
+                check_pointer()
                 print("PASS guest ID, delayed native TCP direct beats a ready relay without an overlay", flush=True)
             else:
                 assert relay_active()
                 screen.see("中继")
                 print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
             if id_mode in ("guest", "ice"):
-                pointer = check_cross_screen(screen, win, remote_display, root, host, direct=ice)
+                pointer = check_cross_screen(screen, win, remote_display, root, host, direct=ice, password_login=password_login)
             host.exit()
             if id_mode in ("guest", "ice"):
                 stopped = time.monotonic()
@@ -998,15 +1009,15 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             else:
                 release_check(hostfd)
             return
-        screen.click("前往配对")
+        screen.click("配对与网络")
         run(["xdotool", "windowactivate", "--sync", win])
-        screen.click("粘贴配对码")
+        screen.focus_editor(win, "粘贴配对码")
         # The input never occurs in argv or the test log.
         run(
             ["xdotool", "type", "--clearmodifiers", "--delay", "1", "--file", "-"],
             input=invite.encode(),
         )
-        # Dart receives key events asynchronously. Wait for the protected editor to
+        # Key events are asynchronous. Wait for the protected editor to
         # consume the entire invite before activating the join action.
         def invite_entered():
             field = screen.find("粘贴配对码")
@@ -1014,6 +1025,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
 
         screen.wait("pairing input received", invite_entered, timeout=12)
         screen.click("加入网络", exact=True)
+        screen.see("已加入私有网络")
+        screen.click("配对与网络", exact=True)
         screen.see("退出并切换网络")
         profile = screen.wait(
             "GUI profile",
@@ -1028,12 +1041,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
             assert client.wait(timeout=20) == 0
             assert service.poll() is None and not select.select([clientfd], [], [], 0)[0]
-            # Reopening the real Flutter runner must attach to the same profile and child.
-            client = background(stack, [app / "rustdesk"], env)
+            # Reopening the real native runner must attach to the same profile and child.
+            client = background(stack, [app / "directdesk"], env)
             screen = Screen(client)
-            screen.see("私有网在线")
+            screen.see("私网在线")
             check_activation_bus(client)
-            screen.click("设置", exact=True)
             screen.click("配对与网络")
             screen.see("退出并切换网络")
             assert int(pidfile.read_text()) == pid
@@ -1047,9 +1059,10 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             assert not (profile.parent / "control.json").exists()
             host.exit()
             release_check(hostfd)
-            print("PASS release Flutter GUI attaches to native service, closes, reattaches to the same Sidecar, and explicit service stop reaps it", flush=True)
+            print("PASS release Rust GUI attaches to native service, closes, reattaches to the same Sidecar, and explicit service stop reaps it", flush=True)
             return
-        screen.click("显示配对码")
+        screen.click("显示二维码")
+        screen.see("二维码包含入网凭据")
         screen.click("复制配对码")
 
         def clipboard():
@@ -1113,10 +1126,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             add_private_path()
             screen.see(path_label)
         if id_mode in ("paired", "trusted"):
-            screen.click("设置", exact=True)
             screen.click("安全与访问")
-            screen.click("同网设备信任")
-            screen.click("查看本机设备公钥")
             screen.click("复制公钥")
             screen.click("远程控制", exact=True)
             key = clipboard().strip().decode()
@@ -1128,27 +1138,27 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         if id_mode:
             connect_id()
         else:
-            screen.click("FixtureReceiver")
+            screen.click("远程桌面", exact=True)
             # Legacy card sessions keep the native first-use warning.
-            screen.see("Insecure connection")
-            screen.click("Continue")
+            screen.see("连接身份未验证")
+            screen.click("继续连接")
         if managed and id_mode == "paired":
-            screen.see("Remember password", exact=True)
+            screen.see("在这台设备上记住密码", exact=True)
             assert not relay_active()
             previous_ports = desktop_ports()
             assert len(previous_ports) == 1
-            screen.click("Cancel", exact=True)
+            screen.click("×", exact=True)
             screen.wait("cancelled login releases its desktop", lambda: not desktop_ports(), timeout=10)
             screen.see("输入对方 ID")
             connect_id()
-            screen.see("Remember password", exact=True)
+            screen.see("在这台设备上记住密码", exact=True)
             assert desktop_ports() == previous_ports
             print("PASS cancelled login releases the private socket and reconnects on the same port", flush=True)
         if id_mode != "trusted":
             password_login()
 
         def frame(color):
-            if screen.find("Wrong password"):
+            if screen.find("密码错误"):
                 raise RuntimeError("fixture password rejected")
             _, colors = screen.sample()
             return frame_hits(colors, color) > 250
@@ -1206,7 +1216,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             started = time.monotonic()
 
             def promoted():
-                assert not screen.find("Remember password", exact=True), "second login after switch"
+                assert not screen.find("在这台设备上记住密码", exact=True), "second login after switch"
                 if not relay_active():
                     return len(desktop_ports()) == 1
                 run(["xsetroot", "-display", remote_display, "-solid", "#cc269c"])
@@ -1243,7 +1253,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             assert elapsed <= 2000, "no new pixels in the original desktop within 2s"
             assert desktop_ports() == previous_ports
             check_pointer()
-            assert not screen.find("Remember password")
+            assert not screen.find("在这台设备上记住密码")
             blocked.clear()
             run(["xsetroot", "-display", remote_display, "-solid", "#4168e2"])
             screen.wait("third desktop frame", lambda: frame((65, 104, 226)), timeout=10)
@@ -1264,7 +1274,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             screen.wait("ID relay retired before desktop frames", lambda: not relay_active(), timeout=5)
             print("PASS signed ID relay replaced with authenticated private direct connection", flush=True)
         if not managed and id_mode not in ("fallback", "forced"):
-            for label in ("FPS", "Codec", "隧道延迟", "隧道丢包", path_label):
+            for label in ("FPS", "隧道延迟", "丢包", path_label):
                 screen.see(label)
             if hardware:
                 codec = screen.wait(
@@ -1286,16 +1296,16 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             flush=True,
         )
 
-        screen.click("Home", exact=True)
+        screen.click("首页", exact=True)
         if id_mode in ("paired", "trusted") or late:
             ports = desktop_ports()
             assert len(ports) == 1
-            for reopen in (connect_id, lambda: screen.click("FixtureReceiver")):
+            for reopen in (connect_id, lambda: screen.click("远程桌面", exact=True)):
                 reopen()
                 screen.wait("same desktop from ID or card", lambda: frame(FRAME_COLORS[1]), timeout=15)
-                assert not screen.find("Insecure connection") and windows() == [win]
+                assert not screen.find("连接身份未验证") and windows() == [win]
                 assert not relay_active() and desktop_ports() == ports
-                screen.click("Home", exact=True)
+                screen.click("首页", exact=True)
             print("PASS repeated ID and card share one private desktop and stable forward", flush=True)
         if managed:
             assert agent.poll() is None and service.poll() is None
@@ -1317,21 +1327,24 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             release_check(hostfd)
             print("PASS signed ID across two service owners, GUI exit releases the desktop forward and keeps the tunnel", flush=True)
             return
-        screen.click("设置", exact=True)
         screen.click("代理与加速")
-        screen.see("控制器 · HTTP")
-        screen.click("本机信令模式")
-        screen.see("应用并重启隧道")
+        screen.see("控制器 HTTP")
+        screen.click("应用信令设置")
+        screen.see("确认应用")
         screen.click("取消", exact=True)
-        screen.click("返回设置")
         screen.click("网络诊断")
         screen.click("开始体检")
         screen.see("代理节点命中 · 1")
         screen.see("TUN DIRECT 直出 · 1")
         payload = parse_qs(urlparse(invite).query)["d"][0]
         secret = json.loads(base64.urlsafe_b64decode(payload + "==="))["network_secret"]
-        for label, ext in [("导出脱敏 Markdown", "md"), ("导出脱敏 JSON", "json")]:
+        for label, ext in [("导出脱敏报告 · Markdown", "md"), ("导出脱敏报告 · JSON", "json")]:
             screen.click(label)
+            # Set a destination in the sandbox via the GTK save dialog.
+            screen.wait("native save dialog", lambda: len(windows()) > 1, timeout=12)
+            run(["xdotool", "sleep", "0.3", "key", "ctrl+l", "sleep", "0.2", "key", "ctrl+a"])
+            run(["xdotool", "type", "--delay", "20", str(downloads / f"DirectDesk-diagnostics-ui.{ext}")])
+            run(["xdotool", "key", "Return"])
             output = screen.wait(
                 f"new sanitized {ext} report",
                 lambda: next(downloads.glob(f"DirectDesk-diagnostics-*.{ext}"), None),
@@ -1369,19 +1382,18 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             "PASS controller and four layers, both redacted exports and clipboard expiry",
             flush=True,
         )
-        screen.click("返回设置")
         screen.click("配对与网络")
         screen.click("退出并切换网络")
-        screen.click("退出并切换", exact=True)
+        screen.click("确认退出", exact=True)
         screen.see("创建私有网络")
         release_check(clientfd)
         assert not profile.exists()
         assert not (profile.parent / "control.json").exists()
         # A new network on the same window must also relinquish a running sidecar at exit.
         pidfile.unlink()
-        screen.click("网络名称")
+        screen.focus_editor(win, "输入网络名称")
         run(["xdotool", "type", "switched-fixture"])
-        screen.click("创建并生成配对码")
+        screen.click("创建网络", exact=True)
         screen.see("退出并切换网络")
         screen.wait("new network sidecar", pidfile.is_file)
         newfd = os.pidfd_open(int(pidfile.read_text()))

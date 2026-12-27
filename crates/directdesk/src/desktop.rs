@@ -1,0 +1,808 @@
+mod cursor;
+pub(crate) mod files;
+mod input;
+mod tools;
+
+use crate::{
+    backend::{event_data, text, Backend},
+    theme,
+};
+use anyhow::{ensure, Result};
+use eframe::egui::{self, Color32, Context, TextureHandle, Ui};
+use engine::{
+    flutter_ffi::{self as api, EventToUI},
+    native::{Frame, StreamSink, VideoOutput},
+};
+use input::{Display, Input};
+use serde_json::{json, Value};
+use std::{
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Desktop,
+    Files,
+    Terminal,
+    Camera,
+    Tunnel,
+}
+
+impl Kind {
+    pub fn from_flag(flag: &str) -> Option<Self> {
+        match flag {
+            "--connect" => Some(Self::Desktop),
+            "--file-transfer" => Some(Self::Files),
+            "--terminal" => Some(Self::Terminal),
+            "--view-camera" => Some(Self::Camera),
+            "--port-forward" => Some(Self::Tunnel),
+            _ => None,
+        }
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Desktop => "远程桌面",
+            Self::Files => "传输文件",
+            Self::Terminal => "终端",
+            Self::Camera => "查看摄像头",
+            Self::Tunnel => "TCP 隧道",
+        }
+    }
+}
+
+enum State {
+    Connecting,
+    Approval,
+    Insecure,
+    Challenge {
+        two_factor: bool,
+        retry: bool,
+        focus: bool,
+    },
+    Ready,
+    Failed(String),
+}
+
+pub struct Session {
+    pub id: Uuid,
+    pub peer: String,
+    pub label: String,
+    pub kind: Kind,
+    events: Receiver<EventToUI>,
+    state: State,
+    password: Zeroizing<String>,
+    remember: bool,
+    video: VideoOutput,
+    frame: Frame,
+    texture: Option<TextureHandle>,
+    displays: Vec<Display>,
+    current: usize,
+    input: Input,
+    cursor: cursor::Cursor,
+    input_enabled: bool,
+    route: String,
+    alias: Option<String>,
+    metrics: Metrics,
+    tools: tools::Tools,
+    files: files::Files,
+    sharing: Option<String>,
+    edge: String,
+    next_poll: Instant,
+    request_files: bool,
+    requested: Instant,
+    last_refresh: Instant,
+    overlay_visible: bool,
+    edge_captured: bool,
+}
+
+impl Session {
+    pub fn open(
+        ctx: &Context,
+        peer: String,
+        name: String,
+        kind: Kind,
+        approval: bool,
+    ) -> Result<Self> {
+        let id = Uuid::new_v4();
+        let added = api::session_add_sync(
+            id,
+            peer.clone(),
+            kind == Kind::Files,
+            kind == Kind::Camera,
+            kind == Kind::Tunnel,
+            false,
+            kind == Kind::Terminal,
+            String::new(),
+            false,
+            String::new(),
+            false,
+            None,
+            if approval {
+                "request-approval".into()
+            } else {
+                String::new()
+            },
+        );
+        ensure!(added.0.is_empty(), "session unavailable");
+        let label = if kind == Kind::Desktop {
+            name
+        } else {
+            format!("{name} · {}", kind.title())
+        };
+        // Video is coalesced separately. Never discard an authentication or close event.
+        let (send, events) = mpsc::channel();
+        let window = ctx.clone();
+        let video = VideoOutput::new(move || window.request_repaint());
+        let window = ctx.clone();
+        let sink = StreamSink::new(move |event| {
+            let ok = send.send(event).is_ok();
+            window.request_repaint();
+            ok
+        })
+        .with_video(video.clone());
+        if let Err(error) = api::session_start(sink, id, peer.clone()) {
+            api::session_close(id);
+            return Err(error);
+        }
+        let now = Instant::now();
+        Ok(Self {
+            id,
+            peer,
+            label,
+            kind,
+            events,
+            state: State::Connecting,
+            password: Zeroizing::default(),
+            remember: false,
+            video,
+            frame: Frame::default(),
+            texture: None,
+            displays: Vec::new(),
+            current: 0,
+            input: Input::default(),
+            cursor: Default::default(),
+            input_enabled: true,
+            route: "协商线路中".into(),
+            alias: None,
+            metrics: Metrics::default(),
+            tools: tools::Tools::default(),
+            files: files::Files::default(),
+            sharing: None,
+            edge: "right".into(),
+            next_poll: now,
+            request_files: false,
+            requested: now,
+            last_refresh: now,
+            overlay_visible: false,
+            edge_captured: false,
+        })
+    }
+
+    pub fn private_alias(&self) -> Option<&str> {
+        self.alias.as_deref().or_else(|| {
+            self.peer
+                .starts_with("directlink-")
+                .then_some(self.peer.as_str())
+        })
+    }
+
+    fn handle(&mut self, ctx: &Context, event: Value) {
+        let name = text(&event, "name");
+        match name {
+            "connection_ready" => {
+                self.route = if text(&event, "direct") == "true" {
+                    "直连".into()
+                } else {
+                    "中继".into()
+                };
+                self.metrics.trial = None;
+                self.alias = text(&event, "stream_type")
+                    .strip_prefix("DirectLink:")
+                    .and_then(|id| id.parse::<Uuid>().ok())
+                    .map(|id| format!("directlink-{id}"));
+                if self.private_alias().is_some() {
+                    self.route = "私有网络".into();
+                }
+            }
+            "msgbox" => {
+                let ty = text(&event, "type");
+                // RustDesk emits this hint after peer_info, when the session is already ready.
+                if ty == "success" {
+                    return;
+                }
+                self.input.release(self.id);
+                self.state = match ty {
+                    "insecure-connection-nocancel-hasclose" => State::Insecure,
+                    "input-password"
+                    | "re-input-password"
+                    | "input-2fa"
+                    | "terminal-admin-login-password" => State::Challenge {
+                        two_factor: ty == "input-2fa",
+                        retry: ty == "re-input-password",
+                        focus: true,
+                    },
+                    "wait-remote-accept-nook"
+                    | "wait-remote-accept"
+                    | "terminal-admin-login-request-approval" => State::Approval,
+                    "connecting" | "progress" => State::Connecting,
+                    _ => {
+                        self.stop_sharing();
+                        self.files = Default::default();
+                        self.texture = None;
+                        State::Failed(message(&event))
+                    }
+                };
+            }
+            "peer_info" | "sync_peer_info" => {
+                self.displays =
+                    serde_json::from_value(event_data(&event, "displays")).unwrap_or_default();
+                if name == "peer_info" {
+                    self.current = text(&event, "current_display").parse().unwrap_or(0);
+                    self.cursor.embedded = event_data(&event, "displays")
+                        .get(self.current)
+                        .is_some_and(|d| d["cursor_embedded"] == 1 || d["cursor_embedded"] == true);
+                    self.cursor.remote =
+                        api::session_get_toggle_option(self.id, "show-remote-cursor".into())
+                            .unwrap_or(false);
+                    self.state = State::Ready;
+                    self.last_refresh = Instant::now();
+                    self.files.windows = text(&event, "platform").eq_ignore_ascii_case("windows");
+                    match self.kind {
+                        Kind::Desktop | Kind::Camera => {
+                            api::session_on_waiting_for_image_dialog_show(self.id)
+                        }
+                        Kind::Files => api::session_read_remote_dir(self.id, String::new(), false),
+                        Kind::Terminal => api::session_open_terminal(self.id, 1, 30, 100),
+                        Kind::Tunnel => {}
+                    }
+                }
+            }
+            "switch_display" | "follow_current_display" => {
+                let key = if name == "switch_display" {
+                    "display"
+                } else {
+                    "display_idx"
+                };
+                self.current = text(&event, key).parse().unwrap_or(self.current);
+                if let Some(display) = self.displays.get_mut(self.current) {
+                    display.x = text(&event, "x").parse().unwrap_or(display.x);
+                    display.y = text(&event, "y").parse().unwrap_or(display.y);
+                    display.width = text(&event, "width").parse().unwrap_or(display.width);
+                    display.height = text(&event, "height").parse().unwrap_or(display.height);
+                }
+                self.stop_sharing();
+            }
+            "permission" if event.get("keyboard").is_some() => {
+                self.input_enabled = text(&event, "keyboard") == "true";
+                if !self.input_enabled {
+                    self.deactivate();
+                }
+            }
+            "cursor_position" => {
+                self.cursor.position = text(&event, "x")
+                    .parse()
+                    .ok()
+                    .zip(text(&event, "y").parse().ok());
+            }
+            "cursor_id" => self.cursor.restore(ctx, self.id, text(&event, "id")),
+            "update_quality_status" => self.metrics.update(&event),
+            "terminal_response" | "chat_client_mode" => self.tools.event(&event),
+            _ if self.kind == Kind::Files => self.files.event(self.id, &event),
+            _ => {}
+        }
+    }
+
+    pub fn update(&mut self, ctx: &Context, active: bool) {
+        for index in 0..256 {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
+            if index == 255 {
+                ctx.request_repaint();
+            }
+            if let EventToUI::Event(data) = event {
+                if data == "close" {
+                    self.state = State::Failed("连接已结束".into());
+                    self.deactivate();
+                    self.files = Default::default();
+                } else if let Ok(event) = serde_json::from_str::<Value>(&data) {
+                    self.handle(ctx, event);
+                }
+            } else if let EventToUI::Cursor {
+                id,
+                hotx,
+                hoty,
+                width,
+                height,
+                colors,
+            } = event
+            {
+                self.cursor.set(
+                    ctx,
+                    id,
+                    api::CursorShape {
+                        hotx,
+                        hoty,
+                        width,
+                        height,
+                        colors,
+                    },
+                );
+            }
+        }
+        if active && matches!(self.state, State::Ready) && self.video.read_latest(&mut self.frame) {
+            let size = [self.frame.width, self.frame.height];
+            let max = ctx.input(|i| i.max_texture_side);
+            if size[0] > max || size[1] > max {
+                self.state = State::Failed("屏幕超过显卡纹理上限，请降低远端分辨率".into());
+                return;
+            }
+            let image = egui::ColorImage::from_rgba_premultiplied(size, &self.frame.rgba);
+            if let Some(texture) = &mut self.texture {
+                texture.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                self.texture =
+                    Some(ctx.load_texture("remote desktop", image, egui::TextureOptions::LINEAR));
+            }
+            self.current = self.frame.display;
+        }
+        if let Some(display) = self.display().filter(|_| self.sharing.is_some()) {
+            // A physical grab warps the pointer into the canvas. Read the
+            // actor before forwarding that event to avoid a second movement.
+            let pointer_event = ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }
+                    )
+                })
+            });
+            if self.next_poll <= Instant::now() || pointer_event {
+                self.next_poll = Instant::now() + Duration::from_millis(130);
+                let status =
+                    cross(self.id, json!({"action":"poll","remote":display})).unwrap_or_default();
+                self.overlay_visible = status == "drop_zone";
+                self.edge_captured = status == "remote";
+                match status.as_str() {
+                    Some("off") | None => self.stop_sharing(),
+                    Some("files") => self.request_files = true,
+                    _ => {}
+                }
+            }
+            ctx.request_repaint_after(self.next_poll.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn display(&self) -> Option<Display> {
+        self.displays
+            .get(self.current)
+            .copied()
+            .filter(|d| d.width > 0 && d.height > 0)
+    }
+
+    fn stop_sharing(&mut self) {
+        if self.sharing.take().is_some() {
+            let _stopped = cross(self.id, json!({"action":"stop"}));
+        }
+        self.overlay_visible = false;
+        self.edge_captured = false;
+    }
+
+    pub fn drop_target(&self) -> Option<(crate::drop_zone::Destination, bool)> {
+        self.sharing.as_ref().map(|_| {
+            (
+                crate::drop_zone::Destination::Desktop(self.id),
+                self.overlay_visible,
+            )
+        })
+    }
+
+    pub fn offer_files(
+        &mut self,
+        ctx: &Context,
+        paths: Vec<std::path::PathBuf>,
+        backend: &mut Backend,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if cross(self.id, json!({"action":"offer_files","paths":paths})).is_ok() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.request_files = true;
+        } else {
+            backend.error = Some("无法添加这些文件，请检查文件传输权限");
+        }
+    }
+
+    pub fn release_input(&mut self) {
+        self.input.release(self.id);
+    }
+
+    pub fn deactivate(&mut self) {
+        self.input.release(self.id);
+        self.stop_sharing();
+    }
+
+    fn reconnect(&mut self) {
+        self.deactivate();
+        self.state = State::Connecting;
+        self.texture = None;
+        self.files = Default::default();
+        self.tools = Default::default();
+        self.displays.clear();
+        self.metrics = Default::default();
+        self.cursor = Default::default();
+        self.route = "协商线路中".into();
+        self.alias = None;
+        self.requested = Instant::now();
+        self.input_enabled = true;
+        api::session_reconnect(self.id, false);
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, backend: &mut Backend, path: Option<&Value>) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(peer) = path {
+                theme::badge(
+                    ui,
+                    &crate::devices::metrics(peer),
+                    matches!(text(peer, "link"), "lan" | "p2p"),
+                );
+            } else {
+                theme::badge(ui, &self.route, self.route == "直连");
+            }
+            if let Some(trial) = &self.metrics.trial {
+                theme::note(ui, trial);
+            }
+            theme::note(ui, self.metrics.label());
+            if ui.button("重连").clicked() {
+                self.reconnect();
+            }
+            if !matches!(self.state, State::Ready) {
+                return;
+            }
+            if self.displays.len() > 1 {
+                ui.menu_button("显示器", |ui| {
+                    for index in 0..self.displays.len() {
+                        if ui
+                            .selectable_label(self.current == index, format!("屏幕 {}", index + 1))
+                            .clicked()
+                        {
+                            self.stop_sharing();
+                            api::session_switch_display(true, self.id, vec![index as i32]);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            if self.kind == Kind::Desktop {
+                if ui.button("传输文件").clicked() {
+                    self.request_files = true;
+                }
+                ui.menu_button(
+                    if self.sharing.is_some() {
+                        "跨屏已开启"
+                    } else {
+                        "鼠标跨屏"
+                    },
+                    |ui| {
+                        if self.sharing.is_some() && ui.button("停止跨屏").clicked() {
+                            self.stop_sharing();
+                            ui.close();
+                        }
+                        theme::direction(ui, &mut self.edge);
+                        if ui
+                            .add_enabled(self.input_enabled, egui::Button::new("开启跨屏"))
+                            .clicked()
+                        {
+                            if let Some(display) = self.display() {
+                                let result = cross(
+                                    self.id,
+                                    json!({"action":"start","edge":self.edge,"remote":display}),
+                                );
+                                if result.is_ok() {
+                                    self.sharing = Some(self.edge.clone());
+                                    self.next_poll = Instant::now();
+                                } else {
+                                    backend.error = Some("跨屏失败，请检查系统权限和输入授权");
+                                }
+                            }
+                            ui.close();
+                        }
+                    },
+                );
+                self.tools
+                    .toolbar(ui, self.id, self.current, &mut self.cursor.remote);
+            }
+        });
+    }
+
+    fn canvas(&mut self, ui: &mut Ui, backend: &mut Backend) {
+        let Some(texture) = self.texture.as_ref() else {
+            ui.centered_and_justified(|ui| {
+                ui.spinner();
+                ui.label("已认证，等待画面…");
+            });
+            if self.last_refresh.elapsed() >= Duration::from_secs(3) {
+                api::session_refresh(self.id, self.current);
+                self.last_refresh = Instant::now();
+            }
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            return;
+        };
+        let available = ui.available_rect_before_wrap();
+        let size = texture.size_vec2();
+        let scale = (available.width() / size.x).min(available.height() / size.y);
+        let rect = egui::Rect::from_center_size(available.center(), size * scale);
+        ui.painter().rect_filled(available, 0, Color32::BLACK);
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+            Color32::WHITE,
+        );
+        let response = ui.interact(
+            rect,
+            egui::Id::new(("canvas", self.id)),
+            egui::Sense::click_and_drag(),
+        );
+        if self.kind == Kind::Desktop {
+            let display = self.display().unwrap_or(Display {
+                x: 0,
+                y: 0,
+                width: self.frame.width as i32,
+                height: self.frame.height as i32,
+            });
+            let control = self.input_enabled && !self.tools.show_chat && !self.edge_captured;
+            if control {
+                self.input.send(self.id, &response, display);
+            } else {
+                self.input.release(self.id);
+            }
+            self.cursor.draw(ui, &response, display, control);
+        }
+        if self.sharing.is_some() {
+            self.offer_files(ui.ctx(), files::dropped(ui.ctx()), backend);
+        }
+    }
+
+    fn challenge(&mut self, ui: &mut Ui) {
+        let State::Challenge {
+            two_factor,
+            retry,
+            focus,
+        } = &mut self.state
+        else {
+            return;
+        };
+        theme::label(
+            ui,
+            if *two_factor {
+                "双重验证"
+            } else {
+                "输入访问密码"
+            },
+        );
+        if *retry {
+            ui.colored_label(theme::ERROR, "密码错误，请重试");
+        }
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut *self.password)
+                .password(true)
+                .char_limit(128)
+                .hint_text(if *two_factor { "验证码" } else { "密码" })
+                .desired_width(300.),
+        );
+        theme::accessible_name(
+            &edit,
+            if *two_factor {
+                "输入验证码"
+            } else {
+                "访问密码输入框"
+            },
+        );
+        if *focus {
+            edit.request_focus();
+            *focus = false;
+        }
+        if !*two_factor {
+            ui.checkbox(&mut self.remember, "在这台设备上记住密码");
+        }
+        let submitted = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (theme::primary(ui, "确定").clicked() || submitted) && !self.password.is_empty() {
+            let password = std::mem::take(&mut self.password);
+            if *two_factor {
+                api::session_send2fa(self.id, password.to_string(), false);
+            } else {
+                api::session_login(
+                    self.id,
+                    String::new(),
+                    String::new(),
+                    password.to_string(),
+                    self.remember,
+                );
+            }
+            self.state = State::Connecting;
+            self.requested = Instant::now();
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        backend: &mut Backend,
+        path: Option<&Value>,
+    ) -> Option<Kind> {
+        egui::TopBottomPanel::top(egui::Id::new(("remote-tools", self.id)))
+            .show(ctx, |ui| self.toolbar(ui, backend, path));
+        self.tools.chat(ctx, self.id);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if matches!(self.state, State::Ready) {
+                match self.kind {
+                    Kind::Desktop | Kind::Camera => self.canvas(ui, backend),
+                    Kind::Terminal => self.tools.terminal(ui, self.id),
+                    Kind::Tunnel => self.tools.tunnel(ui, self.id),
+                    Kind::Files => self.files.show(ui, self.id, &self.label, backend),
+                }
+            } else {
+                ui.add_space((ui.available_height() * 0.25).max(10.));
+                ui.vertical_centered(|ui| {
+                    ui.heading(&self.label);
+                    match &self.state {
+                        State::Challenge { .. } => self.challenge(ui),
+                        State::Insecure => {
+                            theme::label(ui, "连接身份未验证");
+                            ui.label("当前连接缺少可验证的服务器签名。请先核对对方设备身份。");
+                            for (label, accept) in [("取消", false), ("继续连接", true)] {
+                                if ui.button(label).clicked() {
+                                    api::session_set_common(
+                                        self.id,
+                                        "continue-insecure-connection".into(),
+                                        if accept { "Y" } else { "N" }.into(),
+                                    );
+                                    self.state = if accept {
+                                        State::Connecting
+                                    } else {
+                                        State::Failed("已取消连接".into())
+                                    };
+                                }
+                            }
+                        }
+                        State::Approval => {
+                            ui.spinner();
+                            ui.label("等待对方确认");
+                        }
+                        State::Failed(reason) => {
+                            ui.colored_label(theme::ERROR, reason);
+                            if theme::primary(ui, "重新连接").clicked() {
+                                self.reconnect();
+                            }
+                        }
+                        State::Connecting => {
+                            ui.spinner();
+                            ui.label(format!(
+                                "正在连接 · {} 秒",
+                                self.requested.elapsed().as_secs()
+                            ));
+                            ctx.request_repaint_after(Duration::from_secs(1));
+                        }
+                        State::Ready => {}
+                    }
+                });
+            }
+        });
+        std::mem::take(&mut self.request_files).then_some(Kind::Files)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.deactivate();
+        api::session_close(self.id);
+    }
+}
+
+fn cross(session: Uuid, mut request: Value) -> Result<Value> {
+    request["session"] = Value::from(session.to_string());
+    let data = api::directlink_request(json!({"cross_screen":request}).to_string())?;
+    Ok(serde_json::from_str(&data)?)
+}
+
+fn message(event: &Value) -> String {
+    let message = text(event, "text");
+    if message.contains("offline") {
+        "设备离线，请检查对方的 ID 服务".into()
+    } else if message.contains("timeout") {
+        "连接超时，请检查网络后重试".into()
+    } else if message.contains("closed") || message.contains("reset by") {
+        "连接已关闭".into()
+    } else if message.contains("denied") || message.contains("reject") {
+        "对方拒绝了访问请求".into()
+    } else {
+        format!(
+            "连接失败 · {}",
+            text(event, "title").chars().take(80).collect::<String>()
+        )
+    }
+}
+
+#[derive(Default)]
+struct Metrics {
+    trial: Option<String>,
+    delay: String,
+    codec: String,
+    speed: String,
+    fps: String,
+}
+
+fn trial_status(status: &str, millis: &str) -> Option<String> {
+    let name = match status {
+        "ice" => "正在尝试 ID 直连",
+        "ice_failed" => "ID 打洞未成功，稍后重试",
+        "ice_mapped" => "正在试测 IPv4 公网映射",
+        "preview_timeout" => "直连试帧超时",
+        "preview_interrupted" => "直连验证中断",
+        "commit_declined" => "直连切换未确认",
+        "ice_signal" => "直连协商未完成",
+        "ice_local_mapping" => "本机未获得公网映射",
+        "ice_peer_mapping" => "未收到对端公网映射",
+        "ice_no_mapping" => "双方均无公网映射",
+        "ice_unreachable" => "已有映射，直连未通",
+        "ice_handshake" => "直连握手未完成",
+        "ice_identity" => "直连身份验证未通过",
+        "waiting" => "等待私网直连",
+        "probing" => "测试直连速度",
+        "verifying" => "验证直连画面",
+        "slow" => "直连延迟较高",
+        "slow_frame" => "画面传输较慢",
+        "retry" => "稍后重试直连",
+        _ => return None,
+    };
+    let measurement = match (status, millis.parse::<u32>()) {
+        ("slow", Ok(ms @ 1..=5000)) => format!(" · 直连试测 {ms} ms"),
+        ("slow_frame", Ok(ms @ 1..=5000)) => format!(" · 试帧往返 {ms} ms"),
+        _ => String::new(),
+    };
+    Some(format!("{name}{measurement}"))
+}
+
+impl Metrics {
+    fn update(&mut self, e: &Value) {
+        if let Some(status) = e["directdesk_trial"].as_str() {
+            self.trial = trial_status(status, text(e, "directdesk_rtt"));
+        }
+        for (key, to) in [
+            ("delay", &mut self.delay),
+            ("codec_format", &mut self.codec),
+            ("speed", &mut self.speed),
+        ] {
+            if !text(e, key).is_empty() {
+                *to = text(e, key).to_owned();
+            }
+        }
+        let fps = event_data(e, "fps");
+        if let Some(value) = fps
+            .as_object()
+            .and_then(|v| v.values().next())
+            .and_then(Value::as_u64)
+        {
+            self.fps = format!("{value} FPS");
+        }
+    }
+
+    fn label(&self) -> String {
+        let mut data = Vec::new();
+        if !self.delay.is_empty() {
+            data.push(format!("{} ms", self.delay));
+        }
+        for value in [&self.fps, &self.codec, &self.speed] {
+            if !value.is_empty() {
+                data.push(value.to_owned());
+            }
+        }
+        data.join("  ")
+    }
+}

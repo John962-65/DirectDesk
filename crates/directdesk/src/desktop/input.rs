@@ -1,0 +1,300 @@
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use engine::flutter_ffi as api;
+use serde_json::Value;
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(super) struct Input {
+    buttons: Vec<PointerButton>,
+    keys: Vec<String>,
+    last: Option<(i32, i32)>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+pub(super) struct Display {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Display {
+    pub fn point(self, viewport: Rect, position: Pos2) -> (i32, i32) {
+        let local = position - viewport.min;
+        let normalized = local / viewport.size();
+        let x = ((normalized.x * self.width as f32) as i32)
+            .clamp(0, self.width.saturating_sub(1).max(0));
+        let y = ((normalized.y * self.height as f32) as i32)
+            .clamp(0, self.height.saturating_sub(1).max(0));
+        (self.x.saturating_add(x), self.y.saturating_add(y))
+    }
+}
+
+fn button_name(button: PointerButton) -> &'static str {
+    match button {
+        PointerButton::Primary => "left",
+        PointerButton::Secondary => "right",
+        PointerButton::Middle => "wheel",
+        PointerButton::Extra1 => "back",
+        PointerButton::Extra2 => "forward",
+    }
+}
+
+fn key_name(key: Key, modifiers: Modifiers) -> Option<String> {
+    let name = match key {
+        Key::Enter => "RETURN",
+        Key::Escape => "ESCAPE",
+        Key::Backspace => "BACK",
+        Key::Tab => "TAB",
+        Key::ArrowLeft => "LEFT",
+        Key::ArrowRight => "RIGHT",
+        Key::ArrowUp => "UP",
+        Key::ArrowDown => "DOWN",
+        Key::PageDown => "NEXT",
+        Key::PageUp => "PRIOR",
+        Key::Home => "HOME",
+        Key::End => "END",
+        Key::Delete => "DELETE",
+        Key::Insert => "INSERT",
+        Key::F1
+        | Key::F2
+        | Key::F3
+        | Key::F4
+        | Key::F5
+        | Key::F6
+        | Key::F7
+        | Key::F8
+        | Key::F9
+        | Key::F10
+        | Key::F11
+        | Key::F12 => key.name(),
+        _ if modifiers.ctrl || modifiers.alt || modifiers.mac_cmd => match key {
+            Key::Space => "SPACE",
+            Key::Comma => "COMMA",
+            Key::Minus => "MINUS",
+            Key::Plus => "PLUS",
+            _ if key.name().len() == 1 => key.name(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(format!("VK_{name}"))
+}
+
+fn key(id: Uuid, name: &str, down: bool, modifiers: Modifiers) {
+    api::session_input_key(
+        id,
+        name.into(),
+        down,
+        false,
+        modifiers.alt,
+        modifiers.ctrl,
+        modifiers.shift,
+        modifiers.mac_cmd,
+    );
+}
+
+fn mouse(
+    id: Uuid,
+    event: &str,
+    button: Option<PointerButton>,
+    point: (i32, i32),
+    modifiers: Modifiers,
+) {
+    let mut object =
+        serde_json::json!({"type":event,"x":point.0.to_string(),"y":point.1.to_string()});
+    if let Some(button) = button {
+        object["buttons"] = Value::from(button_name(button));
+    }
+    for (name, enabled) in [
+        ("ctrl", modifiers.ctrl),
+        ("shift", modifiers.shift),
+        ("alt", modifiers.alt),
+        ("command", modifiers.mac_cmd),
+    ] {
+        if enabled {
+            object[name] = Value::from("true");
+        }
+    }
+    api::session_send_mouse(id, object.to_string());
+}
+
+impl Input {
+    pub fn release(&mut self, id: Uuid) {
+        for button in self.buttons.drain(..) {
+            mouse(
+                id,
+                "up",
+                Some(button),
+                self.last.unwrap_or_default(),
+                Modifiers::NONE,
+            );
+        }
+        for name in self.keys.drain(..) {
+            key(id, &name, false, Modifiers::NONE);
+        }
+        self.last = None;
+    }
+
+    pub fn send(&mut self, id: Uuid, response: &egui::Response, display: Display) {
+        let ctx = &response.ctx;
+        let (focus, hover, events, modifiers) = ctx.input(|i| {
+            (
+                i.focused,
+                i.pointer.hover_pos(),
+                i.events.clone(),
+                i.modifiers,
+            )
+        });
+        if !focus {
+            self.release(id);
+            return;
+        }
+        if response.has_focus() {
+            // The focused remote desktop owns navigation until the user clicks
+            // a local control or the window loses focus.
+            ctx.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
+            });
+        }
+        let active = response.hovered() || response.dragged() || !self.buttons.is_empty();
+        for event in events {
+            match event {
+                Event::PointerMoved(pos) if active => {
+                    let point = display.point(response.rect, pos);
+                    if self.last != Some(point) {
+                        mouse(id, "move", None, point, modifiers);
+                        self.last = Some(point);
+                    }
+                }
+                Event::PointerButton {
+                    button,
+                    pressed,
+                    pos,
+                    modifiers,
+                } => {
+                    if pressed {
+                        if !response.rect.contains(pos) || !active {
+                            continue;
+                        }
+                        response.request_focus();
+                        if !self.buttons.contains(&button) {
+                            self.buttons.push(button);
+                        }
+                    } else if let Some(index) = self.buttons.iter().position(|b| b == &button) {
+                        self.buttons.swap_remove(index);
+                    } else {
+                        continue;
+                    }
+                    let point = display.point(response.rect, pos);
+                    if self.last != Some(point) {
+                        mouse(id, "move", None, point, modifiers);
+                    }
+                    mouse(
+                        id,
+                        if pressed { "down" } else { "up" },
+                        Some(button),
+                        point,
+                        modifiers,
+                    );
+                    self.last = Some(point);
+                }
+                Event::MouseWheel {
+                    delta,
+                    unit,
+                    modifiers,
+                } if active && hover.is_some() => {
+                    let (kind, offset) = if unit == egui::MouseWheelUnit::Point {
+                        ("trackpad", (delta.x.round() as i32, delta.y.round() as i32))
+                    } else {
+                        (
+                            "wheel",
+                            (
+                                delta.x.signum() as i32 * i32::from(delta.x != 0.),
+                                delta.y.signum() as i32 * i32::from(delta.y != 0.),
+                            ),
+                        )
+                    };
+                    if offset != (0, 0) {
+                        mouse(id, kind, None, offset, modifiers);
+                    }
+                }
+                Event::Key {
+                    key: k,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    let released = self
+                        .keys
+                        .iter()
+                        .position(|n| n == &format!("VK_{}", k.name()));
+                    let name = if !pressed && released.is_some() {
+                        Some(format!("VK_{}", k.name()))
+                    } else {
+                        key_name(k, modifiers)
+                    };
+                    let Some(name) = name else {
+                        continue;
+                    };
+                    if pressed {
+                        if !response.has_focus() {
+                            continue;
+                        }
+                        if !self.keys.contains(&name) {
+                            self.keys.push(name.clone());
+                        }
+                    } else if let Some(index) = self.keys.iter().position(|n| *n == name) {
+                        self.keys.swap_remove(index);
+                    } else {
+                        continue;
+                    }
+                    key(id, &name, pressed, modifiers);
+                }
+                Event::Copy | Event::Cut if response.has_focus() => {
+                    let name = if matches!(event, Event::Copy) {
+                        "VK_C"
+                    } else {
+                        "VK_X"
+                    };
+                    key(id, name, true, Modifiers::CTRL);
+                    key(id, name, false, Modifiers::NONE);
+                }
+                Event::Text(value)
+                | Event::Paste(value)
+                | Event::Ime(egui::ImeEvent::Commit(value))
+                    if response.has_focus() && !value.is_empty() =>
+                {
+                    api::session_input_string(id, value)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scaled_pointer_coordinates_stay_on_negative_origin_monitor() {
+        let display = Display {
+            x: -1920,
+            y: 120,
+            width: 1920,
+            height: 1080,
+        };
+        let screen = Rect::from_min_size(egui::pos2(20., 90.), egui::vec2(960., 540.));
+        assert_eq!(display.point(screen, screen.center()), (-960, 660));
+        assert_eq!(display.point(screen, screen.max), (-1, 1199));
+        assert_eq!(display.point(screen, Pos2::ZERO), (-1920, 120));
+    }
+}

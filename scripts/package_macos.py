@@ -29,9 +29,8 @@ def main():
         image = tmp / "image"
         image.mkdir()
         app = image / "DirectDesk.app"
-        run("ditto", DESKTOP / "flutter/build/macos/Build/Products/Release/RustDesk.app", app)
+        run("ditto", DESKTOP.parent / "native/DirectDesk.app", app)
         contents = app / "Contents"
-        (contents / "MacOS/RustDesk").rename(contents / "MacOS/DirectDesk")
         info = contents / "Info.plist"
         plist = plistlib.loads(info.read_bytes())
         plist.update(CFBundleName="DirectDesk", CFBundleDisplayName="DirectDesk", CFBundleExecutable="DirectDesk",

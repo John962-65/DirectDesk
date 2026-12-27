@@ -256,7 +256,7 @@ class CodecGateTests(unittest.TestCase):
             nm.assert_called_with(["nm", "-g", "--defined-only",
                                    Path("fixture/installed/x64-linux/lib/libavcodec.a")], text=True)
 
-    def test_only_linux_x64_checks_archive_and_only_windows_uses_vram(self):
+    def test_desktop_uses_native_session_engine_and_checks_linux_codecs(self):
         for system, machine in [("linux", "x86_64"), ("darwin", "x86_64"),
                                 ("darwin", "arm64"), ("win32", "AMD64")]:
             with self.subTest(system=system, machine=machine), \
@@ -265,8 +265,8 @@ class CodecGateTests(unittest.TestCase):
                     patch("build_backend.build_bundle") as build:
                 build_backend.main()
                 self.assertEqual(check.call_count, int(system == "linux"))
-                features = "flutter,hwcodec,vram" if system == "win32" else "flutter,hwcodec"
-                build.assert_called_once_with(build_backend.DESKTOP, stage_sidecar.stage, features)
+                self.assertEqual(build_backend.FEATURES, "native,hwcodec")
+                build.assert_called_once_with()
 
 
 if __name__ == "__main__":

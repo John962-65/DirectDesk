@@ -10,7 +10,9 @@ git submodule update --init --recursive
 python3 scripts/prepare_backend.py
 ```
 
-The integrated sources are in `build/rustdesk` and `build/directlink`. Preparation also checks out the pinned codec and WebRTC sources in `build/hwcodec` and `build/webrtc` and applies the local patches. Generate FRB and build the native bundle with the tool versions, dependency setup and commands from `.github/workflows/ci.yml`. Set `DIRECTDESK_RELEASE_TAG` when building a tagged distribution to embed its display version. The Xcode and MSVC jobs run on their native architecture. Ordinary main pushes compile the anonymously cloned public core and run the history scanner. The release workflow reuses the desktop jobs and takes packaging inputs from the same checkout.
+The Rust desktop starts in `crates/directdesk`. Preparation materializes the pinned RustDesk, DirectLink, hardware codec and WebRTC trees under `build/`. The `native` feature shares the Rust session engine with the mobile bindings. Video frames go directly to a latest-frame slot and the desktop links the engine as an rlib.
+
+Use Rust 1.89.0, the checked-in Cargo.lock, and the system dependencies and vcpkg checkout from the desktop job in `.github/workflows/ci.yml`. A desktop build needs Cargo, a native C/C++ toolchain, the system libraries and Python 3.10+. The packaging script stages `build/native` only after verifying the pinned Sidecars. Set `DIRECTDESK_RELEASE_TAG` for a tagged distribution. For repeat builds, set `CARGO_TARGET_DIR` to a local cache outside the checkout. Keep generated worktrees separate when building mobile and desktop concurrently.
 
 ## Hardware video and tunnel checks
 
@@ -24,7 +26,7 @@ python3 scripts/build_backend.py --print-features
 
 Set both triplets to the same native target, including `x64-windows-static` on Windows. The manifest builds FFmpeg as a host dependency. Linux x64 builds check the FFmpeg archive for H.264 and HEVC support via NVENC, NVDEC, AMF and VA-API before compiling the desktop. If VA-API is missing, check that pkg-config can find `libva` and `libva-drm` inside the vcpkg build environment and rebuild FFmpeg.
 
-The desktop builds enable `hwcodec` on all platforms and `vram` on Windows x64. Both peers negotiate the codec. On Linux the backend CI test runs TCP and UDP sessions without GPU devices. Run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --udp --nvidia` on a supported NVIDIA workstation to additionally require an H.264 or H.265 desktop frame. For a rendered session run `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --nvidia`. It checks the UDP P2P route on both sides of login, two different desktop frames and the negotiated codec in the quality monitor. These checks use a fresh local network namespace and Xvfb. Public NAT traversal has its own two-runner workflow.
+The desktop builds enable `native,hwcodec` on all platforms. The current renderer uploads RGBA to OpenGL and uses GPU-assisted codec paths that can output host memory. Both peers negotiate the codec. On Linux the backend CI test runs TCP and UDP sessions without GPU devices. Run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --udp --nvidia` on a supported NVIDIA workstation to additionally require an H.264 or H.265 desktop frame. For a rendered session run `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --nvidia`. It checks the UDP P2P route on both sides of login, two different desktop frames and the negotiated codec in the quality monitor. These checks use a fresh local network namespace and Xvfb. Public NAT traversal has its own two-runner workflow.
 
 Run the fast packaging checks with `python3 scripts/test_build_helpers.py`. The staging step keeps its download outside the bundle, verifies both members before replacing the pair, and checks existing digests before reusing a cached pair.
 
@@ -69,12 +71,15 @@ For an isolated route change test, run `python3 scripts/backend_e2e.py <librustd
 
 Use `--adaptive` for an animated desktop on a real UDP tunnel. A temporary RTT increase from 20 to 410 ms exercises the encoder's bitrate and FPS controls. The test checks that they recover after the delay is removed and decodes another frame in the same session. Use `--wake` for the local and delegated Wake-on-LAN tests. They use a disposable veth pair, inspect the full Magic Packet, and check the cooldown, revocation and absence of desktop permissions. Hardware power-on requires a target with working standby power and firmware support.
 
-To run the Linux pixel-buffer regression after a desktop build, use the following commands from the repository root. The test covers the first render tick, replacing a pending frame, changes in size, a shared buffer, closing a tab during decode and engine shutdown.
+Run the desktop checks from the repository root with the same `VCPKG_ROOT` and target directory as the build.
 
 ```sh
-cmake --build build/rustdesk/flutter/build/linux/x64/release --target directdesk_texture_test
-G_DEBUG=fatal-criticals build/rustdesk/flutter/build/linux/x64/release/directdesk_texture_test
+cargo test --locked --release -p directdesk
+cargo clippy --locked --release --no-deps -p directdesk --all-targets -- -D warnings
+cargo test --locked --release -p rustdesk --lib --features native,hwcodec -- native:: directlink:: client::video_pipeline:: server::video_qos::
 ```
+
+The Linux UI tests use an isolated D-Bus session with AccessKit and AT-SPI, Xvfb, software OpenGL and a separate receiver display. Use `build/native` as the release bundle and `build/native/sidecar` as the sidecar directory. The CI workflow obtains the matching `librustdesk` test executable from Cargo's JSON output. Run `python3 scripts/lan_screen_e2e.py build/native` to exercise two isolated LAN logins, authorization, drag-and-drop, transfer interruption, login reconnection and revocation.
 
 For GPU measurements run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --video 3840x2160`. Repeat at `2560x1440` and `1920x1080`. The fixture uses an isolated Xvfb screen with moving color bands, NVENC, an authenticated EasyTier UDP session, CUDA decoding and RGB conversion. Nine seconds of warm-up precede 20 one-second samples. Each BENCH line records actual codec selection, median and 95th-percentile capture, conversion and encoding durations, 95th-percentile decode and frame intervals in microseconds, throughput and per-second counts. `--min-fps N` checks every measured second. An actual display or game needs a separate presentation and input-latency measurement. Set `DIRECTDESK_BENCH_AVC=1` to request AVC.
 
@@ -84,7 +89,7 @@ For automatic UDP traversal run `python3 scripts/backend_e2e.py <librustdesk-tes
 
 ## Linux from the integrated release bundle
 
-Ubuntu 22.04 x64 needs `dpkg-deb`, `mksquashfs`, `tar`, `curl` and Python 3.10+. The script downloads the pinned Type 2 runtime and verifies its digest. With the Flutter bundle built by `scripts/build_backend.py`, run:
+Ubuntu 22.04 x64 needs `dpkg-deb`, `mksquashfs`, `tar`, `curl` and Python 3.10+. The script downloads the pinned Type 2 runtime and verifies its digest. With the Rust bundle in `build/native` built by `scripts/build_backend.py`, run:
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/build/headless-target"
@@ -98,7 +103,7 @@ The packager extracts the DEB, uses the AppImage's own runtime to extract its Sq
 
 ## Android ARM64 preview on a Linux x64 builder
 
-Use the same prepared tree and generated FRB bindings. Set `ANDROID_HOME`, `ANDROID_NDK_HOME`, `JAVA_HOME` and `VCPKG_ROOT` for this builder. Use JDK 17, Gradle 8.11.1, Android platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Put Gradle, Flutter 3.24.5, Rust 1.89.0 and the Android platform tools on PATH.
+Run `python3 scripts/prepare_backend.py --mobile` in the mobile checkout, then generate the FRB bindings with the `mobile-bridge` job in `.github/workflows/ci.yml`. The job is available through the manual `mobile_bridge` input. Set `ANDROID_HOME`, `ANDROID_NDK_HOME`, `JAVA_HOME` and `VCPKG_ROOT` for this builder. Use JDK 17, Gradle 8.11.1, Android platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Put Gradle, Flutter 3.24.5, Rust 1.89.0 and the Android platform tools on PATH.
 
 ```sh
 rustup target add aarch64-linux-android

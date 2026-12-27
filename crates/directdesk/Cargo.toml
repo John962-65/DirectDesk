@@ -1,0 +1,21 @@
+[package]
+name = "directdesk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "AGPL-3.0-only"
+
+[dependencies]
+engine = { package = "rustdesk", path = "../../build/rustdesk", features = ["native", "hwcodec"] }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize = "1"
+
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
+fontdb = "0.23"
+qrcodegen = "=1.8.0"
+rfd = { version = "=0.15.4", default-features = false, features = ["gtk3"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

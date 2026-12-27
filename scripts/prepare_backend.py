@@ -1,5 +1,6 @@
 """Materialize the locked RustDesk sources in build/ without editing the upstream submodule."""
 from pathlib import Path
+import argparse
 import hashlib
 import shutil
 import subprocess
@@ -92,9 +93,13 @@ def prepare_desktop_drop():
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mobile", action="store_true", help="Prepare the Flutter mobile client")
+    args = parser.parse_args()
     prepare_codec()
     prepare_webrtc()
-    prepare_desktop_drop()
+    if args.mobile:
+        prepare_desktop_drop()
     # Keep the accepted core-v0.2.0 base immutable and apply the protocol extension locally.
     core = ROOT / "build/directlink"
     checkout(ROOT / "upstream/directlink", core, "be56eb8113f421365843c9314fe7324ab55dc128")
@@ -126,7 +131,7 @@ def main():
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-id-directory.patch"))
     # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
     desktop_patches = [ROOT / f"patches/rustdesk-1.5.4-{name}.patch"
-                       for name in ("directlink", "cross-screen", "lan-screen")]
+                       for name in ("directlink", "cross-screen", "lan-screen", "native")]
     paths = sorted({line.split(" b/", 1)[1] for patch in desktop_patches
                     for line in patch.read_text(encoding="utf-8").splitlines()
                     if line.startswith("diff --git ")})
@@ -137,6 +142,20 @@ def main():
     manifest = (manifest[:manifest.index("[workspace]")] +
                 manifest[manifest.index("[package.metadata.winres]"):manifest.index("[profile.release]")])
     manifest = manifest.replace('rust-version = "1.75"', 'rust-version = "1.89"')
+    # RustDesk 1.5.4 gates its session engine together with its Dart transport.
+    # Keep the shared engine in both builds, and activate FRB only for mobile.
+    manifest = manifest.replace('flutter = ["flutter_rust_bridge"]',
+                                'session-ui = []\nnative = ["session-ui"]\n'
+                                'flutter = ["session-ui", "flutter_rust_bridge"]')
+    if not args.mobile:
+        manifest = manifest.replace('crate-type = ["cdylib", "staticlib", "rlib"]',
+                                    'crate-type = ["rlib"]')
+    for name in git(DESKTOP, "ls-files", "src/*.rs").splitlines():
+        path = DESKTOP / name
+        data = path.read_bytes()
+        updated = data.replace(b'feature = "flutter"', b'feature = "session-ui"')
+        if data != updated:
+            path.write_bytes(updated)
     desktop_deps = '[target.\'cfg(not(any(target_os = "android", target_os = "ios")))\'.dependencies]'
     manifest = manifest.replace(desktop_deps, desktop_deps + '\ndirectlink-bridge.workspace = true\ndirectlink-core.workspace = true\ndirectlink-platform.workspace = true')
     manifest = manifest.replace(desktop_deps, desktop_deps + """
@@ -158,17 +177,17 @@ reis = { version = "=0.4.0", features = ["tokio"] }""")
     (DESKTOP / "Cargo.toml").write_text(manifest + "\n", encoding="utf-8")
     for name in ("linux_texture.cc", "test_linux_texture.cc"):
         shutil.copyfile(ROOT / "src" / name, DESKTOP / "flutter/linux" / name)
-    for name in ("video_pipeline.rs", "linux_texture.rs"):
+    for name in ("video_pipeline.rs", "linux_texture.rs", "native.rs"):
         shutil.copyfile(ROOT / "src" / name, DESKTOP / "src" / name)
     shutil.copyfile(ROOT / "src/video_locality.rs", DESKTOP / "libs/scrap/src/video_locality.rs")
     shutil.copyfile(ROOT / "src/x11_damage.rs", DESKTOP / "libs/scrap/src/x11/damage.rs")
-    for layer in ("src/directlink", "flutter/lib/directlink"):
+    for layer in ("src/directlink", "flutter/lib/directlink") if args.mobile else ("src/directlink",):
         # These two directories are wholly owned by the overlay.
         if (DESKTOP / layer).exists():
             shutil.rmtree(DESKTOP / layer)
         shutil.copytree(ROOT / layer, DESKTOP / layer)
     overlay_tests = ROOT / "flutter/test"
-    if overlay_tests.exists():
+    if args.mobile and overlay_tests.exists():
         shutil.copytree(overlay_tests, DESKTOP / "flutter/test", dirs_exist_ok=True)
 
 

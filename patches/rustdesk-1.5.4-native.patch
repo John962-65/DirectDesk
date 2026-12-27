@@ -1,0 +1,112 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -38,7 +38,10 @@
+ mod version;
+ pub use version::*;
+ #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
++#[cfg(not(feature = "native"))]
+ mod bridge_generated;
++#[cfg(feature = "native")]
++pub mod native;
+ #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+ pub mod flutter;
+ #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+diff --git a/src/flutter.rs b/src/flutter.rs
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -3,6 +3,9 @@
+     flutter_ffi::{EventToUI, SessionID},
+     ui_session_interface::{io_loop, InvokeUiSession, Session},
+ };
++#[cfg(feature = "native")]
++use crate::native::StreamSink;
++#[cfg(not(feature = "native"))]
+ use flutter_rust_bridge::StreamSink;
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+ use hbb_common::dlopen::{
+@@ -325,6 +328,9 @@
+ impl Default for VideoRenderer {
+     fn default() -> Self {
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
++        #[cfg(feature = "native")]
++        let on_rgba_func = None;
++        #[cfg(all(not(feature = "native"), not(any(target_os = "android", target_os = "ios"))))]
+         let on_rgba_func = match &*TEXTURE_RGBA_RENDERER_PLUGIN {
+             Ok(lib) => {
+                 let find_sym_res = unsafe {
+@@ -875,7 +881,22 @@
+     fn adapt_size(&self) {}
+ 
+     #[inline]
+-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    #[cfg(feature = "native")]
++    fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
++        let handlers = self.session_handlers.read().unwrap();
++        for handler in handlers.values() {
++            if handlers.len() > 1 && !handler.displays.contains(&display) {
++                continue;
++            }
++            if let Some(stream) = &handler.event_stream {
++                stream.frame(display, rgba);
++                break;
++            }
++        }
++    }
++
++    #[inline]
++    #[cfg(not(any(feature = "native", target_os = "android", target_os = "ios")))]
+     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
+         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -14,6 +14,9 @@
+     input::*,
+     ui_interface::{self, *},
+ };
++#[cfg(feature = "native")]
++use crate::native::{StreamSink, SyncReturn};
++#[cfg(not(feature = "native"))]
+ use flutter_rust_bridge::{StreamSink, SyncReturn};
+ use hbb_common::{
+     config::{self, LocalConfig, PeerConfig, PeerInfoSerde},
+diff --git a/src/ui_interface.rs b/src/ui_interface.rs
+--- a/src/ui_interface.rs
++++ b/src/ui_interface.rs
+@@ -188,6 +188,9 @@
+ 
+ #[inline]
+ pub fn use_texture_render() -> bool {
++    if cfg!(feature = "native") {
++        return false;
++    }
+     #[cfg(target_os = "android")]
+     return false;
+     #[cfg(target_os = "ios")]
+diff --git a/src/client.rs b/src/client.rs
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2752,7 +2752,8 @@
+         let luid = Self::get_adapter_luid();
+         log::info!("new video handler for display #{_display}, format: {format:?}, luid: {luid:?}");
+         let rgba_format =
+-            if cfg!(feature = "flutter") && (cfg!(windows) || cfg!(target_os = "linux")) {
++            if cfg!(feature = "native")
++                || cfg!(feature = "flutter") && (cfg!(windows) || cfg!(target_os = "linux")) {
+                 ImageFormat::ABGR
+             } else {
+                 ImageFormat::ARGB
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -4062,7 +4062,7 @@
+     ))
+ }
+ 
+-#[cfg(not(feature = "flutter"))]
++#[cfg(any(feature = "native", not(feature = "flutter")))]
+ pub fn handle_service_control() -> Option<std::process::ExitCode> {
+     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--service-control")) {
+         return None;

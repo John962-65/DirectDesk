@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from desktop_e2e import DRAG_SOURCE, Screen, background, run, wait
+from desktop_e2e import DRAG_SOURCE, Screen, activate_accessibility, background, run, wait
 
 HERE = Path(__file__).resolve()
 SIDES = ("desk", "screen")
@@ -98,9 +98,11 @@ def edge_drop(screen, root, win, case):
                 time.sleep(.19)
                 run(["xdotool", "mousemove", str(x), "450"])
             screen.wait("LAN edge drop target", target_visible, timeout=8)
+            print("LAN edge drop target mapped", file=sys.stderr, flush=True)
         finally:
             run(["xdotool", "mouseup", "1"])
-        screen.see("确认发送")
+        screen.wait("LAN transfer review",lambda:screen.find("确认发送"),timeout=9)
+        print("LAN file list awaiting approval", file=sys.stderr, flush=True)
         assert not target_visible()
     return digests(sources)
 
@@ -111,13 +113,12 @@ def digests(paths):
 
 def desktop(bundle, side):
     isolated()
-    import pyatspi
 
     run(["gnome-keyring-daemon", "--unlock", "--components=secrets"],
         input=secrets.token_bytes(24).hex().encode())
     run(["gsettings", "set", "org.gnome.desktop.interface", "toolkit-accessibility", "true"])
-    pyatspi.Registry.getDesktop(0)
-    runner = bundle / "rustdesk"
+    activate_accessibility()
+    runner = bundle / "directdesk"
     config = Path(os.environ["XDG_CONFIG_HOME"])
     entry = config / "autostart/directdesk-lan-screen.desktop"
     downloads = Path.home() / "Downloads"
@@ -142,10 +143,10 @@ def desktop(bundle, side):
                         assert cmd == [str(runner), "--lan-screen"]
                     client = background(stack, cmd)
                     screen = Screen(client)
-                    screen.see("局域网跨屏")
+                    screen.see("鼠标跨屏")
                     if op == "launch":
-                        screen.click("局域网跨屏")
-                        screen.see("启用局域网跨屏")
+                        screen.click("鼠标跨屏")
+                        screen.see("启用鼠标跨屏")
                     else:
                         wins = run(["xdotool", "search", "--pid", str(client.pid), "--name", ".+"]).splitlines()
                         assert wins
@@ -155,8 +156,8 @@ def desktop(bundle, side):
                         screen.wait("login starts minimized", minimized, timeout=8)
                 elif op == "open":
                     run(["xdotool", "windowactivate", win])
-                    screen.click("局域网跨屏")
-                    screen.see("启用局域网跨屏")
+                    screen.click("鼠标跨屏")
+                    screen.see("启用鼠标跨屏")
                 elif op == "click":
                     screen.click(*args)
                 elif op == "see":
@@ -182,7 +183,7 @@ def desktop(bundle, side):
                     else:
                         data = False
                 elif op == "phase":
-                    known = ["正在跨屏","已连接","待连接","已暂停","重新搜索","检查鼠标权限","自动重试",
+                    known = ["正在跨屏","已连接","等待对方上线","已暂停","重新搜索","检查鼠标权限","自动重试",
                              "正在验证","允许本地网络","局域网端口","等待桌面","已锁定","请连接",
                              "权限已禁用","已取消","正在读取","正在使用中","已失效","已过期"]
                     data = [word for word in known if screen.find(word)]
@@ -229,6 +230,8 @@ class Login:
             line = self.child.stdout.readline()
             if not line:
                 raise RuntimeError(f"{self.name} stopped during {args[0]}")
+            if line.startswith(("TIMEOUT ", "Client accessibility nodes")):
+                print(line.strip(), flush=True)
             if line.startswith("LAN_TEST "):
                 data = json.loads(line[9:])
                 break
@@ -270,23 +273,22 @@ def test(bundle):
         for node in (desk, other):
             node("launch")
             assert not node("startup") and not node("profile")
-            node("click", "启用局域网跨屏")
+            node("click", "启用鼠标跨屏")
         print("Two clean GUI logins, discovery opt-in", flush=True)
 
         def request():
-            desk("click", "连接此电脑")
-            desk("click", "请求配对")
+            desk("click", "配对", True)
             assert desk("code") == other("code")
-            desk("click", "数字一致，确认配对")
+            desk("click", "一致，确认配对")
             desk("see", "等待对方确认")
             assert not desk("profile") and not other("profile")
         request()
-        other("click", "取消配对")
-        desk("see", "连接此电脑")
+        other("click", "拒绝", True)
+        desk("see", "配对", True)
         assert not desk("startup") and not other("profile")
         print("SAS comparison, one-sided approval and refusal", flush=True)
         request()
-        other("click", "数字一致，允许控制")
+        other("click", "一致，确认配对")
 
         def ready():
             def online():
@@ -366,7 +368,7 @@ def test(bundle):
         assert other("pointer") == [350, 320, False]
         desk("mouse", "key", "--delay", 120, "Escape")
         other("click", "拒绝接收")
-        desk("see", "已取消本次传输")
+        desk("see", "传输已取消")
         assert not other("downloads")
         print("LAN transfer declined locally with remote pointer blocked", flush=True)
         offer("offline")
@@ -394,22 +396,22 @@ def test(bundle):
         print("LAN transfer kept pointer live at 24 Mbit/s and cleaned staging files after loss", flush=True)
         expected = offer("accept")
         other("click", "保存到下载目录")
-        desk("see", "文件发送完成")
-        other("see", "已接收文件")
+        desk("see", "文件已发送")
+        other("see", "文件已接收")
         assert other("downloads") == expected
         print("LAN transfer reconnect, edge drop, both approvals and SHA-256 passed", flush=True)
         enter()
         desk("mouse", "key", "--delay", 120, "Escape")
         wait("pointer works after transfer", lambda: desk("pointer")[0] > WIDTH - 50, 5)
-        other("click", "解除配对", True)
-        other("click", "确认解除")
-        desk("see", "待连接")
+        other("click", "取消配对", True)
+        other("click", "确认取消配对")
+        desk("see", "等待对方上线")
         assert not other("startup") and not other("profile")
-        other("click", "启用局域网跨屏")
+        other("click", "启用鼠标跨屏")
         time.sleep(3)
-        assert not other("profile") and not other("visible", "数字一致，允许控制")
-        desk("click", "解除配对", True)
-        desk("click", "确认解除")
+        assert not other("profile") and not other("visible", "一致，确认配对")
+        desk("click", "取消配对", True)
+        desk("click", "确认取消配对")
         assert not desk("startup") and not desk("profile")
         print("Revocation, re-enrollment isolation and startup cleanup passed", flush=True)
 

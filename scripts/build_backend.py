@@ -1,12 +1,14 @@
-"""Build the integrated Flutter bundle after scripts/prepare_backend.py and FRB generation."""
+"""Build the native DirectDesk Rust application and stage its pinned sidecars."""
 import os
 from pathlib import Path
 import platform
+import plistlib
+import shutil
 import subprocess
+import tempfile
 import sys
 
-from baseline_build import main as build_bundle
-from prepare_backend import DESKTOP
+from prepare_backend import DESKTOP, ROOT
 from stage_sidecar import stage
 
 
@@ -27,17 +29,92 @@ def check_linux_codecs():
         raise RuntimeError("Incomplete FFmpeg hardware support: " + ", ".join(sorted(missing)))
 
 
-def main():
-    # Match RustDesk's desktop targets. The VRAM path uses Windows D3D11.
-    features = "flutter,hwcodec"
+FEATURES = "native,hwcodec"
+BUNDLE = ROOT / "build/native"
+
+
+def mac_bundle(release, bundle):
+    contents = bundle / "DirectDesk.app/Contents"
+    macos = contents / "MacOS"
+    resources = contents / "Resources"
+    for folder in (macos, resources):
+        folder.mkdir(parents=True)
+    shutil.copy2(release / "directdesk", macos / "DirectDesk")
+    shutil.copy2(release / "service", macos / "service")
+    shutil.copy2(DESKTOP / "flutter/macos/Runner/AppIcon.icns", resources)
+    info = {
+        "CFBundleName": "DirectDesk", "CFBundleExecutable": "DirectDesk",
+        "CFBundleIdentifier": "io.github.john962-65.directdesk", "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "1",
+        "CFBundleIconFile": "AppIcon.icns", "NSHighResolutionCapable": True,
+        "CFBundleURLTypes": [{"CFBundleURLSchemes": ["directdesk"]}],
+        "NSMicrophoneUsageDescription": "DirectDesk uses the microphone for remote audio.",
+        "NSCameraUsageDescription": "DirectDesk shares the camera with an authorized peer.",
+        "NSLocalNetworkUsageDescription": "DirectDesk connects to devices on this LAN.",
+    }
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    subprocess.run(["codesign", "--force", "--sign", "-", macos / "service"], check=True)
+    return resources
+
+
+def build_bundle():
+    env = os.environ.copy()
+    env["DIRECTDESK_REVISION"] = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], text=True, cwd=ROOT
+    ).strip()
+    env.setdefault("CARGO_TARGET_DIR", str(DESKTOP / "target"))
+    release = Path(env["CARGO_TARGET_DIR"]).resolve() / "release"
+    env["CARGO_TARGET_DIR"] = str(release.parent)
+    if not env.get("DIRECTDESK_RELEASE_TAG"):
+        env.pop("DIRECTDESK_RELEASE_TAG", None)
+
+    def build(*options):
+        subprocess.run(["cargo", "build", "--locked", "--release", *options],
+                       cwd=ROOT, env=env, check=True)
+
+    if sys.platform == "darwin":
+        env.setdefault("MACOSX_DEPLOYMENT_TARGET", "11.0")
+        build("-p", "rustdesk", "--bin", "service", "--features", FEATURES)
     if sys.platform == "win32":
-        features += ",vram"
+        build("-p", "dylib_virtual_display")
+    build("-p", "directdesk")
+    with tempfile.TemporaryDirectory(dir=BUNDLE.parent) as tmp:
+        work = Path(tmp)
+        bundle = work / "bundle"
+        bundle.mkdir()
+        resources = bundle
+        if sys.platform == "darwin":
+            resources = mac_bundle(release, bundle)
+        elif sys.platform == "win32":
+            shutil.copy2(release / "directdesk.exe", bundle / "DirectDesk.exe")
+            shutil.copy2(release / "dylib_virtual_display.dll", bundle)
+            shutil.copy2(DESKTOP / "src/version.rs", BUNDLE.parent / "windows-version.rs")
+        else:
+            shutil.copy2(release / "directdesk", bundle)
+        stage(resources / "sidecar", work_dir=work, cache_dir=BUNDLE.parent / "sidecar-cache")
+        if sys.platform == "darwin":
+            app = bundle / "DirectDesk.app"
+            subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+        previous = work / "previous"
+        if BUNDLE.exists():
+            os.replace(BUNDLE, previous)
+        try:
+            os.replace(bundle, BUNDLE)
+        except OSError:
+            if previous.exists() and not BUNDLE.exists():
+                os.replace(previous, BUNDLE)
+            raise
+    print("Built", BUNDLE)
+
+
+def main():
     if sys.argv[1:] == ["--print-features"]:
-        print(features)
+        print(FEATURES)
         return
     if sys.platform == "linux" and platform.machine() == "x86_64":
         check_linux_codecs()
-    build_bundle(DESKTOP, stage, features)
+    build_bundle()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["build/directlink/crates/directlink-core", "build/directlink/crates/directlink-platform", "build/directlink/crates/directlink-bridge", "build/rustdesk", "build/rustdesk/libs/scrap", "build/rustdesk/libs/hbb_common", "build/rustdesk/libs/base", "build/rustdesk/libs/enigo", "build/rustdesk/libs/clipboard", "build/rustdesk/libs/virtual_display", "build/rustdesk/libs/virtual_display/dylib", "build/rustdesk/libs/portable", "build/rustdesk/libs/remote_printer"]
-default-members = ["build/rustdesk"]
+members = ["crates/directdesk", "build/directlink/crates/directlink-core", "build/directlink/crates/directlink-platform", "build/directlink/crates/directlink-bridge", "build/rustdesk", "build/rustdesk/libs/scrap", "build/rustdesk/libs/hbb_common", "build/rustdesk/libs/base", "build/rustdesk/libs/enigo", "build/rustdesk/libs/clipboard", "build/rustdesk/libs/virtual_display", "build/rustdesk/libs/virtual_display/dylib", "build/rustdesk/libs/portable", "build/rustdesk/libs/remote_printer"]
+default-members = ["crates/directdesk"]
 exclude = ["build/hwcodec", "build/webrtc", "upstream/directlink", "upstream/rustdesk", "build/rustdesk/vdi/host"]
 
 [workspace.package]

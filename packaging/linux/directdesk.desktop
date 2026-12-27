@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=DirectDesk
-Comment=Connect to a paired private-network desktop
+Comment=Connect by device ID, private network or LAN mouse sharing
 Exec=directdesk
 Icon=directdesk
 Terminal=false

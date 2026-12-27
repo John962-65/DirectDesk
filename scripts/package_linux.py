@@ -14,9 +14,9 @@ RUNTIME_URL = "https://github.com/AppImage/type2-runtime/releases/download/20251
 RUNTIME_SHA256 = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
 DEPENDS = ("init-system-helpers, libgtk-3-0t64 | libgtk-3-0, libxtst6, libxfixes3, "
            "libxdo3 | libxdo4, libxcb-randr0, libxcb-shm0, libxcb-shape0, libxcb-xfixes0, "
-           "libasound2t64 | libasound2, libpulse0, libxkbcommon0, libgl1, libdrm2, "
+           "libasound2t64 | libasound2, libpulse0, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1, libdrm2, "
            "libva2, libva-drm2, libva-x11-2, "
-           "libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libayatana-appindicator3-1")
+           "libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libayatana-appindicator3-1\nRecommends: fonts-noto-cjk")
 
 
 def run(*args, cwd=None, **kwargs):
@@ -42,11 +42,10 @@ def package_modes(root):
 def check_desktop(tree, bundle):
     payload = tree / PAYLOAD
     check_payload(payload, "linux-x64")
-    for installed, original in [("directdesk", "rustdesk"), ("lib/librustdesk.so", "lib/librustdesk.so"),
-                                ("lib/libtexture_rgba_renderer_plugin.so", "lib/libtexture_rgba_renderer_plugin.so"),
-                                ("data/flutter_assets/NOTICES.Z", "data/flutter_assets/NOTICES.Z")]:
-        if digest(payload / installed) != digest(bundle / original):
-            raise ValueError(f"Incorrect Linux package contents: {installed}")
+    if digest(payload / "directdesk") != digest(bundle / "directdesk"):
+        raise ValueError("Incorrect Linux desktop executable")
+    if any("flutter" in item.name.lower() for item in payload.rglob("*") if "licenses" not in item.parts):
+        raise ValueError("Unexpected Dart runtime in native desktop")
 
 
 def deb(work, tree, tag, out, bundle):
@@ -57,7 +56,7 @@ def deb(work, tree, tag, out, bundle):
         f"Package: directdesk\nVersion: {deb_version}\nSection: net\nPriority: optional\n"
         f"Architecture: amd64\nMaintainer: DirectDesk contributors <John962-65@users.noreply.github.com>\n"
         f"Depends: {DEPENDS}\nHomepage: https://github.com/John962-65/DirectDesk\n"
-        "Description: Remote desktop over a paired private network\n")
+        "Description: Remote desktop, private networking and LAN mouse sharing\n")
     for name in ("postinst", "prerm", "postrm"):
         install(LINUX / name, control / name, 0o755)
     unit = Path("lib/systemd/system/directdesk.service")
@@ -135,13 +134,12 @@ def main():
     version(args.tag)
     args.output.mkdir(parents=True, exist_ok=True)
     prefix = f"DirectDesk-{args.tag[1:]}-linux-x64"
-    bundle = DESKTOP / "flutter/build/linux/x64/release/bundle"
+    bundle = DESKTOP.parent / "native"
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         work = Path(tmp).resolve()
         tree = work / "debian"
         payload = tree / PAYLOAD
         shutil.copytree(bundle, payload, symlinks=True)
-        (payload / "rustdesk").rename(payload / "directdesk")
         stage_licenses(payload / "licenses")
         app = work / "AppDir"
         shutil.copytree(tree, app, symlinks=True)

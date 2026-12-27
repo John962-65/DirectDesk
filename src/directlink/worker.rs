@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(feature = "native")]
+use crate::native::StreamSink;
+#[cfg(not(feature = "native"))]
 use flutter_rust_bridge::StreamSink;
 use hbb_common::{
     config::Config,
