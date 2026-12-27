@@ -91,12 +91,12 @@ def window_rates(screen, display, resolution):
 
     width, height = map(int, resolution.split("x"))
     assert display == ":70" and os.environ["DISPLAY"] != display
-    monitor = screen.see("FPS")
+    screen.see("FPS")
     rates = []
     updates = []
 
     # A single scanline through the moving bands avoids transferring the
-    # entire Flutter surface on every poll. Only aggregate counts leave here.
+    # entire native surface on every poll. Only aggregate counts leave here.
     x11 = ctypes.CDLL("libX11.so.6")
     ptr = ctypes.c_void_p
     win = ctypes.c_ulong
@@ -132,7 +132,10 @@ def window_rates(screen, display, resolution):
                         count += 1
                     previous = pixels
                     time.sleep(0.003)
-                match = re.search(r"\bFPS\s+(\d+)\b", monitor.name or "")
+                # The egui toolbar replaces its accessibility node as the
+                # live measurements change. Read this second's label.
+                monitor = screen.see("FPS")
+                match = re.search(r"\b(\d+)\s+FPS\b", monitor.name or "")
                 assert match, "missing FPS row in quality monitor"
                 rates.append(int(match[1]))
                 updates.append(count)
