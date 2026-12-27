@@ -36,6 +36,7 @@ def main():
         plist = plistlib.loads(info.read_bytes())
         plist.update(CFBundleName="DirectDesk", CFBundleDisplayName="DirectDesk", CFBundleExecutable="DirectDesk",
                      CFBundleIdentifier="io.github.john962-65.directdesk", CFBundleShortVersionString=".".join(parts.groups()[:3]))
+        plist["NSLocalNetworkUsageDescription"] = "DirectDesk discovers and connects computers on this LAN for mouse sharing."
         for item in plist.get("CFBundleURLTypes", []):
             item.update(CFBundleURLName=plist["CFBundleIdentifier"], CFBundleURLSchemes=["directdesk"])
         info.write_bytes(plistlib.dumps(plist))

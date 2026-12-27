@@ -39,6 +39,11 @@ fn unavailable() -> hbb_common::anyhow::Error {
 }
 
 pub(crate) fn startup() -> ResultType<()> {
+    // A native ID server, a private network and a LAN screen pair have
+    // independent lifecycles. Resume even if the DirectLink service is down.
+    if cross_screen::lan::request(cross_screen::lan::Request::Status).is_err() {
+        log::warn!("LAN screen profile unavailable");
+    }
     let (home, bins) = paths()?;
     // The FFI entry can be called from a Tokio thread. Perform the one-shot probe on its own runtime.
     let attach = service::installed_owner()
@@ -149,13 +154,22 @@ pub(crate) fn request(input: String) -> ResultType<String> {
     #[serde(untagged, deny_unknown_fields)]
     enum Request {
         Network(Command),
-        Pointer { cross_screen: cross_screen::Request },
+        Pointer {
+            cross_screen: cross_screen::Request,
+        },
+        Lan {
+            lan_screen: cross_screen::lan::Request,
+        },
     }
     let command =
         match serde_json::from_str(&input).map_err(|_| anyhow!("invalid DirectLink request"))? {
             Request::Pointer { cross_screen } => return cross_screen::handle(cross_screen),
+            Request::Lan { lan_screen } => return cross_screen::lan::request(lan_screen),
             Request::Network(command) => command,
         };
+    if matches!(command, Command::Shutdown) {
+        cross_screen::shutdown();
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     sender()?
         .try_send(Work::Execute(command, tx))

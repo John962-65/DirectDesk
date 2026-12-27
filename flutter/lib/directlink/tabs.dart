@@ -19,12 +19,13 @@ import '../models/state_model.dart';
 import 'backend.dart';
 import 'controller.dart';
 import 'id_connect.dart';
+import 'lan_files.dart';
 import 'models.dart';
 import 'page.dart';
 import 'session_metrics.dart';
 
-Widget directLinkScope(Widget child) =>
-    ChangeNotifierProvider(create: (_) => DirectLinkController(), child: child);
+Widget directLinkScope(Widget child) => ChangeNotifierProvider(
+    create: (_) => DirectLinkController(), child: LanDropHost(child: child));
 
 Widget _idConnect(void Function(String, String, {String loginMethod}) open,
     VoidCallback? openSecurity) {

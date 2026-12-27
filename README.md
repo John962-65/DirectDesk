@@ -78,7 +78,17 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「设置 → 常规 → We
 | 社区公共打洞 | 客户端保留 `private_mode=true` 和 `p2p_only=true`。公共种子帮助发现与打洞，业务流量端到端加密并仅走直连。无法打洞时连接可能失败。 |
 | 自建/自营中继 | 客户端与中继使用同一私网身份，`private_mode=true`、`p2p_only=false`。能直连时走 P2P，直连受阻时可经自营中继。 |
 
-### 鼠标跨屏与文件传输
+### 局域网独立跨屏
+
+1. 两台电脑接入同一个局域网，可以一台用网线、一台用 Wi-Fi。分别在侧边栏打开 **局域网跨屏**，启用开关。首次搜索持续两分钟，超时可点 **重新搜索**。
+2. 在接有鼠标的电脑上选择另一台，按实际摆放位置选左、右、上或下。核对两边显示的十位数字，一致时在 60 秒内分别确认。接收端将允许这台电脑移动鼠标、点击和拖动。
+3. 两端都保留 **登录系统后自动连接**，下次进入图形桌面后 DirectDesk 会最小化启动并自动连接。无需输入设备 ID、建立私网或打开远控画面。系统可能另行要求允许本地网络或鼠标权限。
+4. 从所选屏幕边缘停留约 180 毫秒跨过去，沿接缝移回。断网后释放鼠标，恢复同一网段后自动连接。可在任一端暂停或 **解除配对**。换控制方向或更换设备时，先在两端解除配对。
+5. 要传文件，在控制端按住文件拖向选定边缘，投放区出现后松手。也可以从任一端的 **局域网跨屏 → 选择文件** 发起。核对文件名后点 **确认发送**。接收方在本机选择保存目录或点 **保存到下载目录**。Wayland 请使用文件选择按钮。单次最多 128 个普通文件，已有同名文件时需另选目录。文件选择和接收确认期间，共享鼠标暂停操作接收端，请用本机输入设备确认。
+
+仅在可互访、允许广播的同一 IPv4 本地网段使用，防火墙需允许 DirectDesk 在受信任局域网使用 UDP 和 TCP 45471。访客网络的设备隔离可能阻止发现。每次连接一对电脑。macOS 需要辅助功能权限，Linux Wayland 需要桌面门户授权，系统可能在重新登录后再次询问。
+
+### 远控会话中的鼠标跨屏与文件传输
 
 两台电脑摆在一起时，先通过设备 ID 或私网设备卡片登录远程桌面。在远控工具栏选择 **鼠标跨屏**，指定远端屏幕的位置并开启。每次会话默认关闭，每次可控制一台电脑的一块显示器。
 
@@ -157,7 +167,11 @@ DirectDesk tries the private path for up to three seconds before login. If the f
 
 Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
 
-**Mouse sharing across screens.** Authenticate by ID or a private device card. Choose **鼠标跨屏** (Mouse sharing) in the remote toolbar, select where the remote display sits and enable sharing. Pause at that physical edge for 180 ms. Move back across the seam to return. The corners have a 24 px dead zone. One remote display is active per session. Changing tabs, disconnecting or losing control permission ends sharing. If the remote desktop goes silent for about three seconds, the pointer returns locally. Enable sharing again after reconnection.
+**Independent LAN mouse sharing.** Enable **局域网跨屏** (LAN mouse) on both computers on the same local IPv4 subnet. Wired and wireless links can mix. On the computer with the mouse, select the other computer and its physical direction. Compare the ten digits on both displays and confirm on both within 60 seconds. Keep **登录系统后自动连接** (Connect at login) enabled on both for a minimized launch and automatic reconnect after desktop login. Discovery lasts two minutes and can be restarted. Allow local UDP broadcasts and TCP on port 45471 on the trusted LAN. No ID server, private network membership or video session is required. Either user can pause or remove the pair. Only one controller and one receiving desktop are active. OS input permissions may require another prompt.
+
+Drag files to the chosen edge on the controlling desktop and release over the drop target. Either computer can also choose **选择文件** (Choose files). Confirm the list on the sender and choose a destination on the receiver using its own input devices. Each transfer accepts up to 128 regular files. Choose another directory if a file already exists. On Wayland, use the file picker.
+
+**Mouse sharing in a remote session.** Authenticate by ID or a private device card. Choose **鼠标跨屏** (Mouse sharing) in the remote toolbar, select where the remote display sits and enable sharing. Pause at that physical edge for 180 ms. Move back across the seam to return. The corners have a 24 px dead zone. One remote display is active per session. Changing tabs, disconnecting or losing control permission ends sharing. If the remote desktop goes silent for about three seconds, the pointer returns locally. Enable sharing again after reconnection.
 
 **Platform controls.** Windows, macOS and Linux X11 support **Esc** to return and **Shift** at the edge to open the file window. Grant Accessibility permission on macOS. On Wayland, allow pointer capture through a desktop with InputCapture and EIS. Move back through the seam or let the pointer rest for 30 seconds. The file window also works without the portal.
 

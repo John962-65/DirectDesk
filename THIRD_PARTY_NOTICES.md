@@ -8,6 +8,7 @@ DirectDesk is an independently packaged remote desktop application. Its integrat
 | WebRTC.rs 0.13.0 | RustDesk fork at `49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63`. The [webrtc-util 0.11.0 patch](patches/webrtc-util-udp-device.patch) adds per-trial IPv4 socket binding on Linux and Windows. The [webrtc-ice 0.13.0 patch](patches/webrtc-ice-stun.patch) adds validated STUN retries, staggered local port blocks, paced dual-stack checks and measured-RTT nomination for authenticated ID trials. | MIT or Apache-2.0. [Source](https://github.com/rustdesk-org/webrtc/tree/49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63) |
 | DirectLink core-v0.2.0 | Commit `be56eb8113f421365843c9314fe7324ab55dc128`. The desktop embeds the bridge, core and platform crates plus the `m4`, `routes`, `campus`, `child-wait`, `wake`, `proxy` and `ice` overlays in `patches/directlink-core-v0.2.0-*.patch`. The optional Linux tunnel CLI and installer come directly from the pinned commit. | Apache-2.0. [Source and license](https://github.com/John962-65/DirectLink/tree/be56eb8113f421365843c9314fe7324ab55dc128) |
 | EasyTier 2.6.4 | Commit `8428a89d2dabc94c97d370ec607c6ca142473626`. Linux x64 uses the DirectDesk UDP binding and recovery patch. Linux arm64 and macOS use upstream release executables. Windows distributes the pair built with the DirectDesk Zero-Npcap patch described below. They run as separate processes. | LGPL-3.0 with incorporated GPL-3.0 terms. Copyright EasyTier contributors. [Source](https://github.com/EasyTier/EasyTier/tree/8428a89d2dabc94c97d370ec607c6ca142473626) · [Release archives](https://github.com/EasyTier/EasyTier/releases/tag/v2.6.4) |
+| LAN mouse sharing | [snow 0.10.3](https://crates.io/crates/snow/0.10.3) implements the Noise XX handshake and the encrypted transport for independently paired desktops. | MIT, Copyright (c) 2021 Jake McGinty. |
 | Linux pointer sharing | [x11rb 0.13.1](https://crates.io/crates/x11rb/0.13.1) for X11, [ashpd 0.9.3](https://crates.io/crates/ashpd/0.9.3) and [reis 0.4.0](https://crates.io/crates/reis/0.4.0) for Wayland portal and EIS support. Exact archive checksums in Cargo.lock. | x11rb MIT or Apache-2.0. ashpd and reis MIT. |
 | desktop_drop 0.4.4 | The [pinned Flutter plugin](https://pub.dev/packages/desktop_drop/versions/0.4.4) is patched in a private build directory for window-specific drops and copy-only transfers. DirectDesk adds a [temporary drop target](src/cross_drop) at the active display edge. | Apache-2.0. [Plugin patch](patches/desktop-drop-0.4.4.patch) |
 | Flutter 3.24.5 and Dart packages | Flutter engine, framework and locked plugins provide the desktop UI. Flutter embeds its generated package notices in the bundle (`NOTICES.Z`). The Windows engine archive is pinned by SHA-256 in the workflow. | Flutter BSD-3-Clause and the individual Dart/plugin licenses. [Framework](https://github.com/flutter/flutter/tree/3.24.5) · [Windows engine](https://github.com/rustdesk/engine) |
@@ -27,9 +28,9 @@ Check out the EasyTier commit above, apply the patch from the **same DirectDesk 
 
 To build a modified Windows pair for your distribution, use the same build recipe and update your distribution's archive, executable pins and embedded expected hashes in DirectLink to match the new binaries. The full license texts and upstream copyright notices accompany the installers and the release license archive. [DirectDesk release build](https://github.com/John962-65/DirectDesk/blob/main/.github/workflows/release.yml)
 
-## Wayland pointer support
+## LAN and Wayland pointer support
 
-The MIT terms below cover ashpd, Copyright (c) 2020 Bilal Elmoussaoui, and reis, by the reis contributors.
+The MIT terms below cover snow, Copyright (c) 2021 Jake McGinty, ashpd, Copyright (c) 2020 Bilal Elmoussaoui, and reis, by the reis contributors.
 
 ~~~text
 MIT License

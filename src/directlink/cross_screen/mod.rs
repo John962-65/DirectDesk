@@ -1,6 +1,7 @@
 //! Mouse handoff runs in the interactive GUI, never in the service or on a peer request.
 mod files;
 mod geometry;
+pub(super) mod lan;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod native;
@@ -103,6 +104,25 @@ enum Input {
     Escape,
 }
 
+// The interactive desktop has one physical pointer. Never run two captures
+// or capture the motions injected by an independent LAN receiver.
+struct PointerLease;
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl PointerLease {
+    fn acquire() -> ResultType<Self> {
+        use std::sync::atomic::Ordering;
+        BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| anyhow!("pointer busy"))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for PointerLease {
+    fn drop(&mut self) {
+        BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
 
 // A healthy authenticated desktop exchanges delay probes every second, even
@@ -140,6 +160,7 @@ impl Owner {
 }
 
 pub(super) fn shutdown() {
+    lan::shutdown();
     if let Some(owner) = OWNER.lock().unwrap().take() {
         if owner.stop().is_err() {
             hbb_common::log::warn!("Cross-screen pointer closed unexpectedly");
@@ -190,17 +211,19 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
             let thread = thread::Builder::new()
                 .name("screen-edge".into())
                 .spawn(move || {
+                    let _lease = PointerLease::acquire()?;
+                    let target = Desktop { session, id };
                     #[cfg(target_os = "linux")]
                     if crate::platform::linux::current_is_wayland()
                         || !crate::platform::linux::is_x11()
                     {
                         control.lock().unwrap().status = Status::Authorizing;
                         ready.send("authorizing")?;
-                        return wayland::run(&control, &session, id, remote, edge);
+                        return wayland::run(&control, &target, remote, edge);
                     }
                     let mut pointer = native::Pointer::open()?;
                     ready.send("local")?;
-                    run(&mut pointer, &control, &session, id, remote, edge)
+                    run(&mut pointer, &control, &target, remote, edge)
                 })?;
             let next = Owner {
                 sharing: SessionID::new_v4(),
@@ -257,27 +280,49 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
     Ok(serde_json::to_string(result)?)
 }
 
-fn active_session(state: &Mutex<State>, session: &FlutterSession, id: SessionID) -> bool {
-    let (last, round) = {
-        let state = state.lock().unwrap();
-        (state.last_poll, state.round)
-    };
-    last.is_some_and(|poll| poll.elapsed() <= Duration::from_secs(4))
-        && allowed_round(session, id) == Some(round)
+trait Target {
+    fn alive(&self, state: &Mutex<State>) -> bool;
+    fn send(&self, mask: i32, x: i32, y: i32);
+    fn files(&self) -> bool;
+    fn leave(&self) {}
+}
+
+struct Desktop {
+    session: FlutterSession,
+    id: SessionID,
+}
+
+impl Target for Desktop {
+    fn alive(&self, state: &Mutex<State>) -> bool {
+        let (last, round) = {
+            let state = state.lock().unwrap();
+            (state.last_poll, state.round)
+        };
+        last.is_some_and(|poll| poll.elapsed() <= Duration::from_secs(4))
+            && allowed_round(&self.session, self.id) == Some(round)
+    }
+
+    fn send(&self, mask: i32, x: i32, y: i32) {
+        self.session
+            .send_mouse(mask, x, y, false, false, false, false);
+    }
+
+    fn files(&self) -> bool {
+        *self.session.server_file_transfer_enabled.read().unwrap()
+    }
 }
 
 fn run(
     pointer: &mut native::Pointer,
     state: &Mutex<State>,
-    session: &FlutterSession,
-    id: SessionID,
+    session: &dyn Target,
     remote: Rect,
     edge: Edge,
 ) -> ResultType<()> {
     let mut dwell = Dwell::default();
     let mut drag = Dwell::default();
     let mut capture: Option<Capture> = None;
-    while active_session(state, session, id) {
+    while session.alive(state) {
         if let Some(active) = &mut capture {
             for event in pointer.events()? {
                 if active.process(event) {
@@ -294,7 +339,7 @@ fn run(
             // Keep native drag ownership in the source application. A drag
             // must approach from inside the display before we offer a target.
             let now = Instant::now();
-            let can_drop = sample.dragging && *session.server_file_transfer_enabled.read().unwrap();
+            let can_drop = sample.dragging && session.files();
             if drag.ready(
                 edge,
                 local,
@@ -319,7 +364,7 @@ fn run(
                 geometry::DWELL,
             ) {
                 if sample.shift {
-                    if *session.server_file_transfer_enabled.read().unwrap() {
+                    if session.files() {
                         state.lock().unwrap().status = Status::Files;
                     }
                 } else {
@@ -342,7 +387,7 @@ fn run(
 }
 
 struct Capture<'a> {
-    session: &'a FlutterSession,
+    session: &'a dyn Target,
     edge: Edge,
     local: Rect,
     remote: Rect,
@@ -351,13 +396,7 @@ struct Capture<'a> {
 }
 
 impl<'a> Capture<'a> {
-    fn enter(
-        session: &'a FlutterSession,
-        edge: Edge,
-        local: Rect,
-        remote: Rect,
-        at: Point,
-    ) -> Self {
+    fn enter(session: &'a dyn Target, edge: Edge, local: Rect, remote: Rect, at: Point) -> Self {
         let pos = edge.crossing(local, remote, at);
         let active = Self {
             session,
@@ -372,8 +411,7 @@ impl<'a> Capture<'a> {
     }
 
     fn send(&self, mask: i32, (x, y): Point) {
-        self.session
-            .send_mouse(mask, x, y, false, false, false, false);
+        self.session.send(mask, x, y);
     }
 
     fn process(&mut self, event: Input) -> bool {
@@ -408,6 +446,7 @@ impl Drop for Capture<'_> {
         for mask in self.buttons.releases() {
             self.send(mask, self.pos);
         }
+        self.session.leave();
     }
 }
 

@@ -39,7 +39,17 @@ DirectDesk's private-network path starts with TCP and UDP exposure disabled. The
 - The OS-authenticated service IPC checks the claiming account. Closing the GUI leaves a service-owned tunnel online. Administrator/root privileges, local access to the service account and access to EasyTier's own loopback RPC are part of the host trust boundary. Protect access to shared hosts accordingly.
 - Pairing data copied on Windows is marked for clipboard-history exclusion. On macOS it is marked concealed/transient. DirectDesk clears its current copy after approximately 30 seconds if unchanged. Other clipboard applications may already have read it.
 
-## Cross-screen input and files
+## Independent LAN mouse sharing
+
+The desktop user explicitly enables a two-minute discovery window. Each discovery advertises an application-specific random identifier and the OS family on directly connected private or link-local IPv4 networks. UDP source addresses supply connection candidates only. TCP listeners bind to eligible interface addresses. Both protocols use port 45471. No router mapping or Internet rendezvous is involved.
+
+The interactive applications use Noise XX (25519, ChaChaPoly, SHA-256), display ten digits from the handshake transcript and require both users to compare the same digits and approve within a minute. Check the receiver role before approval. A trusted controller can click anything available to the signed-in desktop user. Standing access is limited to mouse input and one peer in one direction. ID passwords, DirectLink trust and LAN mouse pairing are separate authorizations.
+
+Static private keys reside in the user credential store. The restricted profile records public-key fingerprints, the peer and role, a reconnect identifier, the screen position and preferences. Reconnection requires a fresh authenticated channel and the saved pin on both ends. Autostart runs as the user at graphical login. Disabling closes the session, releases held buttons and removes the login entry. Forgetting also clears the pin and removes the local identity. Revoke both ends before transferring a computer to another owner.
+
+File offers use the authenticated LAN channel. Each selection and incoming offer requires a local decision within 90 seconds. The receiving desktop releases any held buttons and ignores shared pointer events during file selection and approval. The sender only supplies base names and lengths. The local user selects a directory. Transfers use temporary files and refuse to overwrite existing files. Cancelling or disconnecting discards incomplete files and invalidates outstanding approvals. Session keys, comparison digits and file paths stay out of discovery packets and pairing profiles.
+
+## Remote-session cross-screen input and files
 
 Sharing starts with an explicit action in an authenticated desktop that grants mouse control. It ends on loss of control, tab change or disconnection. A desktop that goes silent releases the pointer after about three seconds. The desktop service cannot start local pointer sharing on a peer request.
 

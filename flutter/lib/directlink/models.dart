@@ -1,6 +1,7 @@
 enum DirectLinkSection {
   devices,
   library,
+  lanScreen,
   contacts,
   settings,
   access,

@@ -262,6 +262,7 @@ class DirectLinkController extends ChangeNotifier {
     parent = switch (value) {
       DirectLinkSection.devices ||
       DirectLinkSection.library ||
+      DirectLinkSection.lanScreen ||
       DirectLinkSection.settings =>
         null,
       DirectLinkSection.contacts => DirectLinkSection.library,

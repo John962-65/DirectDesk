@@ -6,6 +6,7 @@ import 'controller.dart';
 import 'devices_page.dart';
 import 'diagnostics_page.dart';
 import 'models.dart';
+import 'lan_screen.dart';
 import 'pairing_page.dart';
 import 'settings_page.dart';
 import 'wake_panel.dart';
@@ -139,6 +140,7 @@ class _DirectLinkPageState extends State<DirectLinkPage>
           padding: const EdgeInsets.symmetric(horizontal: 14),
           child: widget.contacts,
         ),
+      DirectLinkSection.lanScreen => LanScreenPage(api: controller.api),
       DirectLinkSection.settings =>
         SettingsPage(controller: controller, openSettings: widget.openSettings),
       DirectLinkSection.access => AccessPage(
@@ -172,7 +174,7 @@ class _DirectLinkPageState extends State<DirectLinkPage>
               }),
             ),
           ),
-        if (controller.error != null)
+        if (controller.error != null && section != DirectLinkSection.lanScreen)
           MaterialBanner(
             content: Text(controller.error!),
             leading: const Icon(Icons.info_outline),
@@ -261,6 +263,7 @@ class _Navigation extends StatelessWidget {
           const SizedBox(height: 28),
           nav(DirectLinkSection.devices, '远程控制', Icons.connected_tv_rounded),
           nav(DirectLinkSection.library, '我的设备', Icons.devices_outlined),
+          nav(DirectLinkSection.lanScreen, '局域网跨屏', Icons.mouse_outlined),
           nav(DirectLinkSection.settings, '设置', Icons.settings_outlined),
         ])),
         if (controller.status.paired || controller.status.managed)

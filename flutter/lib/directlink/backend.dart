@@ -10,6 +10,25 @@ class DirectLinkBackend {
     return jsonDecode(response);
   }
 
+  Future<Map<String, dynamic>> lanScreen(String action,
+      [Map<String, dynamic> fields = const {}]) async {
+    final response = await bind.directlinkRequest(
+        input: jsonEncode({
+      'lan_screen': {'action': action, ...fields}
+    }));
+    return jsonDecode(response) as Map<String, dynamic>;
+  }
+
+  static Future<bool> launchedForLanScreen() async {
+    try {
+      return await bind.directlinkRequest(
+              input: '{"lan_screen":{"action":"auto_launch"}}') ==
+          'true';
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<void> shutdown() async {
     try {
       await DirectLinkBackend()._call('shutdown');

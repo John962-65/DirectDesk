@@ -247,9 +247,7 @@ class Screen:
         )
 
 
-def check_view_drops(screen, win, root, host, enable_sharing):
-    """Run a GTK file drag from outside the app into the authenticated desktop."""
-    drag_source = """
+DRAG_SOURCE = """
 import gi
 import sys
 gi.require_version("Gtk", "3.0")
@@ -268,6 +266,10 @@ window.add(item)
 window.show_all()
 Gtk.main()
 """
+
+
+def check_view_drops(screen, win, root, host, enable_sharing):
+    """Run a GTK file drag from outside the app into the authenticated desktop."""
     for index, length in enumerate((25073, 65539, 42613)):
         source = root / f"拖放 {index}.bin"
         source.write_bytes(secrets.token_bytes(length))
@@ -284,7 +286,7 @@ Gtk.main()
             run(["xdotool", "windowminimize", "--sync", win])
         time.sleep(0.35)
         uris = [item.as_uri() for item in sources]
-        with subprocess.Popen(["/usr/bin/python3", "-c", drag_source, *uris]) as drag:
+        with subprocess.Popen(["/usr/bin/python3", "-c", DRAG_SOURCE, *uris]) as drag:
             try:
                 window = run(["xdotool", "search", "--sync", "--onlyvisible", "--name",
                               "^DirectDeskDragSource$"]).decode().strip()

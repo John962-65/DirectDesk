@@ -1,0 +1,23 @@
+diff --git a/flutter/lib/main.dart b/flutter/lib/main.dart
+--- a/flutter/lib/main.dart
++++ b/flutter/lib/main.dart
+@@ -24,6 +24,7 @@
+ import 'package:window_manager/window_manager.dart';
+ 
+ import 'common.dart';
++import 'directlink/backend.dart';
+ import 'consts.dart';
+ import 'mobile/pages/home_page.dart';
+ import 'mobile/pages/server_page.dart';
+@@ -157,7 +158,10 @@
+     // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
+     final handledByUniLinks = await initUniLinks();
+     debugPrint("handled by uni links: $handledByUniLinks");
+-    if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
++    if (await DirectLinkBackend.launchedForLanScreen()) {
++      await windowManager.show();
++      await windowManager.minimize();
++    } else if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
+       windowManager.hide();
+     } else {
+       windowManager.show();

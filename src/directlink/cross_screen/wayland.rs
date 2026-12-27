@@ -1,8 +1,6 @@
 //! Use only the compositor's pointer permission on Wayland. Keyboard events
 //! stay local, including the compositor's own emergency escape shortcut.
-use super::{
-    active_session, Capture, Edge, FlutterSession, Input, Point, Rect, SessionID, State, Status,
-};
+use super::{Capture, Edge, Input, Point, Rect, State, Status, Target};
 use crate::common::input::*;
 use ashpd::desktop::{
     input_capture::{Barrier, Capabilities, InputCapture},
@@ -26,8 +24,7 @@ use std::{
 
 pub(super) fn run(
     state: &Mutex<State>,
-    session: &FlutterSession,
-    id: SessionID,
+    session: &dyn Target,
     remote: Rect,
     edge: Edge,
 ) -> ResultType<()> {
@@ -41,17 +38,17 @@ pub(super) fn run(
     rt.block_on(async {
         let portal = tokio::select! {
             p = InputCapture::new() => p?,
-            _ = expired(state, session, id) => return Ok(()),
+            _ = expired(state, session) => return Ok(()),
         };
         let parent = ashpd::WindowIdentifier::default();
         let (grant, capabilities) = tokio::select! {
             r = portal.create_session(&parent, Capabilities::Pointer.into()) => r?,
-            _ = expired(state, session, id) => return Ok(()),
+            _ = expired(state, session) => return Ok(()),
         };
         let result = if capabilities.contains(Capabilities::Pointer) {
             tokio::select! {
                 r = capture(&portal, &grant, state, session, remote, edge) => r,
-                _ = expired(state, session, id) => Ok(()),
+                _ = expired(state, session) => Ok(()),
             }
         } else {
             Err(anyhow!("pointer permission denied"))
@@ -61,8 +58,8 @@ pub(super) fn run(
     })
 }
 
-async fn expired(state: &Mutex<State>, session: &FlutterSession, id: SessionID) {
-    while active_session(state, session, id) {
+async fn expired(state: &Mutex<State>, session: &dyn Target) {
+    while session.alive(state) {
         time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -184,7 +181,7 @@ async fn capture(
     portal: &InputCapture<'_>,
     grant: &Session<'_, InputCapture<'_>>,
     state: &Mutex<State>,
-    session: &FlutterSession,
+    session: &dyn Target,
     remote: Rect,
     edge: Edge,
 ) -> ResultType<()> {
