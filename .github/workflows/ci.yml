@@ -325,8 +325,18 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with: {name: test-only-guest-msi, path: fixtures}
-      - name: Validate Windows Installer extraction, install, upgrade, repair and removal
-        run: python scripts/test_guest_msi.py fixtures --install
+      - name: Check administrative extraction on a clean Windows runner
+        run: python scripts/test_guest_msi.py fixtures --stage extract
+      - name: Install the guest MSI and verify service registration
+        id: initial_install
+        run: python scripts/test_guest_msi.py fixtures --stage install
+      - name: Upgrade with the second guest directory
+        run: python scripts/test_guest_msi.py fixtures --stage upgrade
+      - name: Repair and verify the configured directory
+        run: python scripts/test_guest_msi.py fixtures --stage repair
+      - name: Remove the fixture and verify service and registry cleanup
+        if: always() && (steps.initial_install.outcome == 'success' || hashFiles('fixtures/.installed-msi') != '')
+        run: python scripts/test_guest_msi.py fixtures --stage uninstall
   gitleaks:
     runs-on: ubuntu-22.04
     timeout-minutes: 10

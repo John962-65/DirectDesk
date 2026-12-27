@@ -18,6 +18,7 @@ import configure_id_msi
 import package_linux
 import package_windows
 import stage_sidecar
+import test_guest_msi
 
 
 class WindowsInstallState(unittest.TestCase):
@@ -47,6 +48,36 @@ class WindowsInstallState(unittest.TestCase):
         for data in [b"", bytes(24), b"\x05\x00\x05\x00" + bytes(20), bytes(23)]:
             with self.assertRaises(ValueError):
                 configure_id_msi.registry_order(data, 2)
+
+    def test_guest_stage_cleanup_survives_failed_upgrade_checks(self):
+        actions = []
+
+        def install(action, package, *props):
+            actions.append((action, package.name))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(test_guest_msi, "os") as system, \
+                    patch.object(test_guest_msi, "msiexec", side_effect=install), \
+                    patch.object(test_guest_msi, "require_empty"), \
+                    patch.object(test_guest_msi, "require_installed") as check:
+                system.name = "nt"
+                test_guest_msi.run_stage(root, "install")
+                check.side_effect = [None, RuntimeError("directory check")]
+                with self.assertRaisesRegex(RuntimeError, "directory check"):
+                    test_guest_msi.run_stage(root, "upgrade")
+                test_guest_msi.run_stage(root, "uninstall")
+                self.assertEqual(actions, [("/i", "guest-0.msi"), ("/i", "guest-1.msi"), ("/x", "guest-1.msi")])
+                self.assertFalse((root / ".installed-msi").exists())
+
+    def test_installer_timeout_reports_action_without_registry_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "test.log"
+            log.write_text("Action start 12:31:02: StartServices.\nProperty(S): IdDirectory = private-data\n",
+                           encoding="utf-16")
+            message = str(test_guest_msi.installer_failure(log, "/i", "timed out"))
+            self.assertIn("StartServices", message)
+            self.assertNotIn("private-data", message)
 
     def test_install_stamp_matches_native_library(self):
         with tempfile.TemporaryDirectory() as temp:
