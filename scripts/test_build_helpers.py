@@ -256,6 +256,15 @@ class CodecGateTests(unittest.TestCase):
             nm.assert_called_with(["nm", "-g", "--defined-only",
                                    Path("fixture/installed/x64-linux/lib/libavcodec.a")], text=True)
 
+    def test_native_build_loads_engine_target_flags(self):
+        # Stop at the first Cargo invocation, before reading any build output.
+        with patch("sys.platform", "win32"), patch("subprocess.check_output", return_value="0" * 40), \
+                patch("subprocess.run", side_effect=InterruptedError) as cargo:
+            with self.assertRaises(InterruptedError):
+                build_backend.build_bundle()
+        self.assertEqual(cargo.call_args.args[0][:2], ["cargo", "build"])
+        self.assertEqual(cargo.call_args.kwargs["cwd"], build_backend.DESKTOP)
+
     def test_desktop_uses_native_session_engine_and_checks_linux_codecs(self):
         for system, machine in [("linux", "x86_64"), ("darwin", "x86_64"),
                                 ("darwin", "arm64"), ("win32", "AMD64")]:

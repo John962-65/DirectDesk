@@ -783,6 +783,23 @@ mod isolated {
                     };
                     json!({"ok":true, "value":{"error": stage}})
                 }
+                Err(error) if q["op"] == "fixture_handshake" => {
+                    // Only emit fixed stage names. Transport errors can contain
+                    // addresses and OS-specific paths.
+                    let stage = match error.to_string().as_str() {
+                        "unexpected authorization" => "unexpected_authorization",
+                        "frame before authorization" => "early_video",
+                        "native login send" => "login_send",
+                        "native session closed" => "session_closed",
+                        "closed pending login" => "pending_closed",
+                        "closed before captured frame" => "capture_closed",
+                        "native login rejected" => "login_rejected",
+                        "no native RustDesk login challenge" => "missing_challenge",
+                        _ if error.is::<tokio::time::error::Elapsed>() => "timeout",
+                        _ => "transport",
+                    };
+                    json!({"ok":false,"stage":stage})
+                }
                 Err(_) => json!({"ok":false}),
             };
             writeln!(stream, "{reply}")?;

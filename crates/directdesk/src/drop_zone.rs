@@ -18,7 +18,7 @@ struct Popup {
     position: Pos2,
     last_armed: Instant,
     #[cfg(target_os = "linux")]
-    refreshed: bool,
+    next_refresh: Instant,
 }
 
 #[derive(Default)]
@@ -55,7 +55,7 @@ impl DropZone {
                     position: egui::pos2(x as f32 / scale, y as f32 / scale),
                     last_armed: now,
                     #[cfg(target_os = "linux")]
-                    refreshed: false,
+                    next_refresh: now,
                 });
             }
         }
@@ -88,9 +88,11 @@ impl DropZone {
                 dropped(sub)
             });
         #[cfg(target_os = "linux")]
-        if !popup.refreshed && armed {
+        if armed && paths.is_empty() && now >= popup.next_refresh {
+            // Opening a viewport can trigger several immediate frames before
+            // the WM maps it. A stationary drag must still discover it later.
             engine::native::refresh_drag_target();
-            popup.refreshed = true;
+            popup.next_refresh = now + Duration::from_millis(160);
         }
         if !paths.is_empty() {
             self.0 = None;

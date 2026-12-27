@@ -35,7 +35,7 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 1. 在被控电脑的「远程控制」首页复制「本机 ID」，把它发给对方。两端需使用同一套 RustDesk ID 服务。
 2. 在主控电脑的「输入对方 ID」中输入或粘贴设备 ID，按回车或点「连接」。被控端按设置点击确认，或由主控端输入访问密码。访客无需先配对。
 3. 如果使用一次性密码，点击「显示」即可查看，15 秒后自动遮挡。前往「安全与访问 → ID 访问」管理验证方式。
-4. 远控会话在同一窗口的新标签页打开。下次可点「最近连接」中的设备，连接前核对名称下的 ID。文件传输、摄像头、终端、TCP 隧道和请求对方确认可从「更多方式」菜单选择。
+4. 远控会话在同一窗口的新标签页打开。下次可点「最近连接」中的设备，连接前核对设备 ID。文件传输、摄像头、终端、TCP 隧道和请求对方确认可从「更多方式」菜单选择。
 
 两端都升级后，若已在同一私有网、对端开启受控且存在局域网或 P2P 直连，客户端会在登录前复核 ID 与公钥并切换到私网。已登记的设备可按被控端的信任设置免密登录。在会话中再次输入相同 ID，或点击已切到私网的对应设备卡片，可回到现有标签。
 
@@ -47,32 +47,32 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 STUN 丢包后会用同一个本地端口重试。主控端按实测往返时间选择线路，交替检查 IPv4 和 IPv6。若尚未连通，双方还会在四个常见的 UDP 端口区段各尝试一个新映射。每个端口段可用同一套接字尝试最多四个本地配置的 STUN 地址。如果路由器保留了源端口，DirectDesk 会在该区段最多再尝试三个新端口。若首选线路通过小包检测后握手失败，双栈设备可单独尝试 IPv6 或 IPv4 映射。与旧版协商时仍可交换完整的线路信息。只要试连还在进行，当前桌面和输入就继续走中继。
 
-双方都升级后，「代理与加速 → ID 直连 → ID 直连尝试校内或同一上级私网」默认开启。当两台路由器位于同一上级私网且支持查询 WAN 地址时，DirectDesk 可用原有 UDP 端口尝试校内直连。即使公网 STUN 没有回应，也能尝试复用通往路由器的本机 UDP 端口。双方须允许局域网发现。任一端关闭该选项即可停用这条路径。
+双方都升级后，「代理与加速 → ID 直连 → 局域网和上级私网直连」默认开启。当两台路由器位于同一上级私网且支持查询 WAN 地址时，DirectDesk 可用原有 UDP 端口尝试校内直连。即使公网 STUN 没有回应，也能尝试复用通往路由器的本机 UDP 端口。双方须允许局域网发现。任一端关闭该选项即可停用这条路径。
 
 在 Windows 和 Linux 上，若你还开启了「直连优先使用出口网卡」，DirectDesk 可在登录后只读查询路由器的公网 IPv4 地址，通过加密会话告诉对端，并尝试复用已经通告的 UDP 源端口。路由器需要保留这个端口。查询优先用 UPnP，失败时尝试 NAT-PMP。
 
-如果一直显示「中继」，在工具栏打开「显示质量监测」。没有公网映射时，检查对应一端的 UDP 连通性。「已有映射，直连未通」表示双方都获得了地址，数据还没打通。如果使用了多张网卡或 VPN，请在两端检查「代理与加速 → ID 直连」中的出口网卡选项。「直连延迟较高」会显示试测的往返时间。首次试测太慢时，下一轮会单独尝试 IPv4 公网映射，避免虚拟网卡等较慢的路径反复抢先。后续试测会恢复全部候选线路。直连成功后核对标签页和实际操作延迟。
+如果一直显示「中继」，查看工具栏的延迟和试连结果。没有公网映射时，检查对应一端的 UDP 连通性。「已有映射，直连未通」表示双方都获得了地址，数据还没打通。如果使用了多张网卡或 VPN，请在两端检查「代理与加速 → ID 直连」中的出口网卡选项。「直连延迟较高」会显示试测的往返时间。首次试测太慢时，下一轮会单独尝试 IPv4 公网映射，避免虚拟网卡等较慢的路径反复抢先。后续试测会恢复全部候选线路。直连成功后核对标签页和实际操作延迟。
 
 Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID 直连」下选择「直连优先使用出口网卡」。该选项默认关闭，开启后 IPv4 STUN 探测和由此建立的直连可能绕过系统 TUN。Windows 仅在检测到唯一可用的有线或无线 IPv4 网关时指定出口。Linux 选择可用的默认网关，已开启「代理协同」和「绑定出站网卡」的私网设备沿用原有策略。显式应用代理和强制中继优先。
 
 登录时最多用 3 秒尝试私网连接。若桌面先通过 ID 中继打开，双方都支持会话切换时，DirectDesk 会在后台继续等候已配对设备的直连。它会复核对方身份，测量三次往返延迟，再通过候选线路试传一张当前桌面的关键帧。通过后，原标签页沿用本次登录，自动切到直连并释放原中继。取消登录或关闭最后一个会话后，后台自动回收临时转发，下次连接可复用原端口。
 
-将鼠标悬停在标签页的「中继」徽章上，或打开远控工具栏的「显示质量监测」，可查看试连进度。「等待私网直连」表示当前仍在走 ID 中继。「直连延迟较高」显示三次往返的中位数。「画面传输较慢」表示关键帧及其回执耗时过长。试连失败时，原中继继续传输画面和操作，应用稍后重试。切换成功后显示当前隧道的协议、延迟和丢包。
+远控工具栏显示当前线路、实时指标和试连进度。「等待私网直连」表示当前仍在走 ID 中继。「直连延迟较高」显示三次往返的中位数。「画面传输较慢」表示关键帧及其回执耗时过长。试连失败时，原中继继续传输画面和操作，应用稍后重试。切换成功后显示当前隧道的协议、延迟和丢包。
 
-标签页显示当前路径。私网显示「局域网」「P2P」或「中继」，悬停可查看协议和延迟。原生 ID 连接显示「直连」或「中继」。若私网验证失败、转发不可用、对端版本较旧或已设置强制中继，应用继续使用原生 ID 连接和认证流程。ID 服务无法连接时，可以直接点击已配对的设备卡片。需要限制远控只能走私网时，请使用设备卡片，并在原生安全设置中管理 ID 访问权限。
+私网会话的工具栏显示「局域网」「P2P」或「中继」及协议和延迟。原生 ID 连接显示「直连」或「中继」。若私网验证失败、转发不可用、对端版本较旧或已设置强制中继，应用继续使用原生 ID 连接和认证流程。ID 服务无法连接时，可以直接点击已配对的设备卡片。需要限制远控只能走私网时，请使用设备卡片，并在原生安全设置中管理 ID 访问权限。
 
 ### 配对常用设备
 
-1. 在第一台设备打开「配对与网络」或从首页点「前往配对」，创建网络。仅局域网模式使用本地发现。社区模式填写运营者开放的共享种子。自建模式填写自己管理的同网中继。
+1. 在第一台设备打开「配对与网络」，创建网络。仅局域网模式使用本地发现。社区模式填写运营者开放的共享种子。自建模式填写自己管理的同网中继。
 2. 将配对码私下传给第二台设备，在同一页面粘贴加入。二维码会在 60 秒后隐藏，剪贴板仍为原配对码时会在约 30 秒后清除。
 3. 在被控设备的「安全与访问」中打开「允许被 DirectLink 同网控制」。在主控端的「远程控制」或「我的设备」中点击设备卡片。首次连接使用原生 RustDesk 密码或本机确认。关闭受控开关会拒绝新连接，「强制断开」可终止已有会话。
 4. 在「网络诊断」查看网关、Wi-Fi、代理、中继与隧道状态并导出脱敏报告。「退出并切换网络」会删除当前 DirectLink 配置和对应凭据。
 
-首页最多展示四台已配对设备，优先显示可连接的设备。「我的设备」提供完整列表和通讯录。右键点击卡片或点「⋯」可以启动 SSH、编辑该设备的 SSH 用户名或让在线助手代发唤醒包。免密授权需在被控端的「安全与访问 → 同网设备信任」中单独启用并核对设备公钥。
+首页最多展示四台已配对设备，优先显示可连接的设备。「我的设备」提供完整列表。点「SSH」启动终端，在「设备设置」里编辑 SSH 用户名。被控端可在「安全与访问 → 私网访问」中启用免密，再到「我的设备 → 设备设置」核对公钥，授权指定设备。
 
-设备卡片和远程桌面工具栏的「显示质量监测」会显示当前链路。直连时，徽章中的 UDP 或 TCP 表示 EasyTier 选中的底层连接。中继时，延迟为路由估算，缺少端到端丢包数据时显示「—」。质量监测还显示会话帧率、目标码率和协商的编码格式。操作响应还受采集、编解码和显示影响。
+设备卡片和远程桌面工具栏会显示当前链路。直连时，徽章中的 UDP 或 TCP 表示 EasyTier 选中的底层连接。中继时，延迟为路由估算，缺少端到端丢包数据时显示「—」。远控工具栏还显示会话帧率、目标码率和协商的编码格式。操作响应还受采集、编解码和显示影响。
 
-如果设备显示「等待直连」，说明已发现对端，当前模式只允许直连。打洞成功后即可打开桌面和 SSH。若两端无法直连且有可用的同网中继，可分别在「代理与加速 → 本机信令模式」选择「自建 / 自营中继」并填写地址。应用更改会重启本机隧道并断开现有会话，配对与信任设置会保留。后续邀请请重新复制配对码。
+如果设备显示「等待直连」，说明已发现对端，当前模式只允许直连。打洞成功后即可打开桌面和 SSH。若两端无法直连且有可用的同网中继，可分别在「代理与加速 → 私网信令与传输」选择「自建 / 自营中继」并填写地址。应用更改会重启本机隧道并断开现有会话，配对与信任设置会保留。后续邀请请重新复制配对码。
 
 | 连接模式 | 信令与数据路径 |
 | --- | --- |
@@ -82,11 +82,11 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 ### 局域网独立跨屏
 
-1. 两台电脑接入同一个局域网，可以一台用网线、一台用 Wi-Fi。分别在侧边栏打开 **局域网跨屏**，启用开关。首次搜索持续两分钟，超时可点 **重新搜索**。
+1. 两台电脑接入同一个局域网，可以一台用网线、一台用 Wi-Fi。分别在侧边栏打开 **鼠标跨屏**，启用开关。首次搜索持续两分钟，超时可点 **重新发现**。
 2. 在接有鼠标的电脑上选择另一台，按实际摆放位置选左、右、上或下。核对两边显示的十位数字，一致时在 60 秒内分别确认。接收端将允许这台电脑移动鼠标、点击和拖动。
-3. 两端都保留 **登录系统后自动连接**，下次进入图形桌面后 DirectDesk 会最小化启动并自动连接。无需输入设备 ID、建立私网或打开远控画面。系统可能另行要求允许本地网络或鼠标权限。
-4. 从所选屏幕边缘停留约 180 毫秒跨过去，沿接缝移回。断网后释放鼠标，恢复同一网段后自动连接。可在任一端暂停或 **解除配对**。换控制方向或更换设备时，先在两端解除配对。
-5. 要传文件，在控制端按住文件拖向选定边缘，投放区出现后松手。也可以从任一端的 **局域网跨屏 → 选择文件** 发起。核对文件名后点 **确认发送**。接收方在本机选择保存目录或点 **保存到下载目录**。Wayland 请使用文件选择按钮。单次最多 128 个普通文件，已有同名文件时需另选目录。文件选择和接收确认期间，共享鼠标暂停操作接收端，请用本机输入设备确认。
+3. 两端都保留 **登录桌面后自动连接**，下次进入图形桌面后 DirectDesk 会最小化启动并自动连接。无需输入设备 ID、建立私网或打开远控画面。系统可能另行要求允许本地网络或鼠标权限。
+4. 从所选屏幕边缘停留约 180 毫秒跨过去，沿接缝移回。断网后释放鼠标，恢复同一网段后自动连接。可在任一端暂停或 **取消配对**。换控制方向或更换设备时，先在两端解除配对。
+5. 要传文件，在控制端按住文件拖向选定边缘，投放区出现后松手。也可以从任一端的 **鼠标跨屏 → 选择文件** 发起。核对文件名后点 **确认发送**。接收方在本机选择保存目录或点 **保存到下载目录**。Wayland 请使用文件选择按钮。单次最多 128 个普通文件，已有同名文件时需另选目录。文件选择和接收确认期间，共享鼠标暂停操作接收端，请用本机输入设备确认。
 
 仅在可互访、允许广播的同一 IPv4 本地网段使用，防火墙需允许 DirectDesk 在受信任局域网使用 UDP 和 TCP 45471。访客网络的设备隔离可能阻止发现。每次连接一对电脑。macOS 需要辅助功能权限，Linux Wayland 需要桌面门户授权，系统可能在重新登录后再次询问。
 
@@ -96,7 +96,7 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 - 把鼠标移到指定的本机屏幕外边缘，停留约 180 毫秒。沿相邻边移回本机。四角各留出 24 像素，拖动远端窗口时先松开鼠标再跨回。切换到同一设备的文件标签可继续投放。切回首页、切换设备、断线或撤销控制权限会停止跨屏。远端连续约 3 秒没有响应时，鼠标自动返回本机。重连后请重新开启跨屏。
 - Windows、macOS 和 Linux X11 上，把文件拖到所选屏幕边缘，停留约半秒，看到 DirectDesk 投放区后松开。远控窗口最小化时也能用。所有桌面端均可把文件拖到远控画面。文件窗口通过身份验证后，选择远端目录并点 **发送拖入的文件**，核对接收设备、目标目录和文件清单后确认。切换设备、重新连接或重新开启跨屏后，请重新拖入并确认。待选文件列表仅保存在本机内存，限同一台设备领取一次，90 秒后过期。
-- 也可点 **鼠标跨屏 → 跨屏传文件**，把本机文件拖入远端目录，或在本机文件管理器中复制后点 **粘贴文件**。每次最多 128 个普通文件。反向传输时选中远端文件，使用下载按钮。
+- 也可点 工具栏的 **传输文件**，把本机文件拖入远端目录，或在本机文件管理器中复制后点 **粘贴文件**。每次最多 128 个普通文件。反向传输时选中远端文件，使用下载按钮。
 - Windows、macOS 和 Linux X11 支持 **Esc** 返回与 **Shift** 加边缘打开文件传输。macOS 需要辅助功能权限。Linux Wayland 需要桌面支持并授权 InputCapture 和 EIS，仅申请鼠标权限。沿原边移回或静止 30 秒即可返回。缺少该接口时可用文件窗口传输，或登录 X11 桌面。相对鼠标模式与跨屏互斥。
 
 ### 弱网和画面流畅度
@@ -109,8 +109,8 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 目标电脑需接通电源，固件和有线网卡应支持并开启 Wake-on-LAN。先核对目标有线网卡的 MAC 地址。
 
-- **同一局域网**。打开桌面端「我的设备 → 远程开机 → 唤醒本地局域网电脑」，输入目标 MAC 并发送。无需先配对。
-- **跨网**。目标电脑所在局域网需有一台在线的 DirectDesk 桌面端作为助手。将发起电脑与助手配对。在发起电脑的信任面板复制本机设备公钥。在助手的「远程开机」中，找到发起电脑，点「允许它请求本机代发」，核对公钥并登记目标 MAC。之后从发起电脑选择助手，点「通过此助手唤醒」。助手可随时「撤销代发」。
+- **同一局域网**。打开桌面端「我的设备 → 远程开机」，输入目标 MAC 并发送。无需先配对。
+- **跨网**。目标电脑所在局域网需有一台在线的 DirectDesk 桌面端作为助手。将发起电脑与助手配对。在发起电脑的「安全与访问」中复制本机设备公钥。在助手的「我的设备」中，找到发起电脑，进入「设备设置」，核对公钥并登记目标 MAC，点「允许此设备请求代发」。之后从发起电脑选择助手，点「通过此助手唤醒」。助手可随时「撤销代发」。
 
 「已发送唤醒包」表示已发出广播。等目标电脑和远控服务上线再输入 ID 连接。每个助手为每台发起设备登记一个固定目标。唤醒和登录分别授权，免密控制可以保持关闭。
 
@@ -120,7 +120,7 @@ ARM64 测试包使用独立应用标识 `org.directdesk.client`。核对摘要�
 
 ### 校园网直连
 
-两台设备位于同一校园网、分别接入不同路由器时，在两端新版桌面客户端打开「代理与加速 → 校内 UPnP 加速」。路由器需要支持 UPnP IGD 且允许限时租约。每端从 41112–41127 选择一个空闲端口，映射 EasyTier 的 TCP 和 UDP 加密入口。旧 EasyTier 可继续使用 11010。两端通过已连通的私网交换经过认证的映射地址。设备卡显示「P2P 直连」时，远控流量走设备间链路。路由器显示「已映射」仅表示已取得本端租约。
+两台设备位于同一校园网、分别接入不同路由器时，在两端新版桌面客户端打开「代理与加速 → 校园网 UPnP 映射」。路由器需要支持 UPnP IGD 且允许限时租约。每端从 41112–41127 选择一个空闲端口，映射 EasyTier 的 TCP 和 UDP 加密入口。旧 EasyTier 可继续使用 11010。两端通过已连通的私网交换经过认证的映射地址。设备卡显示「P2P 直连」时，远控流量走设备间链路。路由器显示「已映射」仅表示已取得本端租约。
 
 自建模式可以先通过中继交换信息，再自动切到直连。社区仅直连模式需要先有可用的数据路径才能交换校内地址。Linux x64 开启「绑定出站网卡」后，IPv4 UDP 的 STUN 与打洞会优先使用活动物理出口。校园网隔离或出口防火墙可能阻止直连。
 
@@ -143,15 +143,15 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Video.** Balanced and high-quality direct sessions can negotiate up to 60 FPS. A blocked writer first cuts bitrate on an adjustable encoder, then limits FPS if necessary. Live preview discards stale prediction chains and requests a keyframe. Linux sessions with a single texture consumer recycle decoded pixel buffers and keep only the newest frame waiting for display. Use **Show quality monitor** to check the negotiated format and delivered frame rate.
 
-**Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **允许它请求本机代发**. Verify its device public key from its trust panel and register one fixed target MAC. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
+**Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **设备设置**. Verify the device public key shown in **安全与访问**, register one fixed target MAC and select **允许此设备请求代发**. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
 
 **Android preview.** Install the verified ARM64 test APK and enter, paste or select a recent computer ID. Complete the host's normal approval or password challenge. Both devices must use the same ID server. This preview covers outgoing ID sessions, video and touch input. Pairing and wake helpers use the desktop application. An APK signed by another key requires removing the test build with the same application ID first.
 
 **Campus connections.** In the desktop application, enable campus UPnP on both upgraded devices behind separate routers. Each IGD must allow temporary mappings. DirectDesk chooses one available TCP and UDP port in 41112–41127 for EasyTier. It exchanges signed endpoint information over the existing overlay. A self-hosted relay can bootstrap this exchange. Community P2P-only mode requires an existing direct path. Check the selected path on the peer card. A local lease alone cannot guarantee peer reachability. On Linux x64 the outbound device setting also applies to IPv4 UDP STUN and hole punching.
 
-**Connect by ID.** Copy the host ID on **远程控制** (Remote control). Enter or paste it in the same view on the controller and press Enter. Both computers must use the same RustDesk ID service. The host can approve the request or require a password. Pairing is optional. The eye icon reveals the one-time password for 15 seconds. The edit icon opens the native approval and password settings.
+**Connect by ID.** Copy the host ID on **远程控制** (Remote control). Enter or paste it in the same view on the controller and press Enter. Both computers must use the same RustDesk ID service. The host can approve the request or require a password. Pairing is optional. Select **显示** to reveal the one-time password for 15 seconds. Open **安全与访问 → ID 访问** to manage approval and password settings.
 
-Sessions open as tabs in the same window. Select **最近连接** (Recent connections) to reconnect, checking the ID below the device name. The menu beside **连接** (Connect) offers file transfer, camera, terminal, TCP tunneling and approval requests.
+Sessions open as tabs in the same window. Select **最近连接** (Recent connections) to reconnect, checking the device ID. The menu beside **连接** (Connect) offers file transfer, camera, terminal, TCP tunneling and approval requests.
 
 When both updated devices share a private network and the host allows incoming control, DirectDesk can switch to a direct LAN or P2P route before login. It checks the same ID and signing key on both connections. Previously pinned controllers may then use trusted access. Entering the same ID or selecting its matched card returns to the open session.
 
@@ -167,11 +167,11 @@ With both desktops updated, **代理与加速 → ID 直连 → 局域网和上�
 
 On Windows and Linux, the local **代理与加速 → ID 直连** uplink option is off by default. With that option and router discovery enabled, the authenticated peer can also try the public address reported by the local gateway over UPnP or NAT-PMP. This read-only fallback reuses a previously advertised UDP port and requires port preservation. Enabling it can route IPv4 STUN and subsequent direct traffic outside a system TUN. Windows requires a single eligible Ethernet or Wi-Fi gateway. Linux uses a live default gateway and also honors the original paired profile with proxy coordination and outbound binding enabled. Explicit application proxies and forced relay take precedence. Proxy coordination can add the local ID server, configured relay and default STUN addresses to the TUN exclusion list.
 
-DirectDesk tries the private path for up to three seconds before login. If the first frame arrives over an ID relay, two compatible peers can still switch to an available paired LAN or P2P path in the same tab. The controller verifies the host again. The host measures three round trips and sends a copy of a fresh keyframe over the candidate path. The relay carries input and video throughout the trial. It closes on a successful switch, preserving the existing login. A slow trial or missing frame keeps the relay active and schedules a retry. Hover over the relay badge to see the trial status. **Show quality monitor** distinguishes the trial latency and video delivery time from the current connection metrics.
+DirectDesk tries the private path for up to three seconds before login. If the first frame arrives over an ID relay, two compatible peers can still switch to an available paired LAN or P2P path in the same tab. The controller verifies the host again. The host measures three round trips and sends a copy of a fresh keyframe over the candidate path. The relay carries input and video throughout the trial. It closes on a successful switch, preserving the existing login. A slow trial or missing frame keeps the relay active and schedules a retry. The session toolbar shows trial status and timing alongside live connection metrics.
 
 Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
 
-**Independent LAN mouse sharing.** Enable **局域网跨屏** (LAN mouse) on both computers on the same local IPv4 subnet. Wired and wireless links can mix. On the computer with the mouse, select the other computer and its physical direction. Compare the ten digits on both displays and confirm on both within 60 seconds. Keep **登录系统后自动连接** (Connect at login) enabled on both for a minimized launch and automatic reconnect after desktop login. Discovery lasts two minutes and can be restarted. Allow local UDP broadcasts and TCP on port 45471 on the trusted LAN. No ID server, private network membership or video session is required. Either user can pause or remove the pair. Only one controller and one receiving desktop are active. OS input permissions may require another prompt.
+**Independent LAN mouse sharing.** Enable **鼠标跨屏** (LAN mouse) on both computers on the same local IPv4 subnet. Wired and wireless links can mix. On the computer with the mouse, select the other computer and its physical direction. Compare the ten digits on both displays and confirm on both within 60 seconds. Keep **登录桌面后自动连接** (Connect at login) enabled on both for a minimized launch and automatic reconnect after desktop login. Discovery lasts two minutes and can be restarted. Allow local UDP broadcasts and TCP on port 45471 on the trusted LAN. No ID server, private network membership or video session is required. Either user can pause or remove the pair. Only one controller and one receiving desktop are active. OS input permissions may require another prompt.
 
 Drag files to the chosen edge on the controlling desktop and release over the drop target. Either computer can also choose **选择文件** (Choose files). Confirm the list on the sender and choose a destination on the receiver using its own input devices. Each transfer accepts up to 128 regular files. Choose another directory if a file already exists. On Wayland, use the file picker.
 
@@ -179,9 +179,9 @@ Drag files to the chosen edge on the controlling desktop and release over the dr
 
 **Platform controls.** Windows, macOS and Linux X11 support **Esc** to return and **Shift** at the edge to open the file window. Grant Accessibility permission on macOS. On Wayland, allow pointer capture through a desktop with InputCapture and EIS. Move back through the seam or let the pointer rest for 30 seconds. The file window also works without the portal.
 
-**Move files between computers.** On Windows, macOS and Linux X11, drag files to the selected edge and pause for half a second. Release them over the DirectDesk drop target. This also works with the remote window minimized. On all desktops, you can drop files directly onto the remote view with sharing enabled. Choose a destination in the authenticated file window, select **发送拖入的文件** (Send dropped files), review the device, folder and file list, then confirm. After switching devices, reconnecting or restarting sharing, drop the files again. The list is kept in local memory for one use by the matching peer and expires in 90 seconds. You can also select **跨屏传文件** (Transfer files), drop files into the remote folder or copy them locally and select **粘贴文件** (Paste files). Send up to 128 regular files per operation. Use the download action for the reverse direction.
+**Move files between computers.** On Windows, macOS and Linux X11, drag files to the selected edge and pause for half a second. Release them over the DirectDesk drop target. This also works with the remote window minimized. On all desktops, you can drop files directly onto the remote view with sharing enabled. Choose a destination in the authenticated file window, select **发送拖入的文件** (Send dropped files), review the device, folder and file list, then confirm. After switching devices, reconnecting or restarting sharing, drop the files again. The list is kept in local memory for one use by the matching peer and expires in 90 seconds. You can also select **传输文件** (Transfer files), drop files into the remote folder or copy them locally and select **粘贴文件** (Paste files). Send up to 128 regular files per operation. Use the download action for the reverse direction.
 
-**Pair and connect.** On the first device, open **配对与网络** (Settings → Pairing and network) and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control under **安全与访问** (Settings → Security and access) on the destination, then select its card on the controller. Home shows up to four paired devices with reachable peers first. Open **我的设备** (My devices) for the full list and contacts. Right-click a device or use its menu for SSH, the saved SSH username and wake requests. Native password or local approval is the default. In Settings you can revoke access, force-disconnect established sessions and leave the network. Diagnostics exports a redacted Markdown or JSON report.
+**Pair and connect.** On the first device, open **配对与网络** (Pairing and network) and create a network. Choose **LAN only** for server-free discovery. **Community signaling** uses a shared seed to help establish an encrypted peer-to-peer path (`private_mode=true`, `p2p_only=true`). **Self-hosted relay** uses a seed with the same network identity and permits relay fallback (`private_mode=true`, `p2p_only=false`). Deliver the invite privately and paste it on the second device. Enable incoming DirectLink control under **安全与访问** (Security and access) on the destination, then select its card on the controller. Home shows up to four paired devices with reachable peers first. Open **我的设备** (My devices) for the full list, SSH and wake requests. Use **设备设置** (Device settings) to save an SSH username or verify a device public key. Native password or local approval is the default. Use **安全与访问** to revoke access or force-disconnect existing private sessions. Leave the network under **配对与网络**. Diagnostics exports a redacted Markdown or JSON report.
 
 The device card and session toolbar display the selected EasyTier carrier on direct paths. Relayed latency is a routing estimate. A dash indicates unavailable measurements, including end-to-end relay loss. The monitor also shows FPS, target bitrate and the codec negotiated by both endpoints.
 

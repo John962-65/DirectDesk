@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from desktop_e2e import DRAG_SOURCE, Screen, activate_accessibility, background, run, wait
+from desktop_e2e import wait_drag_ready, DRAG_SOURCE, Screen, activate_accessibility, background, run, wait
 
 HERE = Path(__file__).resolve()
 SIDES = ("desk", "screen")
@@ -98,11 +98,10 @@ def edge_drop(screen, root, win, case):
                 time.sleep(.19)
                 run(["xdotool", "mousemove", str(x), "450"])
             screen.wait("LAN edge drop target", target_visible, timeout=8)
-            print("LAN edge drop target mapped", file=sys.stderr, flush=True)
+            wait_drag_ready(screen)
         finally:
             run(["xdotool", "mouseup", "1"])
-        screen.wait("LAN transfer review",lambda:screen.find("确认发送"),timeout=9)
-        print("LAN file list awaiting approval", file=sys.stderr, flush=True)
+        screen.wait("LAN transfer review", lambda: screen.find("确认发送"), timeout=9)
         assert not target_visible()
     return digests(sources)
 
@@ -206,7 +205,10 @@ def desktop(bundle, side):
                 print("LAN_TEST " + json.dumps(data), flush=True)
             except Exception as error:
                 # No raw accessibility labels, desktop IDs, secrets or IPs in the log.
-                print("LAN_TEST " + json.dumps({"error": type(error).__name__, "operation": op, "side": side}), flush=True)
+                failure = {"error": type(error).__name__, "operation": op, "side": side}
+                if client is not None:
+                    failure["exit"] = client.poll()
+                print("LAN_TEST " + json.dumps(failure), flush=True)
                 raise
 
 
@@ -230,7 +232,7 @@ class Login:
             line = self.child.stdout.readline()
             if not line:
                 raise RuntimeError(f"{self.name} stopped during {args[0]}")
-            if line.startswith(("TIMEOUT ", "Client accessibility nodes")):
+            if line.startswith(("TIMEOUT ", "Client accessibility nodes", "XDND target")):
                 print(line.strip(), flush=True)
             if line.startswith("LAN_TEST "):
                 data = json.loads(line[9:])
@@ -238,7 +240,8 @@ class Login:
         if data is None:
             raise RuntimeError(f"no reply from {self.name} during {args[0]}")
         if isinstance(data, dict) and "error" in data:
-            raise RuntimeError(f"{self.name} could not perform {args[0]} ({data['error']})")
+            raise RuntimeError(f"{self.name} could not perform {args[0]} "
+                               f"({data['error']}, client exit={data.get('exit')})")
         return data
 
     def close(self):

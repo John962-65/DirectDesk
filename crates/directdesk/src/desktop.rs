@@ -368,7 +368,7 @@ impl Session {
                 self.edge_captured = status == "remote";
                 match status.as_str() {
                     Some("off") | None => self.stop_sharing(),
-                    Some("files") => self.request_files = true,
+                    Some("files") if active => self.request_files = true,
                     _ => {}
                 }
             }
@@ -389,6 +389,7 @@ impl Session {
         }
         self.overlay_visible = false;
         self.edge_captured = false;
+        self.request_files = false;
     }
 
     pub fn drop_target(&self) -> Option<(crate::drop_zone::Destination, bool)> {
@@ -404,6 +405,7 @@ impl Session {
         &mut self,
         ctx: &Context,
         paths: Vec<std::path::PathBuf>,
+        open_files: bool,
         backend: &mut Backend,
     ) {
         if paths.is_empty() {
@@ -412,7 +414,7 @@ impl Session {
         if cross(self.id, json!({"action":"offer_files","paths":paths})).is_ok() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            self.request_files = true;
+            self.request_files = open_files;
         } else {
             backend.error = Some("无法添加这些文件，请检查文件传输权限");
         }
@@ -565,7 +567,7 @@ impl Session {
             self.cursor.draw(ui, &response, display, control);
         }
         if self.sharing.is_some() {
-            self.offer_files(ui.ctx(), files::dropped(ui.ctx()), backend);
+            self.offer_files(ui.ctx(), files::dropped(ui.ctx()), true, backend);
         }
     }
 
@@ -804,5 +806,42 @@ impl Metrics {
             }
         }
         data.join("  ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trial_measurements_never_replace_live_session_latency() {
+        let mut metrics = Metrics::default();
+        metrics.update(&json!({"delay":"71","codec_format":"H265","fps":"{\"0\":60}"}));
+        metrics.update(&json!({"directdesk_trial":"slow_frame","directdesk_rtt":"321"}));
+        assert_eq!(metrics.label(), "71 ms  60 FPS  H265");
+        assert_eq!(
+            metrics.trial.as_deref(),
+            Some("画面传输较慢 · 试帧往返 321 ms")
+        );
+        metrics.update(&json!({"directdesk_trial":"slow","directdesk_rtt":"400"}));
+        assert_eq!(
+            metrics.trial.as_deref(),
+            Some("直连延迟较高 · 直连试测 400 ms")
+        );
+        metrics.update(&json!({"directdesk_trial":"","delay":"13"}));
+        assert!(metrics.trial.is_none());
+        assert_eq!(metrics.label(), "13 ms  60 FPS  H265");
+    }
+
+    #[test]
+    fn only_known_trial_states_and_bounded_measurements_are_displayed() {
+        assert!(trial_status("invalid", "52").is_none());
+        for bad in ["", "0", "-1", "5001", "invalid"] {
+            assert_eq!(trial_status("slow", bad).as_deref(), Some("直连延迟较高"));
+        }
+        assert_eq!(
+            trial_status("ice_no_mapping", "42").as_deref(),
+            Some("双方均无公网映射")
+        );
     }
 }

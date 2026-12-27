@@ -46,6 +46,18 @@ pub fn run() -> Result<()> {
         Some("--cm" | "--cm-no-ui")
     );
     let launched_for_lan = args.first().is_some_and(|arg| arg == "--lan-screen");
+    let launch = launch_url(&args);
+    if let Some(url) = &launch {
+        // A second launch should activate the existing GUI before it acquires
+        // any DirectLink resources of its own.
+        #[cfg(target_os = "linux")]
+        let activated = engine::dbus::invoke_new_connection(url.clone()).is_ok();
+        #[cfg(not(target_os = "linux"))]
+        let activated = engine::ipc::send_url_scheme(url.clone()).is_ok();
+        if activated {
+            return Ok(());
+        }
+    }
     let (size, minimum) = if cm {
         ([490., 480.], [430., 330.])
     } else {
@@ -92,6 +104,9 @@ pub fn run() -> Result<()> {
                 return Ok(Box::new(crate::incoming::Incoming::new(rx)));
             }
             api::main_start_dbus_server();
+            #[cfg(windows)]
+            std::thread::spawn(engine::start_ipc_url_server);
+            #[cfg(target_os = "macos")]
             api::main_start_ipc_url_server();
             let mut app = App::new(&cc.egui_ctx, rx)?;
             if launched_for_lan {
@@ -99,12 +114,8 @@ pub fn run() -> Result<()> {
                 cc.egui_ctx
                     .send_viewport_cmd(ViewportCommand::Minimized(true));
             }
-            if let [op, id, ..] = args.as_slice() {
-                if let Some(kind) = Kind::from_flag(op) {
-                    if let Some(target) = device_id(id) {
-                        app.open(&cc.egui_ctx, target, kind, false);
-                    }
-                }
+            if let Some((kind, target, approval)) = launch.as_deref().and_then(activation) {
+                app.open(&cc.egui_ctx, target, kind, approval);
             }
             Ok(Box::new(app))
         }),
@@ -177,24 +188,32 @@ impl App {
             }
         }
         self.active = target;
-        if let Some(session) = target.and_then(|n| self.sessions.get(n)) {
-            // The file tab is a separate protocol session. Keep the exact
-            // desktop as the keyboard/pointer owner for its live drop lease.
-            let owner = self
-                .sessions
-                .iter()
-                .find(|s| {
-                    session.kind == Kind::Files
-                        && s.peer == session.peer
-                        && s.drop_target().is_some()
-                })
-                .unwrap_or(session);
-            engine::flutter::set_cur_session_id(owner.id);
-        } else {
-            engine::flutter::set_cur_session_id(uuid::Uuid::nil());
-        }
+        self.sync_active_session();
         self.home.hide_password();
         self.devices.hide_invite();
+    }
+
+    // A file tab can borrow the drop target of its already-authorized desktop.
+    // Keep the protocol sessions and their authentication independent.
+    fn input_owner(&self) -> Option<usize> {
+        let index = self.active?;
+        let selected = self.sessions.get(index)?;
+        if selected.kind == Kind::Files {
+            if let Some(owner) = self.sessions.iter().position(|s| {
+                s.kind == Kind::Desktop && s.peer == selected.peer && s.drop_target().is_some()
+            }) {
+                return Some(owner);
+            }
+        }
+        Some(index)
+    }
+
+    fn sync_active_session(&self) {
+        let id = self
+            .input_owner()
+            .map(|i| self.sessions[i].id)
+            .unwrap_or_default();
+        engine::flutter::set_cur_session_id(id);
     }
 
     fn open(&mut self, ctx: &egui::Context, target: String, kind: Kind, approval: bool) {
@@ -227,6 +246,7 @@ impl App {
             }
         }
         self.sessions.remove(index);
+        self.sync_active_session();
         api::main_load_recent_peers();
         self.next_refresh = Instant::now();
     }
@@ -244,21 +264,13 @@ impl App {
         while let Ok(event) = self.global.try_recv() {
             match text(&event, "name") {
                 "load_recent_peers" => {
-                    let recent = event_data(&event, "peers");
-                    self.home.recent.clear();
-                    for peer in recent.as_array().into_iter().flatten() {
-                        if let Some(id) = device_id(text(peer, "id")) {
-                            if id != self.home.id && !self.home.recent.contains(&id) {
-                                self.home.recent.push(id);
-                            }
-                        }
-                    }
+                    self.home.load_recent(&event_data(&event, "peers"));
                 }
                 "on_url_scheme_received" | "bring_to_front" => {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    if let Some((kind, id)) = activation(text(&event, "url")) {
-                        self.open(ctx, id, kind, false);
+                    if let Some((kind, id, approval)) = activation(text(&event, "url")) {
+                        self.open(ctx, id, kind, approval);
                     }
                 }
                 _ => {}
@@ -285,7 +297,7 @@ impl App {
             };
             match key {
                 "id" => {
-                    self.home.id = device_id(text(&data, "id")).unwrap_or_default();
+                    self.home.set_id(text(&data, "id"));
                     self.home.ready = data["status"].as_i64().is_some_and(|n| n > 0);
                 }
                 "snapshot" | "status" => self.devices.snapshot(data),
@@ -523,14 +535,18 @@ impl eframe::App for App {
         for (index, session) in self.sessions.iter_mut().enumerate() {
             session.update(ctx, self.active == Some(index));
         }
-        let desktop = self
-            .active
-            .and_then(|index| self.sessions[index].drop_target());
+        let owner = self.input_owner();
+        let desktop = owner.and_then(|index| self.sessions[index].drop_target());
         let target = desktop.or_else(|| self.lan.drop_target());
         let files = self.drop_zone.update(ctx, target);
         if !files.is_empty() {
-            if let (Some(index), Some(_)) = (self.active, desktop) {
-                self.sessions[index].offer_files(ctx, files, &mut self.backend);
+            if let (Some(index), Some(_)) = (owner, desktop) {
+                self.sessions[index].offer_files(
+                    ctx,
+                    files,
+                    self.active == owner,
+                    &mut self.backend,
+                );
             } else {
                 self.lan.select(files, &mut self.backend);
             }
@@ -588,11 +604,33 @@ fn source_url() -> String {
     format!("https://github.com/John962-65/DirectDesk/tree/{revision}")
 }
 
-fn activation(url: &str) -> Option<(Kind, String)> {
+fn launch_url(args: &[String]) -> Option<String> {
+    match args {
+        [] => Some("directdesk://".into()),
+        [value] if value == "--lan-screen" || value == "directdesk://" => {
+            Some("directdesk://".into())
+        }
+        [value] => activation(value).map(|_| value.to_owned()),
+        [op, id, flags @ ..] => {
+            Kind::from_flag(op)?;
+            let id = device_id(id)?;
+            let op = op.strip_prefix("--")?;
+            let query = match flags {
+                [] => "",
+                [flag] if flag == "--request-approval" => "?request-approval=true",
+                _ => return None,
+            };
+            Some(format!("directdesk://{op}/{id}{query}"))
+        }
+    }
+}
+
+fn activation(url: &str) -> Option<(Kind, String, bool)> {
     let command = url.strip_prefix("directdesk://")?;
-    let (op, id) = command.split_once('/')?;
+    let (op, target) = command.split_once('/')?;
     let kind = Kind::from_flag(&format!("--{op}"))?;
-    Some((kind, device_id(id)?))
+    let id = target.strip_suffix("?request-approval=true");
+    Some((kind, device_id(id.unwrap_or(target))?, id.is_some()))
 }
 
 #[derive(Default)]
@@ -606,6 +644,30 @@ struct Home {
 }
 
 impl Home {
+    fn set_id(&mut self, id: &str) {
+        self.id = device_id(id).unwrap_or_default();
+        self.recent
+            .retain(|peer| !self.id.eq_ignore_ascii_case(peer));
+    }
+
+    fn load_recent(&mut self, peers: &serde_json::Value) {
+        self.recent.clear();
+        for peer in peers.as_array().into_iter().flatten() {
+            let Some(id) = device_id(text(peer, "id")) else {
+                continue;
+            };
+            if !self.id.eq_ignore_ascii_case(&id)
+                && !self.recent.iter().any(|p| p.eq_ignore_ascii_case(&id))
+            {
+                self.recent.push(id);
+                // Leave room for a late reply containing this computer's ID.
+                if self.recent.len() == 7 {
+                    break;
+                }
+            }
+        }
+    }
+
     fn hide_password(&mut self) {
         self.password = None;
     }
@@ -637,9 +699,19 @@ impl Home {
                         connect = Some((Kind::Desktop, true));
                         ui.close();
                     }
-                    for kind in [Kind::Files, Kind::Camera, Kind::Terminal, Kind::Tunnel] {
+                    ui.separator();
+                    for (kind, confirm) in [
+                        (Kind::Files, "请求确认后传输文件"),
+                        (Kind::Camera, "请求确认后查看摄像头"),
+                        (Kind::Terminal, "请求确认后打开终端"),
+                        (Kind::Tunnel, "请求确认后打开 TCP 隧道"),
+                    ] {
                         if ui.button(kind.title()).clicked() {
                             connect = Some((kind, false));
+                            ui.close();
+                        }
+                        if ui.button(confirm).clicked() {
+                            connect = Some((kind, true));
                             ui.close();
                         }
                     }
@@ -745,12 +817,45 @@ impl Home {
 mod tests {
     use super::*;
     #[test]
+    fn recent_ids_filter_duplicates_and_self_in_either_arrival_order() {
+        let peers = serde_json::json!([
+            {"id": "Desk_01"}, {"id": "DESK_01"}, {"id": "123 456"},
+            {"id": "123456"}, {"id": "other-id"}, {"id": "directlink-peer"}
+        ]);
+        let mut home = Home::default();
+        home.load_recent(&peers);
+        home.set_id("desk_01");
+        assert_eq!(home.recent, ["123456", "other-id"]);
+        home.load_recent(&peers);
+        assert_eq!(home.recent, ["123456", "other-id"]);
+    }
+
+    #[test]
     fn deep_links_are_limited_to_the_current_id_directory() {
         assert_eq!(
             activation("directdesk://connect/123456"),
-            Some((Kind::Desktop, "123456".into()))
+            Some((Kind::Desktop, "123456".into(), false))
         );
         assert!(activation("directdesk://connect/123?password=test").is_none());
         assert!(activation("directdesk://connect/directlink-peer").is_none());
+        let link = launch_url(&[
+            "--connect".into(),
+            "12 34".into(),
+            "--request-approval".into(),
+        ]);
+        assert_eq!(
+            link.as_deref().and_then(activation),
+            Some((Kind::Desktop, "1234".into(), true))
+        );
+        for flag in ["--service", "--cm", "--server", "--password"] {
+            assert_eq!(launch_url(&[flag.into()]), None);
+        }
+        assert!(launch_url(&[
+            "--connect".into(),
+            "123".into(),
+            "--password".into(),
+            "dummy".into()
+        ])
+        .is_none());
     }
 }

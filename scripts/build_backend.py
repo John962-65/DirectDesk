@@ -69,8 +69,10 @@ def build_bundle():
         env.pop("DIRECTDESK_RELEASE_TAG", None)
 
     def build(*options):
+        # Cargo discovers the engine's .cargo/config.toml from its working
+        # directory. Match the unit tests and the static MSVC codec runtime.
         subprocess.run(["cargo", "build", "--locked", "--release", *options],
-                       cwd=ROOT, env=env, check=True)
+                       cwd=DESKTOP, env=env, check=True)
 
     if sys.platform == "darwin":
         env.setdefault("MACOSX_DEPLOYMENT_TARGET", "11.0")

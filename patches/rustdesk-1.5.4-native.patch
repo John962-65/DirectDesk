@@ -110,3 +110,30 @@ diff --git a/src/platform/windows.rs b/src/platform/windows.rs
  pub fn handle_service_control() -> Option<std::process::ExitCode> {
      if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--service-control")) {
          return None;
+diff --git a/src/server.rs b/src/server.rs
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -813,7 +813,7 @@
+     Ok(())
+ }
+ 
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", all(windows, feature = "native")))]
+ #[tokio::main(flavor = "current_thread")]
+ pub async fn start_ipc_url_server() {
+     log::debug!("Start an ipc server for listening to url schemes");
+diff --git a/src/core_main.rs b/src/core_main.rs
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -143,6 +143,11 @@
+     }
+     #[cfg(feature = "flutter")]
+     if _is_flutter_invoke_new_connection {
++        // Native activation validates the ID and forwards only the selected
++        // operation. It owns the IPC endpoint on all desktop platforms.
++        if cfg!(feature = "native") {
++            return Some(CoreMainAction::StartUi(flutter_args));
++        }
+         return core_main_invoke_new_connection(std::env::args()).map(CoreMainAction::StartUi);
+     }
+     let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);

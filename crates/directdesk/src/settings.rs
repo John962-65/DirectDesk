@@ -366,11 +366,23 @@ impl Settings {
             });
             if self.confirm_restart {
                 ui.colored_label(theme::ERROR, "应用会重启隧道并断开现有私网会话。");
-                ui.horizontal(|ui|{
-                    if ui.button("取消").clicked(){self.confirm_restart=false;}
-                    if ui.button("确认应用").clicked() {
-                        backend.network("set_signaling",json!({"mode":self.signaling.mode,"relays":self.signaling.seeds(),"transport":self.transport}));
-                        self.confirm_restart=false;
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.confirm_restart = false;
+                    }
+                    if ui
+                        .add_enabled(self.signaling.ready(), egui::Button::new("确认应用"))
+                        .clicked()
+                    {
+                        backend.network(
+                            "set_signaling",
+                            json!({
+                                "mode": self.signaling.mode,
+                                "relays": self.signaling.seeds(),
+                                "transport": self.transport,
+                            }),
+                        );
+                        self.confirm_restart = false;
                     }
                 });
             } else if ui

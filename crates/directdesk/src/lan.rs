@@ -292,17 +292,33 @@ impl Lan {
         let status = &self.status;
         let pending = &status["pending"];
         if !pending.is_null() {
-            egui::Modal::new("lan-pair".into()).show(ctx,|ui|{
-                theme::label(ui,"核对两端的跨屏验证码");
-                ui.label(format!("对方设备 · {}",text(pending,"name")));
-                ui.heading(text(pending,"code"));
-                theme::note(ui,if pending["edge"].is_null() {"确认后对方可控制本机鼠标，仅允许你信任的设备。"}else{"确认后本机可控制对方鼠标。"});
-                ui.checkbox(&mut self.login,"登录桌面后自动连接");
-                if pending["approved"]==true {ui.label("等待对方确认");}
+            egui::Modal::new("lan-pair".into()).show(ctx, |ui| {
+                theme::label(ui, "核对两端的跨屏验证码");
+                ui.label(format!("对方设备 · {}", text(pending, "name")));
+                ui.heading(text(pending, "code"));
+                let warning = if pending["edge"].is_null() {
+                    "确认后对方可控制本机鼠标，仅允许你信任的设备。"
+                } else {
+                    "确认后本机可控制对方鼠标。"
+                };
+                theme::note(ui, warning);
+                ui.checkbox(&mut self.login, "登录桌面后自动连接");
+                let approved = pending["approved"] == true;
+                if approved {
+                    ui.label("等待对方确认");
+                }
                 ui.horizontal(|ui| {
-                    for (accept,label) in [(false,"拒绝"),(true,"一致，确认配对")] {
-                        if ui.add_enabled(!accept || pending["approved"]!=true,egui::Button::new(label)).clicked(){
-                            backend.lan("lan_confirm",json!({"ticket":pending["ticket"],"accept":accept,"login":self.login}));
+                    for (accept, label) in [(false, "拒绝"), (true, "一致，确认配对")] {
+                        let button = egui::Button::new(label);
+                        if ui.add_enabled(!accept || !approved, button).clicked() {
+                            backend.lan(
+                                "lan_confirm",
+                                json!({
+                                    "ticket": pending["ticket"],
+                                    "accept": accept,
+                                    "login": self.login,
+                                }),
+                            );
                         }
                     }
                 });
@@ -354,23 +370,49 @@ impl Lan {
             .filter(|_| !files["selection"].is_null())
         {
             let mut sent = false;
-            egui::Modal::new("lan-send".into()).show(ctx,|ui|{
-                theme::label(ui,&format!("发送至 {}",text(status,"peer")));
-                egui::ScrollArea::vertical().max_height(200.).show(ui,|ui|{
-                    for path in paths {ui.label(path.file_name().unwrap_or_default().to_string_lossy().as_ref());}
-                });
-                ui.horizontal(|ui|{
-                    if ui.button("取消").clicked(){
-                        sent=backend.lan("lan_end_selection",json!({"session":session,"ticket":files["selection"]}));
+            egui::Modal::new("lan-send".into()).show(ctx, |ui| {
+                theme::label(ui, &format!("发送至 {}", text(status, "peer")));
+                egui::ScrollArea::vertical()
+                    .max_height(200.)
+                    .show(ui, |ui| {
+                        for path in paths {
+                            ui.label(
+                                path.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .as_ref(),
+                            );
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    let ticket = &files["selection"];
+                    if ui.button("取消").clicked() {
+                        sent = backend.lan(
+                            "lan_end_selection",
+                            json!({
+                                "session": session, "ticket": ticket,
+                            }),
+                        );
                     }
-                    if theme::primary(ui,"确认发送").clicked(){
-                        let selected:Vec<_>=paths.iter().filter_map(|path|{
-                            let meta=path.symlink_metadata().ok()?;
-                            meta.is_file().then(||json!({"path":path,"size":meta.len()}))
-                        }).collect();
-                        if selected.len()==paths.len(){
-                            sent=backend.lan("lan_send_files",json!({"session":session,"ticket":files["selection"],"selected":selected}));
-                        }else{backend.error=Some("文件已变更，请重新选择");}
+                    if theme::primary(ui, "确认发送").clicked() {
+                        let selected: Vec<_> = paths
+                            .iter()
+                            .filter_map(|path| {
+                                let meta = path.symlink_metadata().ok()?;
+                                meta.is_file()
+                                    .then(|| json!({"path": path, "size": meta.len()}))
+                            })
+                            .collect();
+                        if selected.len() == paths.len() {
+                            sent = backend.lan(
+                                "lan_send_files",
+                                json!({
+                                    "session": session, "ticket": ticket, "selected": selected,
+                                }),
+                            );
+                        } else {
+                            backend.error = Some("文件已变更，请重新选择");
+                        }
                     }
                 });
             });

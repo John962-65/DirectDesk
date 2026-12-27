@@ -1,5 +1,5 @@
 #!/bin/sh
-# One active seat for the isolated desktop file-transfer test.
+# One active seat for the isolated desktop file-transfer and approval tests.
 case "$*" in
   "") echo "2 1000 directdesk-fixture seat0 tty2" ;;
   "show-session -p State "*) echo "State=active" ;;

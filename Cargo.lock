@@ -2558,7 +2558,6 @@ dependencies = [
  "anyhow",
  "eframe",
  "fontdb",
- "image 0.25.8",
  "qrcodegen",
  "rfd",
  "rustdesk",

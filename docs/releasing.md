@@ -12,7 +12,7 @@ python3 scripts/prepare_backend.py
 
 The Rust desktop starts in `crates/directdesk`. Preparation materializes the pinned RustDesk, DirectLink, hardware codec and WebRTC trees under `build/`. The `native` feature shares the Rust session engine with the mobile bindings. Video frames go directly to a latest-frame slot and the desktop links the engine as an rlib.
 
-Use Rust 1.89.0, the checked-in Cargo.lock, and the system dependencies and vcpkg checkout from the desktop job in `.github/workflows/ci.yml`. A desktop build needs Cargo, a native C/C++ toolchain, the system libraries and Python 3.10+. The packaging script stages `build/native` only after verifying the pinned Sidecars. Set `DIRECTDESK_RELEASE_TAG` for a tagged distribution. For repeat builds, set `CARGO_TARGET_DIR` to a local cache outside the checkout. Keep generated worktrees separate when building mobile and desktop concurrently.
+Use Rust 1.89.0, the checked-in Cargo.lock, and the system dependencies and vcpkg checkout from the desktop job in `.github/workflows/ci.yml`. X11 also needs `libxkbcommon-x11-0` at runtime for winit keyboard handling. A desktop build needs Cargo, a native C/C++ toolchain, the system libraries and Python 3.10+. The packaging script stages `build/native` only after verifying the pinned Sidecars. Set `DIRECTDESK_RELEASE_TAG` for a tagged distribution. For repeat builds, set `CARGO_TARGET_DIR` to a local cache outside the checkout. Keep generated worktrees separate when building mobile and desktop concurrently.
 
 ## Hardware video and tunnel checks
 
@@ -30,7 +30,7 @@ The desktop builds enable `native,hwcodec` on all platforms. The current rendere
 
 Run the fast packaging checks with `python3 scripts/test_build_helpers.py`. The staging step keeps its download outside the bundle, verifies both members before replacing the pair, and checks existing digests before reusing a cached pair.
 
-Use `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --id-mode native` to exercise an unpaired guest. The isolated directory answers the UDP mapping probe and offers a relay first. It releases the signed direct address 120 ms after the relay request. The test requires a password login, a rendered frame, a live TCP connection to the direct listener and a closed relay. The native preference window starts when a verified relay is ready. It is capped at 400 ms or the configured relay delay, whichever is shorter. The `guest` and `forced` cases cover relay fallback and policy enforcement.
+Use `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --id-mode native` to exercise an unpaired guest. The isolated directory answers the UDP mapping probe and offers a relay first. It releases the signed direct address 120 ms after the relay request. The test requires a password login, a rendered frame, a live TCP connection to the direct listener and a closed relay. The native preference window starts when a verified relay is ready. It is capped at 400 ms or the configured relay delay, whichever is shorter. The `guest` and `forced` cases cover relay fallback and policy enforcement. The `approval` case opens the receiving connection manager, checks that no video arrives before local consent, and verifies video, mouse input and receiver-side disconnection.
 
 Use `--id-mode ice` for a password-authenticated guest who first receives video over a relay. The test requires a transition to WebRTC, relay closure, a fresh frame and pointer input in the original tab. The receiver holds the candidate video until the client has verified its first relayed frame. Add `--relay-delay-ms 1000` to introduce one second of delay in each direction on the isolated TCP relay. This requires iproute2 and kernel netem support. The test checks the queue's packet counter before measuring the transition. Repeat with `--id-mode ice-blocked` to verify relay retention and automatic recovery after UDP returns. Use `--id-mode ice-forced` to test the forced relay policy.
 
@@ -74,12 +74,13 @@ Use `--adaptive` for an animated desktop on a real UDP tunnel. A temporary RTT i
 Run the desktop checks from the repository root with the same `VCPKG_ROOT` and target directory as the build.
 
 ```sh
+cd build/rustdesk
 cargo test --locked --release -p directdesk
 cargo clippy --locked --release --no-deps -p directdesk --all-targets -- -D warnings
 cargo test --locked --release -p rustdesk --lib --features native,hwcodec -- native:: directlink:: client::video_pipeline:: server::video_qos::
 ```
 
-The Linux UI tests use an isolated D-Bus session with AccessKit and AT-SPI, Xvfb, software OpenGL and a separate receiver display. Use `build/native` as the release bundle and `build/native/sidecar` as the sidecar directory. The CI workflow obtains the matching `librustdesk` test executable from Cargo's JSON output. Run `python3 scripts/lan_screen_e2e.py build/native` to exercise two isolated LAN logins, authorization, drag-and-drop, transfer interruption, login reconnection and revocation.
+Run desktop Cargo commands inside `build/rustdesk` so the engine's `.cargo/config.toml` selects the static MSVC runtime and macOS login-window section. Return to the repository root for the Python commands. The Linux UI tests use an isolated D-Bus session with AccessKit and AT-SPI, Xvfb, software OpenGL and a separate receiver display. Use `build/native` as the release bundle and `build/native/sidecar` as the sidecar directory. The CI workflow obtains the matching `librustdesk` test executable from Cargo's JSON output. Run `python3 scripts/lan_screen_e2e.py build/native` to exercise two isolated LAN logins, authorization, drag-and-drop, transfer interruption, login reconnection and revocation.
 
 For GPU measurements run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --video 3840x2160`. Repeat at `2560x1440` and `1920x1080`. The fixture uses an isolated Xvfb screen with moving color bands, NVENC, an authenticated EasyTier UDP session, CUDA decoding and RGB conversion. Nine seconds of warm-up precede 20 one-second samples. Each BENCH line records actual codec selection, median and 95th-percentile capture, conversion and encoding durations, 95th-percentile decode and frame intervals in microseconds, throughput and per-second counts. `--min-fps N` checks every measured second. An actual display or game needs a separate presentation and input-latency measurement. Set `DIRECTDESK_BENCH_AVC=1` to request AVC.
 
@@ -121,7 +122,20 @@ To run the UI check, install the API 34 Google APIs x86_64 emulator image with A
 python3 scripts/android_e2e.py <librustdesk-test-binary> <sidecar-dir> <arm64-apk>
 ```
 
-## Windows-only test build
+## Desktop test packages
+
+Start the full matrix with a version string to generate installers and the matching checksums for a test branch. The package version is independent of Git tags. Use the `installers-*` and `test-checksums` artifacts from one successful run. The synthetic `test-only-guest-msi` artifact is for the clean Windows installer test.
+
+```sh
+gh workflow run ci.yml --ref refactor/rust-native -f release_tag=v0.1.0-rc.13
+# Once the run completes, set RUN_ID to its numeric ID.
+gh run download "$RUN_ID" --pattern 'installers-*' --dir desktop-test
+gh run download "$RUN_ID" --name test-checksums --dir desktop-test
+```
+
+From the downloaded directories, collect the seven deployment files, the license ZIP and `SHA256SUMS.txt` in one directory. Run `sha256sum --strict --check SHA256SUMS.txt` there before installing.
+
+### Windows-only test build
 
 For a branch build, choose a package version that sorts after the installed MSI. The command below builds the installers as an Actions artifact. Replace the example ref and version with the intended test inputs. Check the run commit before copying the files to another computer.
 

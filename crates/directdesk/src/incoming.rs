@@ -3,6 +3,7 @@ use eframe::egui::{self, Context, ViewportCommand};
 use engine::flutter_ffi as api;
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     sync::mpsc::Receiver,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +27,7 @@ pub struct Incoming {
     connected: bool,
     notice: Option<&'static str>,
     messages: Vec<(i32, String)>,
-    reply: String,
+    replies: HashMap<i32, String>,
 }
 
 impl Incoming {
@@ -37,7 +38,7 @@ impl Incoming {
             connected: false,
             notice: None,
             messages: Vec::new(),
-            reply: String::new(),
+            replies: HashMap::new(),
         }
     }
 
@@ -107,6 +108,15 @@ impl eframe::App for Incoming {
         let clients =
             serde_json::from_str::<Vec<Value>>(&api::cm_get_clients_state()).unwrap_or_default();
         self.apply(&clients);
+        // Drafts belong to one authorized connection. A concurrent request or
+        // a connection that reuses an ID must never inherit the text.
+        let active = |id: i32| {
+            clients
+                .iter()
+                .any(|c| c["id"] == id && c["authorized"] == true && c["disconnected"] == false)
+        };
+        self.replies.retain(|id, _| active(*id));
+        self.messages.retain(|(id, _)| active(*id));
         if self.connected && clients.is_empty() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -176,9 +186,10 @@ impl eframe::App for Incoming {
                                     ui.label(msg);
                                 }
                                 ui.horizontal(|ui| {
-                                    ui.text_edit_singleline(&mut self.reply);
-                                    if ui.button("发送").clicked() && !self.reply.is_empty() {
-                                        api::cm_send_chat(id, std::mem::take(&mut self.reply));
+                                    let draft = self.replies.entry(id).or_default();
+                                    ui.text_edit_singleline(draft);
+                                    if ui.button("发送").clicked() && !draft.is_empty() {
+                                        api::cm_send_chat(id, std::mem::take(draft));
                                     }
                                 });
                             } else {
@@ -188,6 +199,9 @@ impl eframe::App for Incoming {
                                         self.confirm(ctx, id, peer, Action::Approve);
                                     }
                                     if ui.button("拒绝").clicked() {
+                                        if self.pending.as_ref().is_some_and(|p| p.id == id) {
+                                            self.pending = None;
+                                        }
                                         api::cm_login_res(id, false);
                                     }
                                 });

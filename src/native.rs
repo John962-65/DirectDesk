@@ -103,12 +103,15 @@ pub fn drop_position(width: i32, height: i32) -> Option<(i32, i32)> {
 
 #[cfg(target_os = "linux")]
 pub fn refresh_drag_target() {
-    use screen_x11::{connection::Connection, protocol::xproto::ConnectionExt, NONE};
+    use screen_x11::{protocol::xproto::ConnectionExt, NONE};
     // A stationary Xdnd source only notices the new target on pointer motion.
     // Use a relative zero-distance motion so the physical pointer stays put.
     if let Ok((connection, _)) = screen_x11::connect(None) {
-        let _ = connection.warp_pointer(NONE, NONE, 0, 0, 0, 0, 0, 0);
-        let _ = connection.flush();
+        if let Ok(cookie) = connection.warp_pointer(NONE, NONE, 0, 0, 0, 0, 0, 0) {
+            // Wait for server acknowledgement before closing the short-lived
+            // connection. A flush alone can race with closing the socket.
+            let _ = cookie.check();
+        }
     }
 }
 

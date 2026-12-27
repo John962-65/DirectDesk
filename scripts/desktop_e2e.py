@@ -131,7 +131,12 @@ SAMPLE_SIZE = (80, 60)
 
 
 def activate_accessibility():
+    import ctypes
     import pyatspi
+
+    # winit loads the X11 keyboard extension at runtime. A link or ldd
+    # check alone cannot catch a runner image missing the shared library.
+    ctypes.CDLL("libxkbcommon-x11.so.0")
 
     # AccessKit registers a window when an assistive client is listening.
     for name in ("IsEnabled", "ScreenReaderEnabled"):
@@ -148,9 +153,10 @@ def frame_hits(colors, target):
 
 
 class Screen:
-    def __init__(self, client):
+    def __init__(self, client, *, display=None):
         import pyatspi
 
+        self.display = display or os.environ["DISPLAY"]
         self.at = pyatspi
         self.client = client
 
@@ -181,7 +187,7 @@ class Screen:
     def screenshot(self):
         from PIL import ImageGrab
 
-        return ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).convert("RGB")
+        return ImageGrab.grab(xdisplay=self.display).convert("RGB")
 
     def sample(self):
         image = self.screenshot()
@@ -266,7 +272,7 @@ DRAG_SOURCE = """
 import gi
 import sys
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk
+from gi.repository import Gtk, Gdk, GLib
 
 window = Gtk.Window(title="DirectDeskDragSource")
 window.set_decorated(False)
@@ -276,11 +282,86 @@ item = Gtk.EventBox()
 item.add(Gtk.Label(label="file"))
 item.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
 item.drag_source_add_uri_targets()
+
+def watch_action(item, context):
+    def update():
+        accepted = context.get_selected_action() & Gdk.DragAction.COPY
+        title = "DirectDeskDragReady" if accepted else "DirectDeskDragSource"
+        if window.get_title() != title:
+            window.set_title(title)
+        return True
+    GLib.timeout_add(20, update)
+
+item.connect("drag-begin", watch_action)
 item.connect("drag-data-get", lambda obj, ctx, data, info, t: data.set_uris(sys.argv[1:]))
 window.add(item)
 window.show_all()
 Gtk.main()
 """
+
+
+def wait_drag_ready(screen):
+    # Window visibility precedes the asynchronous XdndStatus reply to the source.
+    def accepted():
+        return subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--name", "^DirectDeskDragReady$"],
+            capture_output=True, timeout=2).returncode == 0
+    try:
+        screen.wait("XDND copy accepted before mouse-up", accepted, timeout=5)
+    except RuntimeError:
+        for win in run(["xdotool", "search", "--onlyvisible", "--name", "^DirectDesk Drop$"]).splitlines():
+            print("XDND target", run(["xdotool", "getwindowgeometry", "--shell", win.decode()]),
+                  run(["xprop", "-id", win.decode(), "XdndAware"]),
+                  run(["xdotool", "getmouselocation", "--shell"]), flush=True)
+        raise
+
+
+def check_keyboard(screen, win, remote_display):
+    """Edit a real GTK field on the isolated receiver through the native canvas."""
+    receiver = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+
+window = Gtk.Window(title="DirectDeskKeyboard")
+entry = Gtk.Entry()
+window.add(entry)
+window.show_all()
+entry.grab_focus()
+
+def key(widget, event):
+    if event.keyval == Gdk.KEY_Tab:
+        print("tab", flush=True)
+        return True
+    if event.keyval == Gdk.KEY_Escape:
+        print("escape", flush=True)
+        return True
+    return False
+
+def submit(widget):
+    print("edited" if widget.get_text() == "ab3" else "unexpected", flush=True)
+
+entry.connect("key-press-event", key)
+entry.connect("activate", submit)
+Gtk.main()
+"""
+    env = dict(os.environ, DISPLAY=remote_display)
+    with contextlib.ExitStack() as scope:
+        app = subprocess.Popen(["/usr/bin/python3", "-c", receiver], env=env, stdout=subprocess.PIPE)
+        scope.callback(app.wait, 5)
+        scope.callback(app.terminate)
+        window = run(["xdotool", "search", "--onlyvisible", "--sync", "--name",
+                      "^DirectDeskKeyboard$"], env=env).splitlines()[0]
+        run(["xdotool", "windowfocus", "--sync", window.decode()], env=env)
+        run(["xdotool", "windowactivate", "--sync", win, "mousemove", "--window", win, "524", "415",
+             "click", "1", "sleep", "0.3"])
+        run(["xdotool", "type", "--delay", "90", "ab23"])
+        for name, expected in [("Tab", b"tab"), ("Escape", b"escape"), ("Left BackSpace Return", b"edited")]:
+            run(["xdotool", "key", "--clearmodifiers", "--delay", "90", *name.split()])
+            screen.wait("remote keyboard " + name,
+                        lambda: select.select([app.stdout], [], [], 0)[0], timeout=8)
+            assert app.stdout.readline().strip() == expected
+    print("PASS remote keyboard text, tab, escape, navigation and editing", flush=True)
 
 
 def check_view_drops(screen, win, root, host, enable_sharing):
@@ -296,7 +377,9 @@ def check_view_drops(screen, win, root, host, enable_sharing):
         destinations = [Path.home() / item.name for item in sources]
         assert not any(item.exists() for item in destinations)
         send = "发送拖入的文件"
-        screen.click("123456789", exact=True)
+        # Exercise both the desktop and the already authenticated file tab.
+        if index != 2:
+            screen.click("123456789", exact=True)
         run(["xdotool", "windowactivate", "--sync", win])
         if index == 2:
             run(["xdotool", "windowminimize", "--sync", win])
@@ -323,8 +406,7 @@ def check_view_drops(screen, win, root, host, enable_sharing):
                         # target before release, without shifting the cursor.
                         pos = run(["xdotool", "getmouselocation", "--shell"])
                         assert b"X=1199\nY=450\n" in pos
-                    else:
-                        time.sleep(0.2)
+                    wait_drag_ready(screen)
                 finally:
                     run(["xdotool", "mouseup", "1"])
                 screen.click(send)
@@ -810,7 +892,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             return bool(run([*display.prefix, "ss", "-Hnt", "state", "established",
                              "sport", "=", f':{authority["relay"]}']).strip())
 
-        def connect_id():
+        def connect_id(*, approval=False):
             if id_mode in ("forced", "ice-forced"):
                 assert 'force-always-relay = "Y"' in (peers / "123456789.toml").read_text()
             screen.focus_editor(win, "输入对方 ID")
@@ -822,7 +904,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             screen.wait("synthetic device ID entered", lambda:
                         run(["xclip", "-selection", "clipboard", "-o"]).strip() == b"123 456 789",
                         timeout=8)
-            run(["xdotool", "key", "--clearmodifiers", "Return"])
+            if approval:
+                screen.click("更多方式")
+                screen.click("请求对方确认", exact=True)
+            else:
+                run(["xdotool", "key", "--clearmodifiers", "Return"])
 
         def password_login():
             screen.see("输入访问密码")
@@ -882,8 +968,23 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 total_ms.append(round((time.monotonic() - started) * 1000))
             print(f"PASS {measure} input (ms) {input_ms}, pointer to visible response (ms) {total_ms}", flush=True)
 
-        if ice or id_mode in ("guest", "native"):
-            if id_mode == "native":
+        if ice or id_mode in ("guest", "native", "approval"):
+            if id_mode == "approval":
+                host_env = dict(env, DISPLAY=remote_display,
+                                XDG_CONFIG_HOME=str(host.dir / "config"),
+                                XDG_DATA_HOME=str(host.dir / "data"))
+                manager = background(stack, [app / "directdesk", "--cm"], host_env)
+                incoming = Screen(manager, display=remote_display)
+                incoming.see("等待连接请求")
+                connect_id(approval=True)
+                screen.see("等待对方确认")
+                incoming.see("请先核对对方身份")
+                assert not screen.find("输入访问密码")
+                assert frame_hits(screen.sample()[1], FRAME_COLORS[0]) < 50
+                incoming.click("接受", exact=True)
+                incoming.see("断开会话")
+                print("PASS native access prompt accepted on the isolated receiving desktop", flush=True)
+            elif id_mode == "native":
                 screen.see("最近连接")
                 screen.click("显示", exact=True)
                 screen.see("隐藏", exact=True)
@@ -896,7 +997,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 print("PASS recent device selected without retyping its ID", flush=True)
             else:
                 connect_id()
-            password_login()
+            if id_mode != "approval":
+                password_login()
             screen.wait("guest desktop", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[0]) > 250, timeout=90)
             assert windows() == [win] and not (root / "client.pid").exists()
             assert not screen.find("隧道延迟")
@@ -991,11 +1093,27 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 assert run(["ss", "-Hnt", "state", "established", "sport", "=", f':{authority["direct"]}']).strip()
                 screen.see("直连")
                 check_pointer()
+                check_keyboard(screen, win, remote_display)
+                screen.click("首页", exact=True)
+                screen.see("输入对方 ID")
+                # The second process must hand off the ID and exit, even with
+                # an unpaired desktop that has an authenticated session open.
+                run([app / "directdesk", "--connect", "123456789"], env=env)
+                screen.see("直连", exact=True)
+                assert windows() == [win] and not screen.find("输入访问密码")
+                check_pointer()
+                print("PASS second invocation reused the live ID session", flush=True)
                 print("PASS guest ID, delayed native TCP direct beats a ready relay without an overlay", flush=True)
             else:
                 assert relay_active()
                 screen.see("中继")
-                print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
+                if id_mode == "approval":
+                    check_pointer()
+                    incoming.click("断开会话")
+                    screen.wait("receiver ended the approved session", lambda: not relay_active(), timeout=15)
+                    print("PASS local approval, real video, mouse input and receiver disconnect", flush=True)
+                else:
+                    print("PASS unpaired signed ID, password, one native desktop and no overlay", flush=True)
             if id_mode in ("guest", "ice"):
                 pointer = check_cross_screen(screen, win, remote_display, root, host, direct=ice, password_login=password_login)
             host.exit()
@@ -1420,7 +1538,7 @@ def main():
     p.add_argument("test_binary", type=Path)
     p.add_argument("bundle", type=Path)
     p.add_argument("--isolated", action="store_true")
-    p.add_argument("--id-mode", choices=["guest", "native", *ICE_MODES, "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed isolated ID service")
+    p.add_argument("--id-mode", choices=["guest", "native", "approval", *ICE_MODES, "paired", "trusted", "fallback", "forced", "late", "slow", "congested", "interrupted"], help="use a signed isolated ID service")
     p.add_argument("--nvidia", action="store_true", help="verify rendered H.264/H.265 over UDP P2P on an NVIDIA workstation")
     p.add_argument("--service", action="store_true", help="use a service-owned tunnel and an attached desktop")
     p.add_argument("--outage", action="store_true", help="cut paired UDP and verify visible relay recovery")
@@ -1483,9 +1601,9 @@ def main():
         "TOKIO_WORKER_THREADS",
         "2",
     ]
-    if args.id_mode == "guest":
-        # RustDesk queries loginctl by absolute path. Expose a single test seat
-        # to the two Xvfb desktops so the file UI has an active console user.
+    if args.id_mode in ("guest", "approval"):
+        # The connection manager serves both consent and file operations.
+        # Give its loginctl lookup an active seat only inside this namespace.
         cmd += ["--ro-bind", str(HERE.parent / "fixtures/loginctl"), "/usr/bin/loginctl"]
     if args.id_mode in ICE_MODES:
         cmd += ["--unshare-user", "--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_ADMIN",

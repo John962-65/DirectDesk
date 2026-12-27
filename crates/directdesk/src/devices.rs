@@ -197,10 +197,17 @@ impl Devices {
                     if self.network.trim().is_empty() || !self.signaling.ready() {
                         backend.error = Some("请填写网络名称和所选模式的节点地址");
                     } else {
-                        backend.network("pair_create",json!({
-                            "network":{"network_name":self.network.trim(),"signaling":self.signaling.mode,"relay_urls":self.signaling.seeds()},
-                            "name":self.local_name(),
-                        }));
+                        backend.network(
+                            "pair_create",
+                            json!({
+                                "network": {
+                                    "network_name": self.network.trim(),
+                                    "signaling": self.signaling.mode,
+                                    "relay_urls": self.signaling.seeds(),
+                                },
+                                "name": self.local_name(),
+                            }),
+                        );
                     }
                 }
             });
@@ -375,9 +382,11 @@ impl Devices {
                 ui.horizontal(|ui| {
                     ui.label("SSH 用户名");
                     ui.text_edit_singleline(&mut self.ssh_user);
-                    if ui.button("保存").clicked(){
-                        let name=self.ssh_user.trim();
-                        backend.network("set_ssh_username",json!({"peer":self.selected,"username":(!name.is_empty()).then_some(name)}));
+                    if ui.button("保存").clicked() {
+                        let name = self.ssh_user.trim();
+                        backend.network("set_ssh_username", json!({
+                            "peer": self.selected, "username": (!name.is_empty()).then_some(name),
+                        }));
                     }
                 });
                 ui.separator();
@@ -397,10 +406,17 @@ impl Devices {
                         json!({"peer":self.selected,"public_key":self.public_key.trim()}),
                     );
                 }
-                ui.horizontal_wrapped(|ui|{
+                ui.horizontal_wrapped(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.mac).hint_text("指定开机目标 MAC"));
                     if ui.button("允许此设备请求代发").clicked() {
-                        backend.network("allow_wake",json!({"peer":self.selected,"public_key":self.public_key.trim(),"mac":self.mac.trim()}));
+                        backend.network(
+                            "allow_wake",
+                            json!({
+                                "peer": self.selected,
+                                "public_key": self.public_key.trim(),
+                                "mac": self.mac.trim(),
+                            }),
+                        );
                     }
                 });
             });

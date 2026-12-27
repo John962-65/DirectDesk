@@ -113,6 +113,8 @@ class Instance:
             raise RuntimeError(f"fixture exited {self.child.poll()} during {op}, stack {frames[:18]}, source {sites[:2]}")
         response = json.loads(packet)
         if not response["ok"]:
+            if op == "fixture_handshake":
+                raise ValueError(op, response.get("stage", "unspecified"))
             raise ValueError(op)
         return response["value"]
 
