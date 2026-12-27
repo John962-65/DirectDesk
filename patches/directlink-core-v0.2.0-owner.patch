@@ -1,0 +1,87 @@
+diff --git a/crates/directlink-core/src/config.rs b/crates/directlink-core/src/config.rs
+--- a/crates/directlink-core/src/config.rs
++++ b/crates/directlink-core/src/config.rs
+@@ -424,7 +424,19 @@
+         )
+     }
+ }
+-pub fn try_owner(home: &Path) -> Result<Option<File>> {
++/// Exclusive ownership of one profile until its operation or supervisor ends.
++pub struct ProfileOwner(File);
++
++impl Drop for ProfileOwner {
++    fn drop(&mut self) {
++        // A concurrent spawn can briefly inherit a duplicate descriptor. Closing
++        // our handle alone would then keep the lock alive until exec. Closing
++        // the file is still the fallback if the explicit unlock fails.
++        let _ = fs2::FileExt::unlock(&self.0);
++    }
++}
++
++pub fn try_owner(home: &Path) -> Result<Option<ProfileOwner>> {
+     let f = OpenOptions::new()
+         .create(true)
+         .truncate(false)
+@@ -432,7 +444,7 @@
+         .write(true)
+         .open(home.join("owner.lock"))?;
+     match fs2::FileExt::try_lock_exclusive(&f) {
+-        Ok(()) => Ok(Some(f)),
++        Ok(()) => Ok(Some(ProfileOwner(f))),
+         Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+         Err(e) => Err(e.into()),
+     }
+@@ -517,6 +529,23 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[cfg(unix)]
++    #[test]
++    fn releasing_profile_owner_does_not_wait_for_inherited_descriptors() -> Result<()> {
++        let home = tempfile::tempdir()?;
++        let owner = try_owner(home.path())?.context("acquire first owner")?;
++        let inherited = owner.0.try_clone()?;
++        assert!(try_owner(home.path())?.is_none());
++        drop(owner);
++        let next = try_owner(home.path())?.context("reacquire after release")?;
++        drop(inherited);
++        assert!(try_owner(home.path())?.is_none());
++        drop(next);
++        assert!(try_owner(home.path())?.is_some());
++        Ok(())
++    }
++
+     pub fn network() -> Network {
+         Network {
+             signaling: None,
+diff --git a/crates/directlink-core/src/daemon.rs b/crates/directlink-core/src/daemon.rs
+--- a/crates/directlink-core/src/daemon.rs
++++ b/crates/directlink-core/src/daemon.rs
+@@ -1,6 +1,8 @@
+ //! One foreground owner per profile. All live mutations run on its event loop.
+ use crate::{
+-    config::{try_owner, Acceleration, Profile, Protocol, Service, SignalingMode, Transport},
++    config::{
++        try_owner, Acceleration, Profile, ProfileOwner, Protocol, Service, SignalingMode, Transport,
++    },
+     desktop_session, devices,
+     easytier_cli::{EasyTierClient, ForwardControl, Peer},
+     forwarder::{resolve, Forward, ForwardPool, UncertainRules, SMOLTCP_ANCHOR},
+@@ -895,14 +897,14 @@
+             .spawn(move || run(&home, bins, &stop, owner))?,
+     ))
+ }
+-fn run(home: &Path, bins: Binaries, stop: &AtomicBool, owner: fs::File) -> Result<()> {
++fn run(home: &Path, bins: Binaries, stop: &AtomicBool, owner: ProfileOwner) -> Result<()> {
+     run_with_store(home, bins, stop, owner, &NativeStore(home))
+ }
+ pub(crate) fn run_with_store(
+     home: &Path,
+     bins: Binaries,
+     stop: &AtomicBool,
+-    owner: fs::File,
++    owner: ProfileOwner,
+     store: &dyn SecretStore,
+ ) -> Result<()> {
+     finish_leave(home, store)?;
