@@ -1,7 +1,7 @@
 use super::super::Status;
 use super::{
     discovery::{self, Discovery, Endpoint},
-    input::{Receiver, Source, SILENCE},
+    input::{PointerReceiver, Source, SILENCE},
     profile::{self, Device, Pair, Settings},
     wire::{Channel, Frame},
     Edge, Pending, Shared, APPROVE_FOR, PEER_TTL,
@@ -267,7 +267,7 @@ async fn authorize(
 
 enum Desktop {
     Controller(Source),
-    Receiver(Receiver),
+    Receiver(PointerReceiver),
 }
 
 impl Desktop {
@@ -303,7 +303,8 @@ async fn start(
         };
         Desktop::Controller(source)
     } else {
-        let Ok(Ok(receiver)) = timeout(Duration::from_secs(60), Receiver::open()).await else {
+        let Ok(Ok(receiver)) = timeout(Duration::from_secs(60), PointerReceiver::open()).await
+        else {
             issue(state, "input");
             phase(state, "paused");
             drop(channel);

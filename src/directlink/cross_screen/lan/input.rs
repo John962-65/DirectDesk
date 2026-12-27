@@ -19,12 +19,12 @@ use std::{
 
 pub const SILENCE: Duration = Duration::from_millis(2400);
 
-struct Sender {
+struct PointerSender {
     tx: mpsc::Sender<Frame>,
     failed: AtomicBool,
 }
 
-impl Sender {
+impl PointerSender {
     fn enqueue(&self, frame: Frame) {
         // Never block a native hook. A lost button-up would leave the other
         // desktop dragging, so terminate the entire lease on backpressure.
@@ -34,7 +34,7 @@ impl Sender {
     }
 }
 
-impl Target for Sender {
+impl Target for PointerSender {
     fn alive(&self, state: &Mutex<State>) -> bool {
         !self.failed.load(Ordering::Acquire)
             && state
@@ -65,7 +65,7 @@ impl Source {
         ensure!(remote.valid(), "invalid desktop");
         let lease = PointerLease::acquire()?;
         let (tx, rx) = mpsc::channel(96);
-        let target = Sender {
+        let target = PointerSender {
             tx,
             failed: AtomicBool::new(false),
         };
@@ -180,14 +180,14 @@ impl Buttons {
     }
 }
 
-pub struct Receiver {
+pub struct PointerReceiver {
     _lease: PointerLease,
     buttons: Buttons,
     output: Output,
     pub area: Rect,
 }
 
-impl Receiver {
+impl PointerReceiver {
     pub async fn open() -> ResultType<Self> {
         let lease = PointerLease::acquire()?;
         let output = Output::open().await?;
@@ -234,7 +234,7 @@ impl Receiver {
     }
 }
 
-impl Drop for Receiver {
+impl Drop for PointerReceiver {
     fn drop(&mut self) {
         self.output.close(self.buttons.release());
     }
@@ -434,7 +434,7 @@ mod tests {
             status: Status::Local,
         }));
         let (tx, rx) = mpsc::channel(1);
-        let target = Sender {
+        let target = PointerSender {
             tx,
             failed: AtomicBool::new(false),
         };
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn full_network_queue_releases_capture_instead_of_blocking_the_mouse_hook() {
         let (tx, _rx) = mpsc::channel(1);
-        let output = Sender {
+        let output = PointerSender {
             tx,
             failed: AtomicBool::new(false),
         };

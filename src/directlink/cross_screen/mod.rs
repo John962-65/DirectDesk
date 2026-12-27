@@ -1,6 +1,9 @@
 //! Mouse handoff runs in the interactive GUI, never in the service or on a peer request.
 mod files;
 mod geometry;
+// Flutter talks to this actor exclusively through the existing JSON bridge.
+// Its private channel types must not enter cbindgen's flat C namespace.
+/// cbindgen:ignore
 pub(super) mod lan;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
