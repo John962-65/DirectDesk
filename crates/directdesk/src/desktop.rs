@@ -16,7 +16,10 @@ use engine::{
 use input::{Display, Input};
 use serde_json::{json, Value};
 use std::{
-    sync::mpsc::{self, Receiver},
+    sync::{
+        mpsc::{self, Receiver},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -78,6 +81,7 @@ pub struct Session {
     video: VideoOutput,
     frame: Frame,
     texture: Option<TextureHandle>,
+    upload: Option<Arc<egui::ColorImage>>,
     displays: Vec<Display>,
     current: usize,
     input: Input,
@@ -160,6 +164,7 @@ impl Session {
             video,
             frame: Frame::default(),
             texture: None,
+            upload: None,
             displays: Vec::new(),
             current: 0,
             input: Input::default(),
@@ -333,21 +338,8 @@ impl Session {
                 );
             }
         }
-        if active && matches!(self.state, State::Ready) && self.video.read_latest(&mut self.frame) {
-            let size = [self.frame.width, self.frame.height];
-            let max = ctx.input(|i| i.max_texture_side);
-            if size[0] > max || size[1] > max {
-                self.state = State::Failed("屏幕超过显卡纹理上限，请降低远端分辨率".into());
-                return;
-            }
-            let image = egui::ColorImage::from_rgba_premultiplied(size, &self.frame.rgba);
-            if let Some(texture) = &mut self.texture {
-                texture.set(image, egui::TextureOptions::LINEAR);
-            } else {
-                self.texture =
-                    Some(ctx.load_texture("remote desktop", image, egui::TextureOptions::LINEAR));
-            }
-            self.current = self.frame.display;
+        if active && matches!(self.state, State::Ready) {
+            self.update_video(ctx);
         }
         if let Some(display) = self.display().filter(|_| self.sharing.is_some()) {
             // A physical grab warps the pointer into the canvas. Read the
@@ -420,11 +412,32 @@ impl Session {
         }
     }
 
+    fn update_video(&mut self, ctx: &Context) {
+        if !self.video.read_latest(&mut self.frame) {
+            return;
+        }
+        let size = [self.frame.width, self.frame.height];
+        let max = ctx.input(|i| i.max_texture_side);
+        if size[0] > max || size[1] > max {
+            self.state = State::Failed("屏幕超过显卡纹理上限，请降低远端分辨率".into());
+            return;
+        }
+        let image = upload_frame(&mut self.upload, size, &self.frame.rgba);
+        let options = egui::TextureOptions::LINEAR;
+        match &mut self.texture {
+            Some(texture) if texture.size() == size => texture.set_partial([0, 0], image, options),
+            Some(texture) => texture.set(image, options),
+            None => self.texture = Some(ctx.load_texture("remote desktop", image, options)),
+        }
+        self.current = self.frame.display;
+    }
+
     pub fn release_input(&mut self) {
         self.input.release(self.id);
     }
 
     pub fn deactivate(&mut self) {
+        self.upload = None;
         self.input.release(self.id);
         self.stop_sharing();
     }
@@ -700,6 +713,24 @@ impl Session {
     }
 }
 
+// Only reuse a buffer after the painter releases its reference. The decoder
+// keeps its byte-aligned allocation and egui keeps aligned Color32 storage.
+fn upload_frame(
+    scratch: &mut Option<Arc<egui::ColorImage>>,
+    size: [usize; 2],
+    rgba: &[u8],
+) -> egui::ImageData {
+    if let Some(image) = scratch.as_mut().filter(|i| i.size == size) {
+        if let Some(unique) = Arc::get_mut(image) {
+            unique.as_raw_mut().copy_from_slice(rgba);
+            return egui::ImageData::Color(image.clone());
+        }
+    }
+    let image = Arc::new(egui::ColorImage::from_rgba_premultiplied(size, rgba));
+    *scratch = Some(image.clone());
+    egui::ImageData::Color(image)
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.deactivate();
@@ -812,6 +843,31 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_upload_reuses_idle_storage_and_preserves_pending_images() {
+        let mut scratch = None;
+        let egui::ImageData::Color(first) = upload_frame(&mut scratch, [2, 1], &[1; 8]);
+        let egui::ImageData::Color(second) = upload_frame(&mut scratch, [2, 1], &[2; 8]);
+        assert_eq!(first.as_raw(), &[1; 8]);
+        assert_eq!(second.as_raw(), &[2; 8]);
+        let ptr = second.as_raw().as_ptr();
+        drop(second);
+        let egui::ImageData::Color(third) = upload_frame(&mut scratch, [2, 1], &[3; 8]);
+        assert_eq!(third.as_raw().as_ptr(), ptr);
+        assert_eq!(third.as_raw(), &[3; 8]);
+    }
+
+    #[test]
+    fn video_upload_handles_rotation_and_resolution_changes() {
+        let mut scratch = None;
+        for size in [[1, 2], [2, 1], [4, 4], [1, 1]] {
+            let bytes = vec![127; size[0] * size[1] * 4];
+            let egui::ImageData::Color(image) = upload_frame(&mut scratch, size, &bytes);
+            assert_eq!(image.size, size);
+            assert_eq!(image.as_raw(), bytes);
+        }
+    }
 
     #[test]
     fn trial_measurements_never_replace_live_session_latency() {

@@ -332,13 +332,23 @@ impl Devices {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_enabled_ui(usable, |ui| {
-                                if theme::primary(ui, "远程桌面").clicked() {
+                                let desktop = theme::primary(ui, "远程桌面");
+                                theme::accessible_name(
+                                    &desktop,
+                                    &format!("远程桌面 · {}", text(peer, "name")),
+                                );
+                                if desktop.clicked() {
                                     backend.network(
                                         "connect",
                                         json!({"peer":id,"in_main_window":true}),
                                     );
                                 }
-                                if ui.button("SSH").clicked() {
+                                let ssh = ui.button("SSH");
+                                theme::accessible_name(
+                                    &ssh,
+                                    &format!("SSH · {}", text(peer, "name")),
+                                );
+                                if ssh.clicked() {
                                     backend.network("ssh", json!({"peer":id}));
                                 }
                             });

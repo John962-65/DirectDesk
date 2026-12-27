@@ -66,9 +66,10 @@ hw.audioInput=no
                              "-camera-back", "none", "-camera-front", "none"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + 300
         while time.monotonic() < deadline and proc.poll() is None:
-            if adb("shell", "getprop", "sys.boot_completed", check=False).strip() == b"1":
+            if (adb("shell", "getprop", "sys.boot_completed", check=False).strip() == b"1"
+                    and adb("shell", "getprop", "init.svc.bootanim", check=False).strip() == b"stopped"):
                 break
             time.sleep(2)
         else:
@@ -114,7 +115,17 @@ def activate(item):
 
 def start_app():
     shell("am", "start", "-W", "-n", ACTIVITY)
-    return wait("ID field", lambda: control("id"), timeout=50)
+    def editor():
+        field = control("id")
+        if not field:
+            # The launcher may finish starting after the first activity.
+            # Only bring our own disposable test app back to the front.
+            nodes = ET.fromstring(adb("exec-out", "cat", "/sdcard/dd-view.xml"))
+            if not any(n.attrib.get("package") == APP for n in nodes.iter("node")):
+                shell("am", "start", "-W", "-n", ACTIVITY)
+        return field
+
+    return wait("ID field", editor, timeout=100)
 
 
 def configure(authority):
@@ -193,6 +204,10 @@ def private(args):
     if [name for _, name in socket.if_nameindex()] != ["lo"] or os.stat("/proc/self/ns/net").st_ino == args.parent:
         raise RuntimeError("Private emulator network required")
     with emulator(), tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
+        # A slow cold boot can finish on the emulator's keyguard. Dismiss it
+        # on this disposable AVD before looking for the Flutter ID editor.
+        shell("input", "keyevent", "KEYCODE_WAKEUP")
+        shell("wm", "dismiss-keyguard")
         adb("install", args.apk, timeout=120)
         start_app()
         activate(control("连接"))
@@ -249,7 +264,7 @@ def main():
                     "python3", Path(__file__).resolve(), args.test_binary.resolve(strict=True),
                     args.bins.resolve(strict=True), args.apk.resolve(strict=True),
                     "--parent", str(os.stat("/proc/self/ns/net").st_ino)])
-    subprocess.run(command, check=True, timeout=500)
+    subprocess.run(command, check=True, timeout=660)
 
 
 if __name__ == "__main__":

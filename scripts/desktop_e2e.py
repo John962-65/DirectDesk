@@ -1256,7 +1256,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         if id_mode:
             connect_id()
         else:
-            screen.click("远程桌面", exact=True)
+            # The outage fixture also shows a relay card. Its order depends
+            # on discovery and it intentionally rejects remote control.
+            if outage:
+                screen.see("远程桌面 · FixtureRelay", exact=True)
+            screen.click("远程桌面 · FixtureReceiver", exact=True)
             # Legacy card sessions keep the native first-use warning.
             screen.see("连接身份未验证")
             screen.click("继续连接")
@@ -1418,7 +1422,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         if id_mode in ("paired", "trusted") or late:
             ports = desktop_ports()
             assert len(ports) == 1
-            for reopen in (connect_id, lambda: screen.click("远程桌面", exact=True)):
+            for reopen in (connect_id, lambda: screen.click("远程桌面 · FixtureReceiver", exact=True)):
                 reopen()
                 screen.wait("same desktop from ID or card", lambda: frame(FRAME_COLORS[1]), timeout=15)
                 assert not screen.find("连接身份未验证") and windows() == [win]
