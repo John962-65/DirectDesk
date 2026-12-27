@@ -19,7 +19,10 @@ use std::{
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-const CHUNK: usize = 24 * 1024;
+// Keep the shared TCP queue short. A kernel send buffer can otherwise
+// accumulate seconds of file data ahead of a mouse-up or heartbeat.
+const CHUNK: usize = 12 * 1024;
+const WINDOW: u64 = 2 * CHUNK as u64;
 const DEADLINE: Duration = Duration::from_secs(90);
 
 pub fn allowed() -> bool {
@@ -46,6 +49,7 @@ pub enum Message {
     Offer { id: Uuid, items: Vec<Item> },
     Accept(Uuid),
     Chunk { id: Uuid, data: String },
+    Progress { id: Uuid, received: u64 },
     End(Uuid),
     Received(Uuid),
     Cancel(Uuid),
@@ -116,7 +120,10 @@ struct Output {
 enum Stage {
     Offered(VecDeque<Source>),
     Receiving(VecDeque<Output>),
-    Sending(VecDeque<Source>),
+    Sending {
+        sources: VecDeque<Source>,
+        acknowledged: u64,
+    },
     Incoming,
     Sent,
 }
@@ -163,7 +170,7 @@ impl Files {
                 "id":t.id,"items":t.items,"done":t.done,"total":t.total,
                 "stage":match t.stage {
                     Stage::Incoming=>"incoming", Stage::Offered(_)=>"offered",
-                    Stage::Receiving(_)=>"receiving",Stage::Sending(_)|Stage::Sent=>"sending",
+                    Stage::Receiving(_)=>"receiving",Stage::Sending{..}|Stage::Sent=>"sending",
                 }
             })),
         })
@@ -356,11 +363,7 @@ impl Files {
     }
 
     pub fn pending(&self) -> bool {
-        self.next.is_some()
-            || self
-                .transfer
-                .as_ref()
-                .is_some_and(|t| matches!(t.stage, Stage::Sending(_)))
+        self.next.is_some() || self.transfer.as_ref().is_some_and(Transfer::ready)
     }
 
     pub fn outbound(&mut self) -> Option<Frame> {
@@ -368,7 +371,7 @@ impl Files {
         if let Some(message) = self.next.take() {
             return Some(Frame::Files(message));
         }
-        let transfer = self.transfer.as_mut()?;
+        let transfer = self.transfer.as_mut().filter(|t| t.ready())?;
         match transfer.read() {
             Ok(message) => Some(Frame::Files(message)),
             Err(_) => {
@@ -418,13 +421,25 @@ impl Files {
                 let Stage::Offered(files) = &mut t.stage else {
                     return Err(anyhow!("unexpected acceptance"));
                 };
-                t.stage = Stage::Sending(std::mem::take(files));
+                t.stage = Stage::Sending {
+                    sources: std::mem::take(files),
+                    acknowledged: 0,
+                };
                 t.last = Instant::now();
             }
             Message::Chunk { id, data } if t.id == id => {
                 if t.write(&data).is_err() {
-                    self.abort("failed")
+                    self.abort("failed");
+                } else {
+                    // Cumulative progress may replace an unsent earlier update.
+                    self.next = Some(Message::Progress {
+                        id,
+                        received: t.done,
+                    });
                 }
+            }
+            Message::Progress { id, received } if t.id == id => {
+                t.acknowledge(received)?;
             }
             Message::End(id) if id == t.id => {
                 if t.finish().is_ok() {
@@ -450,8 +465,36 @@ impl Files {
 }
 
 impl Transfer {
+    fn ready(&self) -> bool {
+        let Stage::Sending { acknowledged, .. } = self.stage else {
+            return false;
+        };
+        if self.done == self.total {
+            return acknowledged == self.done;
+        }
+        self.done - acknowledged < WINDOW
+    }
+
+    fn acknowledge(&mut self, received: u64) -> ResultType<()> {
+        let Stage::Sending { acknowledged, .. } = &mut self.stage else {
+            return Err(anyhow!("unexpected progress"));
+        };
+        ensure!(
+            received > *acknowledged && received <= self.done,
+            "invalid progress"
+        );
+        *acknowledged = received;
+        self.last = Instant::now();
+        Ok(())
+    }
+
     fn read(&mut self) -> ResultType<Message> {
-        let Stage::Sending(sources) = &mut self.stage else {
+        ensure!(self.ready(), "waiting for receiver");
+        let Stage::Sending {
+            sources,
+            acknowledged,
+        } = &mut self.stage
+        else {
             return Err(anyhow!("not sending"));
         };
         while sources.front().is_some_and(|source| source.left == 0) {
@@ -462,7 +505,8 @@ impl Transfer {
             self.stage = Stage::Sent;
             return Ok(Message::End(self.id));
         };
-        let n = source.left.min(CHUNK as u64) as usize;
+        let remaining = WINDOW - (self.done - *acknowledged);
+        let n = source.left.min(CHUNK as u64).min(remaining) as usize;
         let mut data = vec![0; n];
         source.input.read_exact(&mut data)?;
         source.left -= n as u64;
@@ -616,6 +660,50 @@ mod tests {
         assert_eq!(dir.path().read_dir()?.count(), 2);
         drop(state);
         assert_eq!(dir.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn slow_receiver_bounds_queued_file_data_and_drains_before_end() -> ResultType<()> {
+        let mut file = tempfile::tempfile()?;
+        let size = WINDOW + 7;
+        file.set_len(size)?;
+        use std::io::Seek;
+        file.rewind()?;
+        let mut transfer = Transfer {
+            id: Uuid::new_v4(),
+            items: vec![],
+            stage: Stage::Sending {
+                sources: [Source {
+                    input: file,
+                    left: size,
+                }]
+                .into(),
+                acknowledged: 0,
+            },
+            total: size,
+            done: 0,
+            last: Instant::now(),
+        };
+        for _ in 0..2 {
+            assert!(matches!(transfer.read()?, Message::Chunk { .. }));
+        }
+        assert_eq!(transfer.done, WINDOW);
+        assert!(!transfer.ready());
+        assert!(transfer.read().is_err());
+        assert!(transfer.acknowledge(size).is_err());
+        transfer.acknowledge(3)?;
+        assert!(transfer.acknowledge(3).is_err());
+        assert!(transfer.acknowledge(1).is_err());
+        assert!(matches!(transfer.read()?, Message::Chunk { .. }));
+        assert_eq!(transfer.done, WINDOW + 3);
+        assert!(!transfer.ready());
+        transfer.acknowledge(WINDOW)?;
+        assert!(matches!(transfer.read()?, Message::Chunk { .. }));
+        assert!(!transfer.ready());
+        transfer.acknowledge(size)?;
+        assert!(matches!(transfer.read()?, Message::End(_)));
+        assert!(!transfer.ready());
         Ok(())
     }
 

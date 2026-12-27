@@ -75,7 +75,8 @@ def pointer():
 def edge_drop(screen, root, win, case):
     """Send a real XDND drag to the edge while the main window is minimized."""
     sources = []
-    for index, length in enumerate((2 * 1024 * 1024 + 31, 4097, 0)):
+    size = (24 if case == "stream" else 2) * 1024 * 1024 + 31
+    for index, length in enumerate((size, 4097, 0)):
         source = root / f"传输 {case}-{index} #100%.bin"
         source.write_bytes(secrets.token_bytes(length))
         sources.append(source)
@@ -189,6 +190,8 @@ def desktop(bundle, side):
                     wins = run(["xdotool", "search", "--onlyvisible", "--pid",
                                 str(client.pid), "--name", ".+"]).splitlines()
                     data = edge_drop(screen, Path.home(), wins[-1].decode(), *args)
+                elif op == "staged":
+                    data = sum(f.stat().st_size for f in downloads.iterdir() if f.name.startswith("."))
                 elif op == "downloads":
                     data = digests(downloads.iterdir())
                 elif op == "pointer":
@@ -372,6 +375,23 @@ def test(bundle):
         assert not other("downloads")
         ip("-n", "screen", "link", "set", "eth0", "up")
         ready()
+        # Limit only the virtual Ethernet sender inside the lab. Keep the
+        # on-screen pointer usable while a copy is filling the link.
+        run(["ip", "netns", "exec", "desk", "tc", "qdisc", "add", "dev", "eth0",
+             "root", "netem", "limit", "30", "rate", "24mbit"])
+        offer("stream")
+        other("click", "保存到下载目录")
+        wait("copy in progress", lambda: other("staged") > 0, 7)
+        enter()
+        assert other("staged") > 0
+        desk("mouse", "key", "--delay", 120, "Escape")
+        ip("-n", "desk", "link", "set", "eth0", "down")
+        wait("discard partial transfer", lambda: other("staged") == 0, 7)
+        assert not other("downloads")
+        run(["ip", "netns", "exec", "desk", "tc", "qdisc", "del", "dev", "eth0", "root"])
+        ip("-n", "desk", "link", "set", "eth0", "up")
+        ready()
+        print("LAN transfer kept pointer live at 24 Mbit/s and cleaned staging files after loss", flush=True)
         expected = offer("accept")
         other("click", "保存到下载目录")
         desk("see", "文件发送完成")

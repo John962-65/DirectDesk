@@ -321,20 +321,24 @@ async fn start(
     loop {
         let writing = state.borrow().view.files.pending();
         tokio::select! {
-            _=checks.tick()=>{
-                ensure!(last.elapsed()<SILENCE && allowed(controller),"peer unavailable");
+            // Expired leases and interactive input take precedence over bulk data.
+            biased;
+            _ = checks.tick() => {
+                ensure!(last.elapsed() < SILENCE && allowed(controller), "peer unavailable");
                 state.borrow_mut().view.files.maintain();
                 match &mut desktop {
-                    Desktop::Controller(source)=>{
-                        let status=source.tick(last);
-                        let mut model=state.borrow_mut();
-                        model.view.active=status==Status::Remote;
-                        model.view.files.edge=status==Status::DropZone;
-                        model.view.files.choose=status==Status::Files;
-                        #[cfg(target_os="linux")]
-                        {model.view.phase=if status==Status::Authorizing {"authorizing"} else {"online"};}
+                    Desktop::Controller(source) => {
+                        let status = source.tick(last);
+                        let mut model = state.borrow_mut();
+                        model.view.active = status == Status::Remote;
+                        model.view.files.edge = status == Status::DropZone;
+                        model.view.files.choose = status == Status::Files;
+                        #[cfg(target_os = "linux")]
+                        {
+                            model.view.phase = if status == Status::Authorizing { "authorizing" } else { "online" };
+                        }
                     }
-                    Desktop::Receiver(dest)=>{
+                    Desktop::Receiver(dest) => {
                         dest.check()?;
                         if state.borrow().view.files.block_input() {
                             timeout(SECOND, dest.pause()).await??;
@@ -342,55 +346,57 @@ async fn start(
                         }
                     }
                 }
-                ensure!(discovery::links().contains(&endpoint.local),"network changed");
-                if crate::platform::is_locked(){
-                    phase(state,"locked");
+                ensure!(discovery::links().contains(&endpoint.local), "network changed");
+                if crate::platform::is_locked() {
+                    phase(state, "locked");
                     return Ok(());
                 }
-                channel.send(Frame::Alive{files:super::files::allowed()}).await?;
+                channel.send(Frame::Alive { files: super::files::allowed() }).await?;
             }
-            _=tokio::task::yield_now(), if writing => {
-                let message=state.borrow_mut().view.files.outbound();
-                if let Some(frame)=message {channel.send(frame).await?;}
-            }
-            event=desktop.event()=>{
-                let Some(frame)=event else{
-                    if let Desktop::Controller(source)=&mut desktop {
+            event = desktop.event() => {
+                let Some(frame) = event else {
+                    if let Desktop::Controller(source) = &mut desktop {
                         if !source.capture_error() {
                             return Ok(());
                         }
                     }
-                    phase(state,"paused");
-                    issue(state,"input");
+                    phase(state, "paused");
+                    issue(state, "input");
                     drop(desktop);
                     drop(channel);
                     return std::future::pending().await;
                 };
                 channel.send(frame).await?;
             }
-            frame=channel.read()=>{
-                let frame=frame?;
-                ensure!(last.elapsed()<SILENCE,"stale session");
-                if let Frame::Alive{files}=frame {
-                    last=Instant::now();
-                    state.borrow_mut().view.files.can_send=files && super::files::allowed();
-                } else if let Frame::Files(message)=frame {
+            frame = channel.read() => {
+                let frame = frame?;
+                ensure!(last.elapsed() < SILENCE, "stale session");
+                if let Frame::Alive { files } = frame {
+                    last = Instant::now();
+                    state.borrow_mut().view.files.can_send = files && super::files::allowed();
+                } else if let Frame::Files(message) = frame {
                     state.borrow_mut().view.files.inbound(message)?;
                     if state.borrow().view.files.block_input() {
-                        if let Desktop::Receiver(dest)=&mut desktop {
+                        if let Desktop::Receiver(dest) = &mut desktop {
                             timeout(SECOND, dest.pause()).await??;
                             state.borrow_mut().view.active = false;
                         }
                     }
-                } else if let Desktop::Receiver(dest)=&mut desktop {
-                    ensure!(allowed(false),"input disabled");
+                } else if let Desktop::Receiver(dest) = &mut desktop {
+                    ensure!(allowed(false), "input disabled");
                     // Approval must be performed locally. A sender cannot use
                     // the shared pointer to accept its own file offer.
                     let blocked = state.borrow().view.files.block_input();
-                    let active=timeout(SECOND,dest.event(frame, blocked)).await??;
-                    state.borrow_mut().view.active=active;
+                    let active = timeout(SECOND, dest.event(frame, blocked)).await??;
+                    state.borrow_mut().view.active = active;
                 } else {
                     return Err(anyhow!("unexpected direction"));
+                }
+            }
+            _ = tokio::task::yield_now(), if writing => {
+                let message = state.borrow_mut().view.files.outbound();
+                if let Some(frame) = message {
+                    channel.send(frame).await?;
                 }
             }
         }
