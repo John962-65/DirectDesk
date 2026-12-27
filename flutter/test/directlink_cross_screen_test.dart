@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart'
+    show DesktopTabController, DesktopTabType, TabInfo;
 import 'package:flutter_hbb/directlink/cross_files.dart';
 import 'package:flutter_hbb/directlink/screen_chooser.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -75,6 +77,42 @@ void main() {
     ));
     expect(find.textContaining('等待系统授权'), findsOneWidget);
     expect(find.text('关闭跨屏'), findsOneWidget);
+  });
+
+  testWidgets('only the current file tab accepts a drop, never behind a dialog',
+      (tester) async {
+    final tabs = DesktopTabController(tabType: DesktopTabType.fileTransfer);
+    final state = tabs.state.value;
+    for (final id in ['first', 'second']) {
+      state.tabs.add(TabInfo(key: id, label: id, page: const SizedBox()));
+    }
+    final first = CrossFileTarget('first', tabs);
+    final second = CrossFileTarget('second', tabs);
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    final context = tester.element(find.byType(Scaffold));
+    expect(first.acceptsDrop(context), isTrue);
+    expect(second.acceptsDrop(context), isFalse);
+    state.selected = 1;
+    expect(first.acceptsDrop(context), isFalse);
+    expect(second.acceptsDrop(context), isTrue);
+    final dialog =
+        showDialog<void>(context: context, builder: (_) => const AlertDialog());
+    await tester.pumpAndSettle();
+    expect(second.acceptsDrop(context), isFalse);
+    Navigator.pop(context);
+    await tester.pumpAndSettle();
+    await dialog;
+    expect(second.acceptsDrop(context), isTrue);
+    state.tabs.clear();
+    expect(second.acceptsDrop(context), isFalse);
+  });
+
+  test('file confirmation shows a stable device identifier', () {
+    const target = CrossFileTarget('12345678', null);
+    expect(target.label('workstation'), '12345678 · workstation');
+    expect(target.label('alias\nother device'), '12345678');
+    const private = CrossFileTarget('directlink-1234abcd-5678', null);
+    expect(private.label('workstation'), '私网设备 1234abcd · workstation');
   });
 
   test('a drop is an upload of local files, never a remote read', () async {

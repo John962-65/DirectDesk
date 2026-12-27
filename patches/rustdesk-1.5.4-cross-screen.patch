@@ -65,19 +65,28 @@ diff --git a/flutter/lib/desktop/pages/file_manager_page.dart b/flutter/lib/desk
  import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
  import '../../common.dart';
  import '../../models/model.dart';
-@@ -178,7 +178,10 @@
+@@ -89,6 +89,8 @@
+   late FFI _ffi;
+ 
+   FileModel get model => _ffi.fileModel;
++  CrossFileTarget get _target =>
++      CrossFileTarget(widget.id, widget.tabController);
+   JobController get jobController => model.jobController;
+ 
+   @override
+@@ -178,7 +180,10 @@
                    flex: 3,
                    child: dropArea(FileManagerView(
                        model.remoteController, _ffi, _mouseFocusScope))),
 -              Flexible(flex: 2, child: statusList())
 +              Flexible(flex: 2, child: Column(children: [
-+                if (isDesktop && !isWeb) CrossScreenPaste(model),
++                if (isDesktop && !isWeb) CrossScreenPaste(model, _target),
 +                Expanded(child: statusList()),
 +              ]))
              ],
            ),
          ));
-@@ -407,17 +410,9 @@
+@@ -407,17 +412,9 @@
        // ignore local
        return;
      }
@@ -91,7 +100,7 @@ diff --git a/flutter/lib/desktop/pages/file_manager_page.dart b/flutter/lib/desk
 -    }
 -    final otherSideData = model.localController.directoryData();
 -    model.remoteController.sendFiles(items, otherSideData);
-+    unawaited(sendCrossScreenFiles(context, model,
++    unawaited(sendCrossScreenFiles(context, model, _target,
 +        dropped: details.files.map((file) => file.path)));
    }
  }
@@ -298,10 +307,15 @@ diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
          self.round += 1;
          self.state = ConnectionState::Connecting;
          self.round
-@@ -119,6 +123,18 @@
+@@ -119,6 +123,23 @@
  
      pub fn set_connected(&mut self) {
          self.state = ConnectionState::Connected;
++    }
++
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    pub(crate) fn connected_round(&self) -> Option<u32> {
++        self.is_connected().then_some(self.round)
 +    }
 +
 +    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
@@ -317,7 +331,7 @@ diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
      }
  
      pub fn is_round_gt(&self, round: u32) -> bool {
-@@ -148,6 +164,8 @@
+@@ -148,6 +169,8 @@
          Self {
              round: 0,
              state: ConnectionState::Connecting,

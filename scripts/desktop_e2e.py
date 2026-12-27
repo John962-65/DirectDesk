@@ -247,7 +247,7 @@ class Screen:
         )
 
 
-def check_view_drops(screen, win, root):
+def check_view_drops(screen, win, root, host, enable_sharing):
     """Run a GTK file drag from outside the app into the authenticated desktop."""
     drag_source = """
 import gi
@@ -301,14 +301,29 @@ Gtk.main()
                                 capture_output=True, timeout=2).returncode == 0
                         screen.wait("edge drop while minimized", target_visible, timeout=5)
                         print("PASS native drop zone over edge while minimized", flush=True)
-                        for x in (1194, 1180, 1140, 1095):
-                            run(["xdotool", "mousemove", str(x), "453", "sleep", "0.12"])
-                    time.sleep(0.2)
+                        # No further physical motion. XDND must discover the new
+                        # target before release, without shifting the cursor.
+                        pos = run(["xdotool", "getmouselocation", "--shell"])
+                        assert b"X=1199\nY=450\n" in pos
+                    else:
+                        time.sleep(0.2)
                 finally:
                     run(["xdotool", "mouseup", "1"])
                 screen.click(send)
+                screen.see("接收设备")
                 screen.see("确认发送")
                 assert not any(item.exists() for item in destinations)
+                if index == 0:
+                    # Restart sharing in the SAME desktop while its confirmation
+                    # is open. A stale confirmation must not authorize an upload.
+                    host.call("fixture_mouse", enabled=False)
+                    time.sleep(1)
+                    host.call("fixture_mouse", enabled=True)
+                    run(["xdotool", "windowactivate", "--sync", win])
+                    enable_sharing()
+                    screen.click("确认发送")
+                    rejected = destinations[0]
+                    continue
                 screen.click("确认发送")
                 screen.wait("remote view drop", lambda: all(
                     dest.is_file() and dest.read_bytes() == item.read_bytes()
@@ -320,7 +335,8 @@ Gtk.main()
                     print("PASS minimized edge drop, copy and automatic dismissal", flush=True)
             finally:
                 drag.terminate()
-    print("PASS repeated drag to the remote desktop, authenticated file window and matching bytes", flush=True)
+    assert not rejected.exists()
+    print("PASS prior confirmation invalidated on revoke and re-enable, fresh drops match", flush=True)
 
 
 def check_cross_screen(screen, win, remote_display, root, host, *, direct):
@@ -351,14 +367,17 @@ def check_cross_screen(screen, win, remote_display, root, host, *, direct):
         finally:
             x11.XCloseDisplay(display)
 
+    def enable_sharing():
+        run(["xdotool", "mousemove", "--window", win, "550", "58"])
+        time.sleep(0.35)
+        if not screen.find("鼠标跨屏"):
+            # Expand the toolbar if it collapsed during a relay trial or revoke.
+            run(["xdotool", "mousemove", "619", "88", "click", "1"])
+        screen.click("鼠标跨屏")
+        screen.click("开启跨屏")
+
     # Approach from outside the DirectDesk window, on the physical X screen.
-    run(["xdotool", "mousemove", "--window", win, "550", "58"])
-    time.sleep(.35)
-    if not screen.find("鼠标跨屏"):
-        # Expand the collapsed toolbar after a longer relay-to-direct trial.
-        run(["xdotool", "mousemove", "619", "88", "click", "1"])
-    screen.click("鼠标跨屏")
-    screen.click("开启跨屏")
+    enable_sharing()
     move(1150, 450)
     time.sleep(0.4)
     move(1199, 450)
@@ -409,9 +428,7 @@ def check_cross_screen(screen, win, remote_display, root, host, *, direct):
     time.sleep(0.6)
     assert pointer() == (1199, 450), "permission restoration resumed sharing without consent"
     print("PASS granting access again requires new opt-in", flush=True)
-    run(["xdotool", "mousemove", "--window", win, "550", "58"])
-    screen.click("鼠标跨屏")
-    screen.click("开启跨屏")
+    enable_sharing()
     move(1150, 450)
     time.sleep(0.2)
     run(["xdotool", "keydown", "Shift_L", "mousemove", "1199", "450", "sleep", "0.45", "keyup", "Shift_L"])
@@ -448,7 +465,7 @@ def check_cross_screen(screen, win, remote_display, root, host, *, direct):
             clip.terminate()
     screen.wait("cross-screen file content", lambda: destination.is_file() and destination.read_bytes() == source.read_bytes())
     print("PASS Shift+edge, cancel, authorized file transfer, confirmed contents", flush=True)
-    check_view_drops(screen, win, root)
+    check_view_drops(screen, win, root, host, enable_sharing)
     move(1150, 450)
     time.sleep(0.2)
     move(1199, 450)

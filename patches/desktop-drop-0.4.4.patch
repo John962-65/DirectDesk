@@ -289,6 +289,16 @@ diff --git a/macos/Classes/DesktopDropPlugin.swift b/macos/Classes/DesktopDropPl
      return true
    }
  
+diff --git a/linux/CMakeLists.txt b/linux/CMakeLists.txt
+--- a/linux/CMakeLists.txt
++++ b/linux/CMakeLists.txt
+@@ -15,5 +15,6 @@
+ target_link_libraries(${PLUGIN_NAME} PRIVATE flutter)
+ target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::GTK)
++target_link_libraries(${PLUGIN_NAME} PRIVATE X11)
+ 
+ # List of absolute paths to libraries that should be bundled with the plugin
+ set(desktop_drop_bundled_libraries
 diff --git a/linux/desktop_drop_plugin.cc b/linux/desktop_drop_plugin.cc
 --- a/linux/desktop_drop_plugin.cc
 +++ b/linux/desktop_drop_plugin.cc

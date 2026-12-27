@@ -39,6 +39,12 @@ DirectDesk's private-network path starts with TCP and UDP exposure disabled. The
 - The OS-authenticated service IPC checks the claiming account. Closing the GUI leaves a service-owned tunnel online. Administrator/root privileges, local access to the service account and access to EasyTier's own loopback RPC are part of the host trust boundary. Protect access to shared hosts accordingly.
 - Pairing data copied on Windows is marked for clipboard-history exclusion. On macOS it is marked concealed/transient. DirectDesk clears its current copy after approximately 30 seconds if unchanged. Other clipboard applications may already have read it.
 
+## Cross-screen input and files
+
+Sharing starts with an explicit action in an authenticated desktop that grants mouse control. It ends on loss of control, tab change or disconnection. A desktop that goes silent releases the pointer after about three seconds. The desktop service cannot start local pointer sharing on a peer request.
+
+A drop on the screen edge or remote view keeps up to 128 local file references in memory for up to 90 seconds. Only a file window authenticated to the same peer can claim them. The user reviews the device, directory and file list before sending. DirectDesk checks the selected file tab, destination, transfer permissions and connection round again at confirmation. Restarting screen sharing invalidates the previous activation’s pending confirmation. Pasting and dropping directly into a remote folder use the file window’s own permissions.
+
 ## Wake authorization
 
 A local wake request broadcasts a standard 102-byte Wake-on-LAN packet to UDP port 9 on active, directly connected private IPv4 networks with broadcast support and a prefix length of 16 through 30. DirectDesk excludes its overlay. The MAC address is visible to other hosts on these LANs. A Magic Packet carries no secret and provides no proof that a machine powered on.

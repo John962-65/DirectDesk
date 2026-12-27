@@ -55,62 +55,64 @@ pub(super) fn offered(
     owner: Option<&mut Owner>,
     id: SessionID,
     take: bool,
-    desktop: Option<SessionID>,
+    sharing: Option<SessionID>,
 ) -> ResultType<String> {
-    check(id)?;
+    let round = check(id)?;
+    let status = |count: usize| serde_json::json!({"round": round, "count": count}).to_string();
     let peer = sessions::get_peer_id_by_session_id(&id, ConnType::FILE_TRANSFER)
         .ok_or_else(|| anyhow!("file window closed"))?;
     let active = owner.filter(|o| !o.thread.is_finished());
-    if let Some(source) = desktop {
+    if let Some(source) = sharing {
         // Permission and tab selection can change while confirmation is on screen.
         let owner = active
-            .filter(|o| o.session == source)
+            .filter(|o| o.sharing == source)
             .ok_or_else(|| anyhow!("screen sharing ended"))?;
         desktop_allowed(owner)?;
         ensure!(
-            sessions::get_peer_id_by_session_id(&source, ConnType::DEFAULT_CONN).as_ref()
+            sessions::get_peer_id_by_session_id(&owner.session, ConnType::DEFAULT_CONN).as_ref()
                 == Some(&peer),
             "different desktop"
         );
-        return Ok("true".to_owned());
+        return Ok(status(0));
     }
     if let Some(o) = active {
         if let Some(offer) = o.offer.as_ref().filter(|f| f.peer == peer && !f.expired()) {
             desktop_allowed(o)?;
             if !take {
-                return Ok(offer.paths.len().to_string());
+                return Ok(status(offer.paths.len()));
             }
             let paths = serde_json::to_string(
-                &serde_json::json!({ "desktop": o.session, "paths": offer.paths }),
+                &serde_json::json!({ "sharing": o.sharing, "paths": offer.paths }),
             )?;
             o.offer = None;
             return Ok(paths);
         }
     }
-    Ok(if take { "null" } else { "0" }.to_owned())
+    Ok(if take { "null".to_owned() } else { status(0) })
 }
 
-fn check(id: SessionID) -> ResultType<()> {
+fn check(id: SessionID) -> ResultType<u32> {
     let session =
         sessions::get_session_by_session_id(&id).ok_or_else(|| anyhow!("file window closed"))?;
+    let round = session
+        .connection_round_state
+        .lock()
+        .unwrap()
+        .connected_round()
+        .ok_or_else(|| anyhow!("file transfer disconnected"))?;
     ensure!(
         session.is_file_transfer()
-            && session
-                .connection_round_state
-                .lock()
-                .unwrap()
-                .is_connected()
             && *session.server_file_transfer_enabled.read().unwrap()
             && session.lc.read().unwrap().peer_info.is_some(),
         "file transfer unavailable"
     );
-    Ok(())
+    Ok(round)
 }
 
 pub(super) fn read(id: SessionID) -> ResultType<String> {
-    check(id)?;
+    let round = check(id)?;
     let paths = copied()?;
-    check(id)?;
+    ensure!(check(id)? == round, "file transfer reconnected");
     ensure!(paths.len() <= 128, "too many files");
     Ok(serde_json::to_string(&paths)?)
 }

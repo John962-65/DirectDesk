@@ -42,7 +42,7 @@ pub(super) enum Request {
     },
     CheckFiles {
         session: SessionID,
-        desktop: Option<SessionID>,
+        sharing: Option<SessionID>,
     },
     CopiedFiles {
         session: SessionID,
@@ -62,6 +62,9 @@ pub(super) enum Request {
 }
 
 struct Owner {
+    // A desktop can restart sharing with the same session ID. Never let a
+    // confirmation from the previous activation authorize a new one.
+    sharing: SessionID,
     offer: Option<files::Offer>,
     session: SessionID,
     remote: Rect,
@@ -156,8 +159,8 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
             o.offer = Some(files::Offer::new(o, paths)?);
             return Ok("true".to_owned());
         }
-        Request::CheckFiles { session, desktop } => {
-            return files::offered(OWNER.lock().unwrap().as_mut(), session, false, desktop);
+        Request::CheckFiles { session, sharing } => {
+            return files::offered(OWNER.lock().unwrap().as_mut(), session, false, sharing);
         }
         Request::DroppedFiles { session } => {
             return files::offered(OWNER.lock().unwrap().as_mut(), session, true, None);
@@ -200,6 +203,7 @@ pub(super) fn handle(request: Request) -> ResultType<String> {
                     run(&mut pointer, &control, &session, id, remote, edge)
                 })?;
             let next = Owner {
+                sharing: SessionID::new_v4(),
                 offer: None,
                 session: id,
                 remote,
@@ -453,13 +457,16 @@ mod tests {
         let mut state = crate::ui_session_interface::ConnectionRoundState::default();
         let first = state.new_round();
         state.set_connected();
+        assert_eq!(state.connected_round(), Some(first));
         assert_eq!(live_round(&state), None);
         state.note_peer_rx(first, Instant::now());
         assert_eq!(live_round(&state), Some(first));
         state.note_peer_rx(first, Instant::now() - Duration::from_secs(3));
         assert_eq!(live_round(&state), None);
         let second = state.new_round();
+        assert_eq!(state.connected_round(), None);
         state.set_connected();
+        assert_ne!(state.connected_round(), Some(first));
         state.note_peer_rx(first, Instant::now());
         assert_eq!(live_round(&state), None);
         state.note_peer_rx(second, Instant::now());

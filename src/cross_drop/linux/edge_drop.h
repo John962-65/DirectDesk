@@ -3,6 +3,7 @@
 
 #include <flutter_linux/flutter_linux.h>
 #include <gtk/gtk.h>
+#include <gdk/gdkx.h>
 
 class EdgeDrop {
  public:
@@ -41,6 +42,14 @@ class EdgeDrop {
     gtk_drag_dest_add_uri_targets(window_);
     g_signal_connect(window_, "drag-data-received", G_CALLBACK(Receive), this);
     gtk_widget_show_all(window_);
+    // A stationary XDND source only discovers a newly mapped target on motion.
+    // A zero relative move inside this popup preserves the exact physical pixel.
+    auto* target = gtk_widget_get_window(window_);
+    if (GDK_IS_X11_WINDOW(target)) {
+      XWarpPointer(GDK_DISPLAY_XDISPLAY(display), GDK_WINDOW_XID(target),
+                   None, 0, 0, 0, 0, 0, 0);
+      gdk_display_flush(display);
+    }
   }
 
   void Close(FlValue* paths = nullptr) {
