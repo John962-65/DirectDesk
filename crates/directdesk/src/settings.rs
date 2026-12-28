@@ -255,6 +255,11 @@ impl Settings {
                 ("enable-webrtc", "WebRTC 打洞", true),
                 ("enable-directdesk-id-campus", "局域网和上级私网直连", true),
                 ("allow-directdesk-id-uplink", "直连优先使用出口网卡", false),
+                (
+                    "allow-directdesk-id-mapping",
+                    "允许 ID 会话临时映射 UDP 端口（UPnP / PCP）",
+                    false,
+                ),
             ] {
                 let value = api::main_get_local_option(key.into()).0;
                 let mut enabled = if default { value != "N" } else { value == "Y" };
@@ -263,6 +268,7 @@ impl Settings {
                 }
             }
             theme::note(ui,"使用出口网卡可能绕过系统 TUN。开启上级私网直连时，已认证的对端可以获得路由器的映射地址。");
+            theme::note(ui,"临时映射需要允许局域网发现。仅在你管理的路由器上开启。登录后可向已认证的对端提供公网地址，临时开放一个加密 UDP 端口，会话结束时自动释放。");
         });
         if !online || self.acceleration.is_null() {
             theme::note(

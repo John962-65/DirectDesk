@@ -727,6 +727,12 @@ mod isolated {
                     let nat = q["nat"] == true;
                     if q["ice"] == true {
                         LocalConfig::set_option("enable-webrtc".into(), "Y".into());
+                        if q["lease"] == true {
+                            LocalConfig::set_option(
+                                "allow-directdesk-id-mapping".into(),
+                                "Y".into(),
+                            );
+                        }
                         let stun = if nat {
                             LocalConfig::set_option(
                                 "allow-directdesk-id-uplink".into(),

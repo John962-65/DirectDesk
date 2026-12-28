@@ -45,8 +45,17 @@ Run each of the following ID modes with `--relay-delay-ms 50`. The test holds ba
 * `ice-nat-sync` requires the first UDP datagrams in both directions to reach a private WAN bridge within the same 8 ms timeout. The bridge counts successful pairs. A missed pair stays blocked for the trial.
 * `ice-nat-dual` keeps a 350 ms IPv6 route open while IPv4 STUN replies arrive late. The first trial must choose the 30 ms IPv4 mappings.
 * `ice-nat-v6` reverses the preference with a 16 ms IPv6 path and slow IPv4.
+* `ice-nat-multi` gives each end 32 additional container addresses. IPv4 peer traffic is blocked. The first trial must carry video and input over IPv6 within the normal candidate limit.
 * `ice-nat-blocks` gives each router a different port-preserving range and an unreachable first STUN URL on the controller. The only usable server drops a packet and sends invalid responses before the valid mapping.
 * `ice-nat-backup` lets the first STUN server respond until the only usable source block. A second responder must map the same bound socket to complete the trial.
+* `ice-nat-split` rewrites only the STUN flow. Each peer must offer its already bound UDP base port for the mutually port-preserving route. Exercise this case with both desktops updated.
+* `ice-nat-egress` gives each side a different translated UDP port block. The client's first STUN server always responds with an unusable allocation. Its second STUN server shares a mapping with the peer only in a low source block.
+* `ice-nat-carrier` adds a second public address to the controller gateway. The two fastest STUN servers see the same unusable exit. Only the third observes the peer-facing exit, and only one local source block gives a matching translated port.
+* `ice-nat-lease` and `ice-nat-host-lease` assign disjoint random external ports to the STUN and peer destinations on both gateways. Only the controller or only the receiver opts into a temporary ID mapping. The receiver-only run also adds 32 virtual IPv4 addresses on each side to check that the gateway-facing socket is advertised. Both runs check bidirectional gateway counters, new frames, mouse input and verified teardown of the UDP rule.
+* `ice-nat-hotspot` adds a separate handset NAT and a variable-delay cellular link behind the client gateway. Both ends block public STUN. Only the receiving desktop can request an IGD lease.
+* `ice-nat-pcp` presents a private WAN with a PCP proxy. It drops the first MAP request. Verify the same socket, nonce and payload on retry, the short lease renewal and deletion. `ice-nat-stale` only returns a mismatched nonce and must keep the session on relay.
+* `ice-nat-lease-off` and `ice-nat-occupied` use the same destination-dependent gateways. The relay must carry input after the first trial, with no mapping changes under the default setting or when every candidate port belongs to another application.
+* `ice-nat-revoke` toggles the actual desktop mapping checkbox before login and again during the connected session. `ice-nat-owner` substitutes a different mapping owner before disconnect. `ice-nat-unreachable` issues a lease but blocks peer traffic. These cases require prompt removal on opt-out or trial failure and preservation of other owners' entries.
 * `ice-nat-cold` blocks every initial mapping. Only the second configured STUN service can answer on the sole port-preserving block.
 * `ice-nat-dtls` allows IPv6 checks but drops the handshake. The authenticated desktop must move to IPv4 without a second login.
 * `ice-nat-dtls4` filters IPv4 handshake traffic and blocks public IPv4 hairpinning. The desktop must work over IPv6.
@@ -127,7 +136,7 @@ python3 scripts/android_e2e.py <librustdesk-test-binary> <sidecar-dir> <arm64-ap
 Start the full matrix with a version string to generate installers and the matching checksums for a test branch. The package version is independent of Git tags. Use the `installers-*` and `test-checksums` artifacts from one successful run. The synthetic `test-only-guest-msi` artifact is for the clean Windows installer test.
 
 ```sh
-gh workflow run ci.yml --ref refactor/rust-native -f release_tag=v0.1.0-rc.13
+gh workflow run ci.yml --ref refactor/rust-native -f release_tag=v0.1.0-rc.14
 # Once the run completes, set RUN_ID to its numeric ID.
 gh run download "$RUN_ID" --pattern 'installers-*' --dir desktop-test
 gh run download "$RUN_ID" --name test-checksums --dir desktop-test

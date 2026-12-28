@@ -11,10 +11,10 @@ index fe09dab5..5d0e9378 100644
  winapi = { version = "0.3.9", features = [
      "basetsd",
 diff --git a/util/src/vnet/net.rs b/util/src/vnet/net.rs
-index 7378e711..85fadd69 100644
+index 7378e711..4ca6a6ad 100644
 --- a/util/src/vnet/net.rs
 +++ b/util/src/vnet/net.rs
-@@ -391,11 +391,91 @@ pub struct NetConfig {
+@@ -391,11 +391,159 @@ pub struct NetConfig {
      pub static_ip: String,
  }
  
@@ -55,11 +55,79 @@ index 7378e711..85fadd69 100644
 +#[derive(Default)]
 +pub struct DirectSchedule {
 +    pub epoch: std::sync::OnceLock<std::time::Instant>,
++    hosts: std::sync::Mutex<Vec<DirectHost>>,
++    selected: std::sync::Mutex<Option<SocketAddr>>,
 +    local: std::sync::Mutex<Vec<SocketAddr>>,
 +    remote: std::sync::Mutex<Vec<SocketAddr>>,
 +}
 +
++struct DirectHost {
++    socket: std::sync::Weak<UdpSocket>,
++    announced: bool,
++}
++
 +impl DirectSchedule {
++    pub fn announce_host(&self, addr: SocketAddr) {
++        if let Ok(mut hosts) = self.hosts.lock() {
++            if let Some(host) = hosts.iter_mut().find(|host| {
++                host.socket
++                    .upgrade()
++                    .and_then(|socket| socket.local_addr().ok())
++                    == Some(addr)
++            }) {
++                host.announced = true;
++            }
++        }
++    }
++
++    /// Only a socket bound by this trial can receive a gateway lease. The
++    /// owner keeps it reserved through the final deletion request.
++    pub fn hold_host(&self, lan: Ipv4Addr) -> Option<Arc<UdpSocket>> {
++        self.hosts
++            .lock()
++            .ok()?
++            .iter()
++            .filter(|host| host.announced)
++            .filter_map(|host| host.socket.upgrade())
++            .find(|socket| {
++                socket
++                    .local_addr()
++                    .is_ok_and(|addr| addr.ip() == lan && addr.port() >= 2048)
++            })
++    }
++
++    pub fn selected(&self, addr: SocketAddr) {
++        if let Ok(mut selected) = self.selected.lock() {
++            *selected = Some(addr);
++        }
++    }
++
++    // ICE uses the same cleanup path on initial setup, restart and close.
++    // Discard only sockets that belonged to the old candidate generation.
++    pub fn clear_hosts(&self) {
++        if let Ok(mut hosts) = self.hosts.lock() {
++            hosts.clear();
++        }
++        if let Ok(mut selected) = self.selected.lock() {
++            *selected = None;
++        }
++    }
++
++    pub fn host_active(&self, socket: &Arc<UdpSocket>, opening: bool) -> bool {
++        let Ok(addr) = socket.local_addr() else {
++            return false;
++        };
++        let held = Arc::downgrade(socket);
++        self.hosts.lock().is_ok_and(|hosts| {
++            hosts
++                .iter()
++                .any(|host| host.announced && host.socket.ptr_eq(&held))
++        }) && self.selected.lock().is_ok_and(|selected| match *selected {
++            Some(current) => !opening && current == addr,
++            None => true,
++        })
++    }
++
 +    // Record only srflx candidates actually exchanged on the ordered
 +    // desktop stream. The order of the OS's STUN completions can differ.
 +    pub fn record(&self, local: bool, addr: SocketAddr) {
@@ -106,7 +174,7 @@ index 7378e711..85fadd69 100644
  }
  
  impl Net {
-@@ -467,6 +547,13 @@ impl Net {
+@@ -467,6 +615,13 @@ impl Net {
          }
      }
  
@@ -120,7 +188,7 @@ index 7378e711..85fadd69 100644
      // Interfaces returns a list of the system's network interfaces.
      pub async fn get_interfaces(&self) -> Vec<Interface> {
          match self {
-@@ -474,7 +561,7 @@ impl Net {
+@@ -474,7 +629,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.get_interfaces().to_vec()
              }
@@ -129,7 +197,7 @@ index 7378e711..85fadd69 100644
          }
      }
  
-@@ -485,7 +572,7 @@ impl Net {
+@@ -485,7 +640,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.get_interface(ifc_name).await
              }
@@ -138,7 +206,7 @@ index 7378e711..85fadd69 100644
                  for ifc in ifs {
                      if ifc.name == ifc_name {
                          return Some(ifc.clone());
-@@ -500,7 +587,7 @@ impl Net {
+@@ -500,7 +655,7 @@ impl Net {
      pub fn is_virtual(&self) -> bool {
          match self {
              Net::VNet(_) => true,
@@ -147,7 +215,7 @@ index 7378e711..85fadd69 100644
          }
      }
  
-@@ -510,7 +597,7 @@ impl Net {
+@@ -510,7 +665,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.resolve_addr(use_ipv4, address).await
              }
@@ -156,7 +224,7 @@ index 7378e711..85fadd69 100644
          }
      }
  
-@@ -520,7 +607,32 @@ impl Net {
+@@ -520,7 +675,43 @@ impl Net {
                  let net = vnet.lock().await;
                  net.bind(addr).await
              }
@@ -185,12 +253,23 @@ index 7378e711..85fadd69 100644
 +                        set_ipv4_interface(&socket, *uplink)?;
 +                    }
 +                }
-+                Ok(Arc::new(socket))
++                let socket = Arc::new(socket);
++                if let Net::DirectIfs(_, _, Some(clock)) = self {
++                    if addr.is_ipv4() && !addr.ip().is_unspecified() {
++                        if let Ok(mut hosts) = clock.hosts.lock() {
++                            hosts.push(DirectHost {
++                                socket: Arc::downgrade(&socket),
++                                announced: false,
++                            });
++                        }
++                    }
++                }
++                Ok(socket)
 +            }
          }
      }
  
-@@ -534,7 +646,7 @@ impl Net {
+@@ -534,7 +725,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.dail(use_ipv4, remote_addr).await
              }
@@ -199,7 +278,7 @@ index 7378e711..85fadd69 100644
                  let any_ip = if use_ipv4 {
                      Ipv4Addr::new(0, 0, 0, 0).into()
                  } else {
-@@ -553,7 +665,7 @@ impl Net {
+@@ -553,7 +744,7 @@ impl Net {
      pub fn get_nic(&self) -> Result<Arc<Mutex<dyn Nic + Send + Sync>>> {
          match self {
              Net::VNet(vnet) => Ok(Arc::clone(vnet) as Arc<Mutex<dyn Nic + Send + Sync>>),

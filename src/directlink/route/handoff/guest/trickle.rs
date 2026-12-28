@@ -9,9 +9,9 @@ mod clock;
 
 pub(super) const PREFIX: &str = "trickle:";
 const LIMIT: usize = 24;
-// Four normal STUN mappings, four port blocks, three fresh mappings
-// and up to two optional router hints fit in the existing budget.
-const RESERVED: usize = 4 + 4 + 3 + 2;
+// Four normal mappings, two passes over four blocks, a campus prefix
+// and address, a leased endpoint and one STUN base-port alternative.
+const RESERVED: usize = 4 + 2 * 4 + 4;
 const ENTRY_SIZE: usize = 1024;
 
 struct Candidate {
@@ -19,6 +19,7 @@ struct Candidate {
     port: u16,
     host: bool,
     mapped: bool,
+    base_port: Option<u16>,
 }
 
 impl Candidate {
@@ -68,12 +69,23 @@ fn parse_candidate(json: &str) -> Option<Candidate> {
     if !matches!(kind, "host" | "srflx") {
         return None;
     }
+    // Only actual STUN observations take part in coordinated checks.
+    let mapped = kind == "srflx" && !matches!(foundation, "ddwan" | "ddlease" | "ddbase");
+    let mut base_port = None;
+    if mapped && matches!(address, IpAddr::V4(ip) if directlink_platform::network::public_v4(ip)) {
+        while let (Some(key), Some(value)) = (fields.next(), fields.next()) {
+            if key == "rport" {
+                base_port = value.parse().ok().filter(|port| *port >= 2048);
+                break;
+            }
+        }
+    }
     Some(Candidate {
         ip: address,
         port,
         host: kind == "host",
-        // A tentative router address is not a confirmed STUN mapping.
-        mapped: kind == "srflx" && foundation != "ddwan",
+        mapped,
+        base_port,
     })
 }
 
@@ -94,6 +106,8 @@ pub(super) struct Local {
     hints: mpsc::Receiver<campus::Announcement>,
     sent_hosts: Vec<SocketAddrV4>,
     waiting: Option<campus::Announcement>,
+    base: Option<String>,
+    base_sent: bool,
 }
 
 impl Local {
@@ -110,11 +124,22 @@ impl Local {
             hints: remote.hints.take().unwrap_or_else(|| mpsc::channel(2).1),
             sent_hosts: Vec::new(),
             waiting: None,
+            base: None,
+            base_sent: false,
         }
     }
 
     pub async fn next(&mut self) -> Message {
         loop {
+            if self.remaining > 0 {
+                if let Some(json) = self.base.take() {
+                    if let Ok(message) = signal(self.id, &json) {
+                        self.remaining -= 1;
+                        self.base_sent = true;
+                        return message;
+                    }
+                }
+            }
             // The router can answer before ICE emits its gateway-facing
             // host. Send the real host first, then its optional public alias.
             if let Some(json) = self
@@ -145,16 +170,23 @@ impl Local {
             let Some(entry) = parse_candidate(&json) else {
                 continue;
             };
-            if entry.host {
-                if self.hosts >= LIMIT - RESERVED {
-                    continue;
-                }
-                self.hosts += 1;
+            if entry.host && self.hosts >= LIMIT - RESERVED {
+                continue;
+            }
+            self.hosts += usize::from(entry.host);
+            if let Ok(message) = signal(self.id, &json) {
                 if let Some(host) = entry.local_v4() {
                     self.sent_hosts.push(host);
+                    if let Some(clock) = &self.timing {
+                        clock.announce_host(SocketAddr::V4(host));
+                    }
                 }
-            }
-            if let Ok(message) = signal(self.id, &json) {
+                // Some NATs translate only the STUN path. Announce at most
+                // one existing local socket at its own verified public IP.
+                // Never generate extra destinations from remote input.
+                if !self.base_sent {
+                    self.base = campus::base_alias(&entry);
+                }
                 entry.record(self.timing.as_ref(), true);
                 self.remaining -= 1;
                 return message;
@@ -182,7 +214,7 @@ pub(super) struct Remote {
 pub(super) fn channel(id: Uuid, initiator: bool) -> (Inbox, Remote) {
     let (timing, clock) = clock::channel(initiator);
     let (tx, rx) = mpsc::channel(LIMIT);
-    let (sender, hints) = mpsc::channel(2);
+    let (sender, hints) = mpsc::channel(3);
     (
         Inbox {
             id,
@@ -228,7 +260,7 @@ impl Remote {
                     self.ipv6 |= entry.ip.is_ipv6();
                     if entry.mapped {
                         self.mapped = true;
-                        self.campus.mapped(&json);
+                        self.campus.mapped(entry.base_port);
                     } else if let Some(host) = entry.local_v4() {
                         self.campus.advertised_host(host);
                     }
@@ -236,7 +268,7 @@ impl Remote {
                     self.campus.hint(&json);
                 }
             }
-            () = self.campus.resolve() => {}
+            () = self.campus.resolve(rtc.direct_clock.as_ref()) => {}
         }
         while let Some(extra) = self.campus.next() {
             // Supplemental hints cannot interrupt ordinary trickle ICE.
@@ -266,6 +298,8 @@ mod tests {
             hints: mpsc::channel(2).1,
             sent_hosts: Vec::new(),
             waiting: None,
+            base: None,
+            base_sent: false,
         };
         for i in 0..LIMIT + RESERVED {
             let kind = if i < LIMIT { "host" } else { "srflx" };
@@ -292,6 +326,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn at_most_one_extra_base_port_uses_the_trial_budget() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut local = Local {
+            id: Uuid::new_v4(),
+            rx,
+            remaining: LIMIT,
+            clock: clock::channel(false).1,
+            timing: None,
+            hosts: 0,
+            hints: mpsc::channel(2).1,
+            sent_hosts: Vec::new(),
+            waiting: None,
+            base: None,
+            base_sent: false,
+        };
+        for port in [42000, 42001] {
+            tx.send(format!(r#"{{"candidate":"candidate:1 1 udp 123 192.0.2.1 45000 typ srflx raddr 0.0.0.0 rport {port}"}}"#)).unwrap();
+        }
+        for mapped in [true, false, true] {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(1), local.next())
+                .await
+                .unwrap();
+            let json = std::str::from_utf8(&msg.directdesk_ice()[16..]).unwrap();
+            assert_eq!(candidate(json), Some(mapped));
+            if !mapped {
+                assert!(json.contains("ddbase"));
+                assert!(json.contains("192.0.2.1 42000"));
+            }
+        }
+        assert!(local.base.is_none());
+        assert_eq!(local.remaining, LIMIT - 3);
+    }
+
+    #[tokio::test]
     async fn early_router_response_waits_for_its_host_and_counts_against_limit() {
         let id = Uuid::new_v4();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -306,6 +374,8 @@ mod tests {
             hints: inbox,
             sent_hosts: Vec::new(),
             waiting: None,
+            base: None,
+            base_sent: false,
         };
         hints
             .try_send(campus::Announcement::Router {

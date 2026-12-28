@@ -15,6 +15,7 @@ from spike_node import identity, lab
 WAN = "192.0.2.1"
 OTHER = "192.0.2.2"
 LOSSY_STUN = "192.0.2.3"
+ALT_EGRESS = "192.0.2.30"
 GATEWAYS = {"host": "192.0.2.10", "client": "192.0.2.20"}
 
 
@@ -93,7 +94,7 @@ def start_stun(stack, *, backup):
         while not stop.is_set():
             for sock in select.select(listeners, [], [], 0.2)[0]:
                 packet, src = sock.recvfrom(2048)
-                if src[0] not in GATEWAYS.values() or len(packet) < 20 or packet[:2] != b"\x00\x01":
+                if src[0] not in (*GATEWAYS.values(), ALT_EGRESS) or len(packet) < 20 or packet[:2] != b"\x00\x01":
                     continue
                 if packet[4:8] != b"\x21\x12\xa4\x42":
                     continue
@@ -108,7 +109,9 @@ def start_stun(stack, *, backup):
                     if key not in attempts:
                         attempts[key] = 1
                         continue
-                if sock.getsockname()[0] == LOSSY_STUN:
+                # The multi-egress fixture has one responsive low-block
+                # binding. Ordinary requests exercise the lossy responder.
+                if sock.getsockname()[0] == LOSSY_STUN and src != (GATEWAYS["client"], 49001):
                     # Drop the first packet. Then use a stale transaction,
                     # a Binding Error, and a valid reply from a different
                     # source and one without a mapping. Only the third
@@ -265,14 +268,210 @@ def competing_desktop_paths(*, ipv6=False, fast_ipv6=False, stun_only=None):
                             "dev", dev, "root", "netem", "delay", delay], check=True)
 
 
+def crowded_interfaces():
+    """Add many private IPv4 addresses that compete for the host candidate budget."""
+    for name, subnet in (("host", 80), ("client", 81)):
+        ip = ["ip", "-n", name]
+        subprocess.run(ip + ["link", "add", "containers", "type", "dummy"], check=True)
+        subprocess.run(ip + ["link", "set", "containers", "up"], check=True)
+        for n in range(32):
+            subprocess.run(ip + ["addr", "add", f"10.{subnet}.{n}.1/24", "dev", "containers"], check=True)
+
+
+def hotspot():
+    """Place the guest behind a handset NAT and the existing carrier NAT."""
+    parent = os.environ.get("DIRECTDESK_LAB_PARENT_NET")
+    if not parent or str(os.stat("/proc/self/ns/net").st_ino) == parent:
+        raise RuntimeError("private WAN required")
+
+    def ip(*args):
+        subprocess.run(["ip", *args], check=True)
+
+    ip("netns", "add", "handset")
+    ip("-n", "gw-client", "link", "set", "lan0", "netns", "handset")
+    ip("-n", "handset", "link", "add", "cell0", "type", "veth", "peer", "name", "lan0", "netns", "gw-client")
+    for ns, dev, addr in (("gw-client", "lan0", "100.96.0.1/30"),
+                          ("handset", "cell0", "100.96.0.2/30"),
+                          ("handset", "lan0", "203.0.113.1/24")):
+        ip("-n", ns, "addr", "replace", addr, "dev", dev)
+        ip("-n", ns, "link", "set", dev, "up")
+    ip("-n", "handset", "link", "set", "lo", "up")
+    ip("-n", "handset", "route", "add", "default", "via", "100.96.0.1")
+    ip("netns", "exec", "handset", "sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
+    subprocess.run(["ip", "netns", "exec", "handset", "nft", "-f", "-"],
+                   check=True, text=True, input="""
+table ip hotspot {
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        iifname "lan0" oifname "cell0" accept
+        iifname "cell0" oifname "lan0" ct state established,related accept
+    }
+    chain translate {
+        type nat hook postrouting priority srcnat;
+        oifname "cell0" ip protocol udp masquerade fully-random
+    }
+}
+""")
+    # Neither side can use a public STUN server on this path. The home
+    # gateway lease and an outbound packet from the handset must suffice.
+    for name in GATEWAYS:
+        block_stun(name)
+    # Model a cellular leg. Even the fastest path has real, measurable delay.
+    ip("netns", "exec", "handset", "tc", "qdisc", "add", "dev", "cell0", "root", "netem",
+       "delay", "32ms", "5ms")
+
+
+def symmetric_paths(stack, background, *, name, kind):
+    """Destination-dependent, disjoint allocations on both sides of the WAN."""
+    for side, other in (("client", "host"), ("host", "client")):
+        external = GATEWAYS[side]
+        peer = GATEWAYS[other]
+        subprocess.run(["ip", "netns", "exec", "gw-" + side, "nft", "-f", "-"],
+                       check=True, text=True, input=f"""
+insert rule ip fixture translate oifname "wan0" udp dport 3478 snat to {external}:32000-32999 fully-random
+insert rule ip fixture translate oifname "wan0" ip daddr {peer} ip protocol udp snat to {external}:63000-64999 fully-random
+""")
+    lan = "203.0.113.1" if name == "client" else "198.51.100.1"
+    router_fixture(stack, background, name, lan, GATEWAYS[name], kind)
+
+
+class GatewayLease:
+    """Apply one temporary UDP mapping inside the isolated router only."""
+    def __init__(self, lan, wan, kind):
+        self.lan = lan
+        self.wan = wan
+        self.kind = kind
+        self.active = None
+        self.confirmed = False
+        self.lost_request = None
+        self.owner = lan.rsplit(".", 1)[0] + ".2"
+
+    def event(self, event):
+        with open("/tmp/session/lease.events", "a", encoding="ascii") as f:
+            print(event, file=f)
+
+    def install(self, mapping):
+        external, internal, _ = mapping
+        if self.active is None:
+            subprocess.run(["nft", "-f", "-"], check=True, text=True, input=f"""
+add table ip ddlease
+add chain ip ddlease receive {{ type nat hook prerouting priority dstnat; }}
+add rule ip ddlease receive iifname "wan0" ip daddr {self.wan} udp dport {external} dnat to {self.owner}:{internal}
+add chain ip ddlease send {{ type nat hook postrouting priority 90; }}
+add rule ip ddlease send oifname "wan0" ip saddr {self.owner} udp sport {internal} snat to {self.wan}:{external}
+add chain ip fixture mapped
+add rule ip fixture mapped ct status dnat ip daddr {self.owner} udp dport {internal} accept
+add rule ip fixture forward jump mapped
+""")
+            self.active = mapping
+        assert self.active == mapping
+
+    def remove(self):
+        subprocess.run(["nft", "-f", "-"], check=True, text=True, input="""
+delete table ip ddlease
+flush chain ip fixture mapped
+""")
+        self.active = None
+        self.event("delete")
+
+    def pcp(self, server, request, addr):
+        # The CPE reports a private WAN via address-only NAT-PMP. Its PCP
+        # proxy can grant a mapping on the upstream public NAT.
+        if request == bytes(2):
+            server.sendto(struct.pack("!BBHI4s", 0, 128, 0, 1234, socket.inet_aton("100.80.1.5")), addr)
+            return
+        assert len(request) == 60 and request[:4] == bytes([2, 1, 0, 0])
+        assert addr[0] == self.owner and request[8:24] == socket.inet_pton(socket.AF_INET6, "::ffff:" + self.owner)
+        assert request[36:40] == bytes([17, 0, 0, 0])
+        seconds = int.from_bytes(request[4:8], "big")
+        internal = int.from_bytes(request[40:42], "big")
+        nonce = request[24:36]
+        external = 55620
+        mapping = external, internal, nonce
+        if seconds == 0:
+            if self.kind == "stale":
+                self.event("cleanup")
+            else:
+                assert self.active == mapping
+                self.remove()
+            return
+        assert seconds == 180 and internal >= 2048
+        if self.kind == "pcp" and self.lost_request is None:
+            self.lost_request = (request, addr)
+            self.event("lost")
+            return
+        if self.kind == "pcp" and self.active is None:
+            assert self.lost_request == (request, addr)
+        endpoint = struct.pack("!H", external) + socket.inet_pton(socket.AF_INET6, "::ffff:" + self.wan)
+        answer = struct.pack("!BBHII", 2, 129, 0, 30, 100) + bytes(12) + request[24:42] + endpoint
+        # An unrelated nonce from the expected gateway cannot authorize a port.
+        server.sendto(answer[:24] + bytes([nonce[0] ^ 1]) + answer[25:], addr)
+        if self.kind == "stale":
+            self.event("stale")
+            return
+        if self.active is not None:
+            assert request[42:] == endpoint
+            self.event("renew")
+        else:
+            self.event("add")
+        self.install(mapping)
+        server.sendto(answer, addr)
+
+    def handle(self, action, body):
+        import xml.etree.ElementTree as tree
+        args = {e.tag: e.text for e in tree.fromstring(body).iter()}
+        external = int(args["NewExternalPort"])
+        assert args["NewProtocol"] == "UDP" and not args["NewRemoteHost"]
+        assert 49152 <= external <= 62999
+        if action == "GetSpecificPortMappingEntry":
+            if self.active is None:
+                if self.kind == "occupied":
+                    self.event("occupied")
+                    return ("<NewInternalClient>192.0.2.5</NewInternalClient><NewInternalPort>51000</NewInternalPort>"
+                            "<NewEnabled>1</NewEnabled><NewLeaseDuration>120</NewLeaseDuration>"
+                            "<NewPortMappingDescription>Other</NewPortMappingDescription>")
+                return "<errorCode>714</errorCode>"
+            port, internal, tag = self.active
+            assert external == port
+            if self.kind == "owner" and self.confirmed:
+                tag = "someone-else"
+                self.event("preserved")
+            self.confirmed = True
+            return (f"<NewInternalClient>{self.owner}</NewInternalClient><NewInternalPort>{internal}</NewInternalPort>"
+                    f"<NewPortMappingDescription>{tag}</NewPortMappingDescription>"
+                    "<NewLeaseDuration>180</NewLeaseDuration><NewEnabled>1</NewEnabled>")
+        if action == "AddPortMapping":
+            self.event("add")
+            assert self.kind in ("lease", "owner") and args["NewInternalClient"] == self.owner
+            assert int(args["NewLeaseDuration"]) == 180
+            internal = int(args["NewInternalPort"])
+            assert 2048 <= internal <= 65535
+            mapping = external, internal, args["NewPortMappingDescription"]
+            self.install(mapping)
+        elif action == "DeletePortMapping":
+            if self.kind == "owner":
+                self.event("incorrect-delete")
+            assert self.active and external == self.active[0]
+            self.remove()
+        else:
+            raise RuntimeError("unknown router action")
+        return f"<{action}Response/>"
+
+
 def mock_router(lan, wan, kind="igd"):
-    """SSDP and the read-only IGD calls used by an ID desktop."""
+    """SSDP and IGD for an isolated ID desktop."""
     import http.server
 
     if (not os.environ.get("DIRECTDESK_LAB_PARENT_NET")
             or str(os.stat("/proc/self/ns/net").st_ino) == os.environ["DIRECTDESK_LAB_PARENT_NET"]
             or {name for _, name in socket.if_nameindex()} != {"lo", "lan0", "wan0"}):
         raise RuntimeError("isolated router required")
+    if kind in ("pcp", "stale"):
+        lease = GatewayLease(lan, wan, kind)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind((lan, 5351))
+            while True:
+                lease.pcp(server, *server.recvfrom(1024))
     if kind == "pmp":
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
             server.bind((lan, 5351))
@@ -283,6 +482,8 @@ def mock_router(lan, wan, kind="igd"):
                 answer = struct.pack("!BBHI4s", 0, 128, 0, 1234, socket.inet_aton(wan))
                 server.sendto(answer, addr)
     service = "urn:schemas-upnp-org:service:WANIPConnection:1"
+
+    lease = GatewayLease(lan, wan, kind) if kind in ("lease", "occupied", "owner") else None
 
     class Igd(http.server.BaseHTTPRequestHandler):
         def xml(self, body):
@@ -297,10 +498,14 @@ def mock_router(lan, wan, kind="igd"):
                      "<controlURL>/control</controlURL></service></root>")
 
         def do_POST(self):
-            if self.headers.get("SOAPAction") != f'"{service}#GetExternalIPAddress"':
-                raise RuntimeError("attempt to modify the router")
-            self.rfile.read(int(self.headers["Content-Length"]))
-            self.xml(f"<root><NewExternalIPAddress>{wan}</NewExternalIPAddress></root>")
+            action = self.headers["SOAPAction"].strip('"').split("#")[-1]
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if action == "GetExternalIPAddress":
+                self.xml(f"<root><NewExternalIPAddress>{wan}</NewExternalIPAddress></root>")
+            elif lease:
+                self.xml("<root>" + lease.handle(action, body) + "</root>")
+            else:
+                raise RuntimeError("unexpected router request")
 
         def log_message(self, *args):
             pass
@@ -328,17 +533,21 @@ def router_fixture(stack, background, name, lan, wan, kind="igd"):
                dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent)))
 
 
+def block_stun(name):
+    subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"],
+                   check=True, text=True, input="""
+add chain ip fixture nostun
+add rule ip fixture nostun udp dport 3478 drop
+insert rule ip fixture forward jump nostun
+""")
+
+
 def no_stun_paths(stack, background, *, both, client_only=False):
     """External STUN blocked on the host or both sides, UDP peers reachable."""
     for name, lan in (("host", "198.51.100.1"), ("client", "203.0.113.1")):
         if not both and name != ("client" if client_only else "host"):
             continue
-        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"],
-                       check=True, text=True, input="""
-add chain ip fixture nostun
-add rule ip fixture nostun udp dport 3478 drop
-insert rule ip fixture forward jump nostun
-""")
+        block_stun(name)
         # Only the on-link gateway, not external STUN or peer UDP, is exempt
         # from the simulated TUN for the unicast NAT-PMP read.
         subprocess.run(["ip", "-n", name, "rule", "add", "pref", "80", "to", lan + "/32",
@@ -391,6 +600,47 @@ def restrict_mappings(*, require_backup=False, cold_start=False):
                          f'udp sport != {low}-{high} snat to {GATEWAYS[name]}:{ports} fully-random')
         subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"],
                        check=True, text=True, input="\n".join(rules) + "\n")
+
+
+def split_egress():
+    """Carrier rewrites the STUN flow but preserves the port on the peer route."""
+    for name, wan in GATEWAYS.items():
+        # The host and controller have separate uplinks. Each advertises a
+        # successful binding from a translated STUN flow. Traffic between
+        # carriers instead preserves the original source port at the NAT.
+        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"],
+                       check=True, text=True, input=f"""
+insert rule ip fixture translate oifname "wan0" udp dport 3478 snat to {wan}:65025-65535 fully-random
+insert rule ip fixture translate oifname "wan0" ip daddr {{ 192.0.2.10, 192.0.2.20 }} ip protocol udp snat to {wan}:2048-65024
+insert rule ip fixture forward iifname "lan0" udp sport > 65024 drop
+""")
+
+
+def translated_blocks(*, multi_egress=False):
+    """Two CGNATs. Both translate source ports even on the usable blocks."""
+    for name, other, low, high in (("host", "client", 16896, 32256), ("client", "host", 2048, 15872)):
+        # The primary STUN route at the client leaves via a different mapping.
+        # Only its second STUN route has the same mapping as the peer. Outside
+        # a single low block, STUN and peer allocations are always disjoint.
+        server = LOSSY_STUN if name == "host" or multi_egress else OTHER
+        peer = GATEWAYS[other]
+        wan = GATEWAYS[name]
+        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"],
+                       check=True, text=True, input=f"""
+insert rule ip fixture translate oifname "wan0" udp dport 3478 snat to {wan}:32700-32760 fully-random
+insert rule ip fixture translate oifname "wan0" ip daddr {peer} ip protocol udp snat to {wan}:65100-65500 fully-random
+insert rule ip fixture translate oifname "wan0" ip daddr {{ {server}, {peer} }} udp sport {low}-{high} snat to {wan}:49001
+""")
+
+
+    if multi_egress:
+        # The first two responders both see the same unusable gateway.
+        # Only the third observes the carrier used for the peer.
+        gateway = ["ip", "netns", "exec", "gw-client"]
+        subprocess.run(gateway + ["ip", "addr", "add", f"{ALT_EGRESS}/24", "dev", "wan0"], check=True)
+        subprocess.run(gateway + ["nft", "-f", "-"], check=True, text=True, input=f"""
+insert rule ip fixture translate oifname "wan0" ip daddr {{ {WAN}, {OTHER} }} udp dport 3478 snat to {ALT_EGRESS}:32700-32760 fully-random
+""")
 
 
 def peer_udp_packets(*, ipv6=False, campus=False):

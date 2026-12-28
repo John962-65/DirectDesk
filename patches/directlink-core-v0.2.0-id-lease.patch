@@ -1,0 +1,411 @@
+diff --git a/crates/directlink-core/src/lib.rs b/crates/directlink-core/src/lib.rs
+--- a/crates/directlink-core/src/lib.rs
++++ b/crates/directlink-core/src/lib.rs
+@@ -7,5 +7,5 @@
+ pub mod diagnostics;
+ mod discovery;
+-pub use discovery::{id_router_address, AuthMetadata, Authorization};
++pub use discovery::{id_router_address, AuthMetadata, Authorization, IdGateway, IdRouter};
+ pub mod easytier_cli;
+ pub mod forwarder;
+diff --git a/crates/directlink-core/src/discovery/mod.rs b/crates/directlink-core/src/discovery/mod.rs
+--- a/crates/directlink-core/src/discovery/mod.rs
++++ b/crates/directlink-core/src/discovery/mod.rs
+@@ -5,5 +5,6 @@
+ mod connectors;
+ mod igd;
+-pub use igd::id_router_address;
++mod pcp;
++pub use igd::{id_router_address, IdGateway, IdRouter};
+ 
+ use crate::{
+diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-core/src/discovery/igd.rs
+--- a/crates/directlink-core/src/discovery/igd.rs
++++ b/crates/directlink-core/src/discovery/igd.rs
+@@ -7,5 +7,5 @@
+ use std::{
+     io::Read,
+-    net::{Ipv4Addr, SocketAddr, UdpSocket},
++    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+     time::Duration,
+ };
+@@ -47,23 +47,53 @@
+     local: Ipv4Addr,
+ }
++
++pub struct IdRouter {
++    pub wan: Ipv4Addr,
++    pub local: Ipv4Addr,
++    pub network: Network,
++    pub mapper: Option<IdGateway>,
++}
++
++/// The server is always the on-link IPv4 default gateway.
++pub struct IdGateway {
++    igd: Option<(Gateway, Ipv4Addr)>,
++    ip: Ipv4Addr,
++    local: Ipv4Addr,
++}
++
++fn default_v4() -> Option<Ipv4Addr> {
++    match directlink_platform::wifi::default_gateway()?.ip {
++        std::net::IpAddr::V4(ip) => Some(ip),
++        _ => None,
++    }
++}
++
+ /// Read the default gateway's WAN address for an authorized desktop trial.
+ /// Only the gateway may answer. No mappings are inspected or changed here.
+-pub fn id_router_address() -> Option<(Ipv4Addr, Ipv4Addr, Network)> {
+-    let std::net::IpAddr::V4(ip) = directlink_platform::wifi::default_gateway()?.ip else {
+-        return None;
+-    };
++pub fn id_router_address() -> Option<IdRouter> {
++    let ip = default_v4()?;
+     let network = Network::read(crate::config::DEFAULT_SUBNET.parse().ok()?);
+     if !network.on_link(ip) {
+         return None;
+     }
+-    if let Ok(router) = Gateway::find_on(&network, Some(ip)) {
+-        if let Ok(wan) = router.wan() {
+-            if !wan.is_unspecified() {
+-                return Some((wan, router.local, network));
+-            }
+-        }
+-    }
+     let local = gateway_interface(&network, ip)?;
+-    Some((pmp_address(ip, local)?, local, network))
++    let igd = Gateway::find_on(&network, Some(ip))
++        .ok()
++        .and_then(|router| {
++            let wan = router.wan().ok()?;
++            (!wan.is_unspecified()).then_some((router, wan))
++        });
++    let wan = igd
++        .as_ref()
++        .map(|(_, wan)| *wan)
++        .or_else(|| pmp_address(ip, local))
++        .unwrap_or(Ipv4Addr::UNSPECIFIED);
++    let igd = igd.filter(|(_, wan)| directlink_platform::network::public_v4(*wan));
++    Some(IdRouter {
++        wan,
++        local,
++        network,
++        mapper: Some(IdGateway { igd, ip, local }),
++    })
+ }
+ 
+@@ -337,7 +367,109 @@
+     }
+ }
++impl IdGateway {
++    fn same_route(&self) -> bool {
++        if default_v4() != Some(self.ip) {
++            return false;
++        }
++        let Ok(overlay) = crate::config::DEFAULT_SUBNET.parse() else {
++            return false;
++        };
++        gateway_interface(&Network::read(overlay), self.ip) == Some(self.local)
++    }
++
++    /// Map only the UDP socket reserved by this ICE trial. Use PCP when
++    /// the gateway has no public IGD address, including a PCP proxy at a CPE.
++    pub fn serve(
++        mut self,
++        local: SocketAddrV4,
++        ready: impl FnOnce(SocketAddrV4) -> bool,
++        active: impl Fn(bool) -> bool,
++    ) -> Result<()> {
++        ensure!(
++            self.local == *local.ip() && local.port() >= 2048 && self.same_route(),
++            "invalid ICE socket or route"
++        );
++        let mut lease = if let Some((gateway, wan)) = self.igd.take() {
++            let external = free_id_port(|port| {
++                ensure!(active(true), "trial ended");
++                Ok(gateway.entry("UDP", port)?.is_none())
++            })?;
++            IdLease::Igd(Lease {
++                gateway,
++                tag: format!("DD-{}", &Uuid::new_v4().simple().to_string()[..16]),
++                ports: Ports {
++                    udp: local.port(),
++                    tcp: 0,
++                },
++                endpoint: super::CampusEndpoint {
++                    ip: wan,
++                    port: external,
++                },
++            })
++        } else {
++            IdLease::Pcp(super::pcp::Mapping::new(local, self.ip)?)
++        };
++        ensure!(active(true), "trial ended");
++        let (endpoint, mut interval) = lease.renew(|| active(true))?;
++        if !active(true) || !ready(endpoint) {
++            return Ok(());
++        }
++        let mut renewed = std::time::Instant::now();
++        while active(false) {
++            std::thread::sleep(Duration::from_millis(250));
++            if renewed.elapsed() >= interval {
++                ensure!(
++                    self.same_route() && active(false),
++                    "trial ended or gateway changed"
++                );
++                let (next, wait) = lease.renew(|| active(false))?;
++                ensure!(next == endpoint, "external mapping changed");
++                interval = wait;
++                renewed = std::time::Instant::now();
++            }
++        }
++        Ok(())
++    }
++}
++
++enum IdLease {
++    Igd(Lease),
++    Pcp(super::pcp::Mapping),
++}
++
++impl IdLease {
++    fn renew(&mut self, active: impl Fn() -> bool) -> Result<(SocketAddrV4, Duration)> {
++        match self {
++            Self::Igd(lease) => {
++                ensure!(lease.gateway.wan()? == lease.endpoint.ip, "WAN changed");
++                ensure!(active(), "trial ended");
++                lease.map("UDP", lease.ports.udp)?;
++                Ok((
++                    SocketAddrV4::new(lease.endpoint.ip, lease.endpoint.port),
++                    Duration::from_secs(65),
++                ))
++            }
++            Self::Pcp(lease) => lease.renew(LEASE, active),
++        }
++    }
++}
++
++fn free_id_port(mut free: impl FnMut(u16) -> Result<bool>) -> Result<u16> {
++    let start = Uuid::new_v4().as_u128() as u16;
++    for offset in 0..3 {
++        let port = 49152 + start.wrapping_add(offset) % (63000 - 49152);
++        if free(port)? {
++            return Ok(port);
++        }
++    }
++    anyhow::bail!("no free temporary UDP mapping")
++}
++
+ impl Drop for Lease {
+     fn drop(&mut self) {
+         for (proto, port) in [("TCP", self.ports.tcp), ("UDP", self.ports.udp)] {
++            if port == 0 {
++                continue;
++            }
+             let external = self.endpoint.port;
+             if self
+@@ -359,4 +491,20 @@
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn id_mappings_never_take_a_busy_port_or_the_overlay_range() {
++        let mut tried = Vec::new();
++        let port = free_id_port(|port| {
++            assert!((49152..63000).contains(&port));
++            assert!(!valid_port(port));
++            assert!(!tried.contains(&port));
++            tried.push(port);
++            Ok(tried.len() == 3)
++        })
++        .unwrap();
++        assert_eq!(Some(&port), tried.last());
++        assert!(free_id_port(|_| Ok(false)).is_err());
++        assert!(free_id_port(|_| anyhow::bail!("gateway unavailable")).is_err());
++    }
+ 
+     #[test]
+diff --git a/crates/directlink-core/src/discovery/pcp.rs b/crates/directlink-core/src/discovery/pcp.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/directlink-core/src/discovery/pcp.rs
+@@ -0,0 +1,178 @@
++//! RFC 6887 MAP, one IPv4 UDP socket owned by a live ID trial.
++use anyhow::{bail, ensure, Result};
++use directlink_platform::network::public_v4;
++use rand::Rng;
++use std::{
++    net::{Ipv4Addr, SocketAddrV4, UdpSocket},
++    time::{Duration, Instant},
++};
++
++const MAP: u8 = 1;
++const UDP: u8 = 17;
++const LENGTH: usize = 60;
++
++pub(super) struct Mapping {
++    socket: UdpSocket,
++    request: [u8; LENGTH],
++    sent: bool,
++}
++
++fn request(local: SocketAddrV4, nonce: [u8; 12]) -> [u8; LENGTH] {
++    let mut bytes = [0; LENGTH];
++    bytes[0] = 2;
++    bytes[1] = MAP;
++    bytes[8..24].copy_from_slice(&local.ip().to_ipv6_mapped().octets());
++    bytes[24..36].copy_from_slice(&nonce);
++    bytes[36] = UDP;
++    bytes[40..42].copy_from_slice(&local.port().to_be_bytes());
++    bytes[44..].copy_from_slice(&Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().octets());
++    bytes
++}
++
++// An unrelated response must not allocate, renew or delete a local lease.
++fn response(request: &[u8; LENGTH], bytes: &[u8]) -> Option<(SocketAddrV4, u32)> {
++    if bytes.len() != LENGTH
++        || bytes[0] != 2
++        || bytes[1] != (0x80 | MAP)
++        || bytes[3] != 0
++        || bytes[24..37] != request[24..37]
++        || bytes[40..42] != request[40..42]
++    {
++        return None;
++    }
++    let lifetime = u32::from_be_bytes(bytes[4..8].try_into().ok()?);
++    let port = u16::from_be_bytes(bytes[42..44].try_into().ok()?);
++    let addr = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[44..]).ok()?);
++    Some((SocketAddrV4::new(addr.to_ipv4_mapped()?, port), lifetime))
++}
++
++fn renewal_delay(endpoint: SocketAddrV4, granted: u32, requested: u32) -> Result<Duration> {
++    ensure!(
++        public_v4(*endpoint.ip()) && endpoint.port() >= 1024,
++        "unusable PCP endpoint"
++    );
++    ensure!(
++        (30..=requested).contains(&granted),
++        "unbounded or expired PCP lease"
++    );
++    Ok(Duration::from_secs(u64::from(granted) / 2))
++}
++
++impl Mapping {
++    pub(super) fn new(local: SocketAddrV4, gateway: Ipv4Addr) -> Result<Self> {
++        ensure!(local.port() >= 2048, "invalid UDP port");
++        let socket = UdpSocket::bind((*local.ip(), 0))?;
++        socket.set_ttl(1)?;
++        socket.connect((gateway, 5351))?;
++        Ok(Self {
++            socket,
++            request: request(local, rand::random()),
++            sent: false,
++        })
++    }
++
++    pub(super) fn renew(
++        &mut self,
++        seconds: u32,
++        active: impl Fn() -> bool,
++    ) -> Result<(SocketAddrV4, Duration)> {
++        self.request[4..8].copy_from_slice(&seconds.to_be_bytes());
++        // One retry after the jittered initial timeout (RFC 6887 section
++        // 8.1.1). Keep the socket, nonce and payload identical. Check for
++        // cancellation in short intervals, including while renewing.
++        let initial_ms = rand::thread_rng().gen_range(2700..=3300);
++        let mut bytes = [0; LENGTH + 1];
++        for window_ms in [initial_ms, 1200] {
++            ensure!(active(), "trial ended");
++            self.socket.send(&self.request)?;
++            self.sent = true;
++            let until = Instant::now() + Duration::from_millis(window_ms);
++            let mut invalid = 0;
++            while let Some(left) = until
++                .checked_duration_since(Instant::now())
++                .filter(|d| !d.is_zero())
++            {
++                ensure!(active(), "trial ended");
++                self.socket
++                    .set_read_timeout(Some(left.min(Duration::from_millis(250))))?;
++                let size = match self.socket.recv(&mut bytes) {
++                    Ok(size) => size,
++                    Err(err)
++                        if matches!(
++                            err.kind(),
++                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
++                        ) =>
++                    {
++                        continue
++                    }
++                    Err(err) => return Err(err.into()),
++                };
++                let Some((addr, lifetime)) = response(&self.request, &bytes[..size]) else {
++                    invalid += 1;
++                    ensure!(invalid < 8, "too many unrelated PCP responses");
++                    continue;
++                };
++                let delay = renewal_delay(addr, lifetime, seconds)?;
++                self.request[42..].copy_from_slice(&bytes[42..LENGTH]);
++                return Ok((addr, delay));
++            }
++            ensure!(invalid == 0, "no matching PCP response");
++        }
++        bail!("PCP request timed out")
++    }
++}
++
++impl Drop for Mapping {
++    fn drop(&mut self) {
++        if self.sent {
++            // Only our nonce, internal UDP port and address. The server
++            // may have applied MAP even if its reply got lost.
++            self.request[4..8].fill(0);
++            let _ = self.socket.send(&self.request);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_short_public_leases_can_be_used_or_renewed() {
++        let addr = "192.0.2.99:56000".parse().unwrap();
++        for seconds in [0, 1, 29, 181, u32::MAX] {
++            assert!(renewal_delay(addr, seconds, 180).is_err());
++        }
++        for addr in ["10.1.1.2:56000", "100.64.0.1:56000", "192.0.2.99:22"] {
++            assert!(renewal_delay(addr.parse().unwrap(), 120, 180).is_err());
++        }
++        for seconds in [30, 120, 180] {
++            assert_eq!(
++                renewal_delay(addr, seconds, 180).unwrap().as_secs(),
++                u64::from(seconds) / 2
++            );
++        }
++    }
++
++    #[test]
++    fn requires_the_same_client_transaction_and_udp_port() {
++        let local = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 11), 48620);
++        let request = request(local, rand::random());
++        let mut reply = request;
++        reply[1] |= 0x80;
++        reply[4..8].copy_from_slice(&120u32.to_be_bytes());
++        reply[8..24].fill(0);
++        reply[42..44].copy_from_slice(&56000u16.to_be_bytes());
++        reply[56..].copy_from_slice(&[192, 0, 2, 99]);
++        assert_eq!(
++            response(&request, &reply),
++            Some(("192.0.2.99:56000".parse().unwrap(), 120))
++        );
++        for field in [0, 1, 3, 24, 35, 36, 40, 41, 44, 54] {
++            let mut unrelated = reply;
++            unrelated[field] ^= 1;
++            assert!(response(&request, &unrelated).is_none());
++        }
++        assert!(response(&request, &reply[1..]).is_none());
++    }
++}
