@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 mod trickle;
 
+const RECOVERY_PREFIX: &str = "recover1:";
 const GATHER: Duration = Duration::from_millis(1800);
 const CONNECT_MS: u64 = 9000;
 const SIGNAL_LIMIT: usize = 32 * 1024;
@@ -82,7 +83,7 @@ pub(crate) fn session(data: &[u8]) -> Option<Uuid> {
 }
 
 fn endpoint(data: &[u8]) -> Option<(Uuid, &str)> {
-    let (id, description, trickle) = parse_offer(data)?;
+    let (id, description, trickle, _) = parse_offer(data)?;
     (!trickle).then_some((id, description))
 }
 
@@ -104,6 +105,7 @@ async fn direct_stream(
     remote: &str,
     trickle: bool,
     candidates: DirectCandidates,
+    recovery: bool,
 ) -> ResultType<WebRTCStream> {
     #[cfg(any(windows, target_os = "linux"))]
     let uplink = crate::directlink::proxy::ice_uplink().await;
@@ -116,7 +118,7 @@ async fn direct_stream(
         candidates,
         uplink.is_some()
     );
-    WebRTCStream::new_direct(remote, CONNECT_MS, uplink, trickle, candidates).await
+    WebRTCStream::new_direct(remote, CONNECT_MS, uplink, trickle, candidates, recovery).await
 }
 
 async fn gather(rtc: &WebRTCStream) -> ResultType<String> {
@@ -217,12 +219,21 @@ impl Exchange {
 }
 
 impl Offer {
-    pub async fn start(trickle: bool, candidates: DirectCandidates) -> ResultType<Self> {
+    pub async fn start(
+        trickle: bool,
+        candidates: DirectCandidates,
+        recovery: bool,
+    ) -> ResultType<Self> {
         let id = Uuid::new_v4();
-        let mut stream = Stream::WebRTC(direct_stream("", trickle, candidates).await?);
+        let mut stream = Stream::WebRTC(direct_stream("", trickle, candidates, recovery).await?);
         let rtc = rtc(&mut stream)?;
         let description = if trickle {
-            format!("{}{}", trickle::PREFIX, rtc.local_endpoint())
+            let prefix = if recovery {
+                RECOVERY_PREFIX
+            } else {
+                trickle::PREFIX
+            };
+            format!("{prefix}{}", rtc.local_endpoint())
         } else {
             gather(rtc).await?
         };
@@ -340,6 +351,7 @@ impl Responder {
         &mut self,
         data: &[u8],
         nonce: &[u8],
+        supports_recovery: bool,
         reply: impl FnMut(Message) + Send + 'static,
     ) {
         let Some(session) = session(nonce) else {
@@ -357,9 +369,12 @@ impl Responder {
         {
             return;
         }
-        let Some((trial, offer, trickle)) = parse_offer(data) else {
+        let Some((trial, offer, trickle, recovery)) = parse_offer(data) else {
             return;
         };
+        if recovery && !supports_recovery {
+            return;
+        }
         let remote = if trickle {
             let (incoming, remote) = trickle::channel(trial, false);
             self.incoming = Some(incoming);
@@ -372,7 +387,7 @@ impl Responder {
         self.last = Some(Instant::now());
         let candidates = self.candidates.begin();
         self.task = Some(tokio::spawn(async move {
-            let response = respond(session, trial, offer, remote, candidates, reply);
+            let response = respond(session, trial, offer, remote, candidates, recovery, reply);
             match timeout(TRIAL_TIMEOUT, response).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => log::info!("DirectDesk ICE responder stopped before handoff"),
@@ -382,18 +397,20 @@ impl Responder {
     }
 }
 
-fn parse_offer(data: &[u8]) -> Option<(Uuid, &str, bool)> {
+fn parse_offer(data: &[u8]) -> Option<(Uuid, &str, bool, bool)> {
     if !(17..=SIGNAL_LIMIT).contains(&data.len()) {
         return None;
     }
     let id = session(&data[..16])?;
     let body = std::str::from_utf8(&data[16..]).ok()?;
-    let offer = body.strip_prefix(trickle::PREFIX);
+    let recovery = body.strip_prefix(RECOVERY_PREFIX);
+    let offer = recovery.or_else(|| body.strip_prefix(trickle::PREFIX));
     let description = offer.unwrap_or(body);
     WebRTCStream::endpoint_declares_all_ice(description).then_some((
         id,
         description,
         offer.is_some(),
+        recovery.is_some(),
     ))
 }
 
@@ -403,9 +420,11 @@ async fn respond(
     offer: String,
     remote: Option<trickle::Remote>,
     candidates: DirectCandidates,
+    recovery: bool,
     mut reply: impl FnMut(Message),
 ) -> ResultType<()> {
-    let mut stream = Stream::WebRTC(direct_stream(&offer, remote.is_some(), candidates).await?);
+    let mut stream =
+        Stream::WebRTC(direct_stream(&offer, remote.is_some(), candidates, recovery).await?);
     if let Some(mut remote) = remote {
         let receiver = rtc(&mut stream)?.clone();
         let mut local = trickle::Local::new(trial, &receiver, &mut remote);
@@ -521,7 +540,7 @@ pub(crate) async fn nat_fixture(
             let remote = request["endpoint"].as_str().unwrap_or_default();
             let trickle = request["trickle"] == true;
             let mut stream =
-                Stream::WebRTC(direct_stream(remote, trickle, DirectCandidates::All).await?);
+                Stream::WebRTC(direct_stream(remote, trickle, DirectCandidates::All, false).await?);
             let rtc = rtc(&mut stream)?;
             let endpoint = if trickle {
                 rtc.local_endpoint().to_owned()

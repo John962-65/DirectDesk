@@ -37,7 +37,11 @@ PRESET_MAPPING = {"ice-nat-lease", "ice-nat-pcp", "ice-nat-owner",
                   "ice-nat-occupied", "ice-nat-stale", "ice-nat-unreachable"}
 ROUTER_MODES = ("ice-nat-uplink", "ice-nat-pmp")
 HANDSHAKE_MODES = {"ice-nat-dtls": "v6", "ice-nat-dtls4": "v4"}
-RACING_NAT_MODES = ("ice-nat-multi", "ice-nat-sync", "ice-nat-dual", "ice-nat-v6", *HANDSHAKE_MODES, *BLOCK_MODES, *CAMPUS_MODES, *ROUTER_MODES, *LEASE_MODES)
+LOSS_MODES = {"ice-nat-loss": (19, "3"), "ice-nat-burst": (31, "3-4")}
+LIVE_NAT_MODES = (*LOSS_MODES, "ice-nat-recovery", "ice-nat-quality", "ice-nat-no-backup")
+RACING_NAT_MODES = (*LIVE_NAT_MODES, "ice-nat-stride", "ice-nat-multi", "ice-nat-sync",
+                    "ice-nat-dual", "ice-nat-v6", *HANDSHAKE_MODES, *BLOCK_MODES, *CAMPUS_MODES,
+                    *ROUTER_MODES, *LEASE_MODES)
 NAT_MODES = ("ice-nat", "ice-nat-tun", "ice-nat-alt", "ice-nat-campus-off", "ice-nat-uplink-off", *BLOCKED_LEASE_MODES, *RACING_NAT_MODES)
 ICE_MODES = ("ice", *NAT_MODES, "ice-blocked", "ice-forced")
 
@@ -323,7 +327,7 @@ def wait_drag_ready(screen):
         raise
 
 
-def check_keyboard(screen, win, remote_display):
+def check_keyboard(screen, win, remote_display, cut=None, after_tab=None):
     """Edit a real GTK field on the isolated receiver through the native canvas."""
     receiver = """
 import gi
@@ -362,12 +366,16 @@ Gtk.main()
         run(["xdotool", "windowfocus", "--sync", window.decode()], env=env)
         run(["xdotool", "windowactivate", "--sync", win, "mousemove", "--window", win, "524", "415",
              "click", "1", "sleep", "0.3"])
+        if cut:
+            cut()
         run(["xdotool", "type", "--delay", "90", "ab23"])
         for name, expected in [("Tab", b"tab"), ("Escape", b"escape"), ("Left BackSpace Return", b"edited")]:
             run(["xdotool", "key", "--clearmodifiers", "--delay", "90", *name.split()])
             screen.wait("remote keyboard " + name,
                         lambda: select.select([app.stdout], [], [], 0)[0], timeout=8)
             assert app.stdout.readline().strip() == expected
+            if name == "Tab" and after_tab:
+                after_tab()
     print("PASS remote keyboard text, tab, escape, navigation and editing", flush=True)
 
 
@@ -608,6 +616,44 @@ def delay_id_relay(port, one_way_ms, nat):
     return checks
 
 
+def exercise_packet_loss(screen, remote_display, root, mode):
+    """Drop single packets or pairs of large datagrams on the isolated video path."""
+    from PIL import Image
+
+    period, positions = LOSS_MODES[mode]
+    gateway = ["ip", "netns", "exec", "gw-host", "nft"]
+    run([*gateway, "add", "rule", "ip", "fixture", "direct", "iifname", "lan0",
+         "ip", "daddr", "192.0.2.20", "udp", "length", ">", "1000",
+         "numgen", "inc", "mod", str(period), positions, "counter", "drop"])
+    logs = Path.home() / ".local/share/logs"
+
+    def repaired():
+        markers = set()
+        for file in logs.rglob("*.log"):
+            markers.update(re.findall(rb"DirectDesk recovered datagram via (NACK|FEC)", file.read_bytes()))
+        return markers
+
+    # Alternating textured frames keep groups full, including on software
+    # encoders. Only check the fixed diagnostic markers from this fixture.
+    bitmap = root / "pattern.xbm"
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and len(repaired()) != 2:
+        Image.frombytes("1", (256, 256), os.urandom(8192)).save(bitmap)
+        run(["xsetroot", "-display", remote_display, "-bitmap", bitmap])
+        time.sleep(0.14)
+
+    rules = json.loads(run([*gateway, "-j", "list", "chain", "ip", "fixture", "direct"]))
+    dropped, = [expr["counter"]["packets"] for item in rules["nftables"]
+                for expr in item.get("rule", {}).get("expr", []) if "counter" in expr]
+    markers = repaired()
+    print(f"Loss fixture dropped {dropped} large datagrams, "
+          f"NACK={b'NACK' in markers}, FEC={b'FEC' in markers}", flush=True)
+    assert dropped >= (2 if mode == "ice-nat-burst" else 1) and len(markers) == 2
+    run(["xsetroot", "-display", remote_display, "-solid", "#415ae2"])
+    screen.wait("fresh video on lossy direct path",
+                lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 250, timeout=6)
+
+
 def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
     ice = id_mode in ICE_MODES
@@ -630,7 +676,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         if nat:
             import nat_lab
             nat_lab.desktop_network(stack, client_tun=id_mode in ("ice-nat-tun", "ice-nat-pmp"),
-                                    backup=id_mode in ("ice-nat-backup", *EGRESS_MODES))
+                                    backup=id_mode in ("ice-nat-backup", *EGRESS_MODES),
+                                    profile=id_mode == "ice-nat-stride")
             if id_mode in ("ice-nat-cgnat", "ice-nat-random"):
                 for side in nat_lab.GATEWAYS:
                     nat_lab.access_nat(side, randomize=id_mode == "ice-nat-random")
@@ -655,7 +702,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 nat_lab.no_stun_paths(stack, background, both=False, client_only=True)
                 nat_lab.allow_peer_traffic()
             elif id_mode in RACING_NAT_MODES:
-                if id_mode == "ice-nat-sync":
+                if id_mode in LIVE_NAT_MODES:
+                    # Only ordinary IPv4 paths are available on this link.
+                    pass
+                elif id_mode == "ice-nat-stride":
+                    nat_lab.stride_gateways()
+                elif id_mode == "ice-nat-sync":
                     nat_lab.narrow_window()
                 elif id_mode == "ice-nat-split":
                     nat_lab.split_egress()
@@ -794,7 +846,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             (defaults.parent / "DirectDesk.toml").write_text('id = "321654987"\n')
         if id_mode:
             authority = display.call("fixture_id_service", race=id_mode == "native", ice=ice, nat=nat,
-                                     lease=id_mode in HOST_LEASES)
+                                     lease=id_mode in HOST_LEASES, profile=id_mode == "ice-nat-stride")
             directory = "198.18.0.1" if nat else "127.0.0.1"
             stun = nat_lab.LOSSY_STUN if nat else "127.0.0.1"
             servers = f"stun:{stun}:3478"
@@ -802,9 +854,9 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 # The first URL is dead. The usable responder drops the first
                 # packet, so the low block must wait for a verified mapping.
                 servers = f"stun:{stun}:3479,{servers}"
-            elif id_mode in ("ice-nat-sync", "ice-nat-backup", "ice-nat-cold", *EGRESS_MODES):
+            elif id_mode in ("ice-nat-stride", "ice-nat-sync", "ice-nat-backup", "ice-nat-cold", *EGRESS_MODES):
                 servers = f"stun:{nat_lab.WAN}:3478,stun:{nat_lab.OTHER}:3478"
-                if id_mode in CARRIER_MODES:
+                if id_mode in ("ice-nat-stride", *CARRIER_MODES):
                     servers += f",stun:{nat_lab.LOSSY_STUN}:3478"
             if id_mode == "ice" or id_mode in RACING_NAT_MODES:
                 # A fast local trial can finish between first paint and
@@ -925,6 +977,13 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             return bool(run([*display.prefix, "ss", "-Hnt", "state", "established",
                              "sport", "=", f':{authority["relay"]}']).strip())
 
+        def standby_bytes():
+            stats = run([*display.prefix, "ss", "-Hnti", "state", "established",
+                         "sport", "=", f':{authority["relay"]}'])
+            amounts = re.findall(rb"bytes_(?:sent|received):(\d+)", stats)
+            assert len(amounts) >= 2, "missing authenticated standby"
+            return sum(map(int, amounts))
+
         def connect_id(*, approval=False):
             if id_mode in ("forced", "ice-forced"):
                 assert 'force-always-relay = "Y"' in (peers / "123456789.toml").read_text()
@@ -1000,6 +1059,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     time.sleep(0.005)
                 total_ms.append(round((time.monotonic() - started) * 1000))
             print(f"PASS {measure} input (ms) {input_ms}, pointer to visible response (ms) {total_ms}", flush=True)
+
+        def verify_resumed_relay(before):
+            # A solid-color keyframe can fit in fewer than 256 bytes. Prove
+            # bidirectional traffic with four distinct moves and repaints.
+            assert standby_bytes() > before, "no data on the restored relay"
+            check_pointer("restored relay")
+            assert screen.find("中继", exact=True)
+            assert standby_bytes() > before + 256, "missing desktop traffic on the restored relay"
 
         if ice or id_mode in ("guest", "native", "approval"):
             mapping_label = "允许 ID 会话临时映射 UDP 端口"
@@ -1107,7 +1174,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                             assert not screen.find("正在试测 IPv4 公网映射"), "missed first nomination"
                             assert not screen.find("已有映射，直连未通"), "missed usable port block"
                         assert not screen.find("在这台设备上记住密码", exact=True)
-                        if not relay_active():
+                        if screen.find("直连", exact=True):
                             return True
                         run(["xsetroot", "-display", remote_display, "-solid", "#cc269c"])
                         return False
@@ -1130,6 +1197,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     assert min(before) > 0
                     if id_mode in ("ice-nat-dual", "ice-nat-dtls"):
                         assert min(nat_lab.peer_udp_packets(ipv6=True)) > 0, "IPv6 was never tried"
+                idle = standby_bytes() if id_mode != "ice-forced" else None
                 run(["xsetroot", "-display", remote_display, "-solid", "#26c888"])
                 screen.wait("post-trial video", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[1]) > 250, timeout=15)
                 check_pointer("direct" if nat and relay_delay_ms else None)
@@ -1141,7 +1209,87 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     print(f"PASS post-switch traffic over {path} in both directions", flush=True)
                 assert not screen.find("在这台设备上记住密码", exact=True)
                 assert windows() == [win] and not (root / "client.pid").exists()
-                assert relay_active() == (id_mode == "ice-forced")
+                if idle is not None:
+                    assert 0 <= standby_bytes() - idle <= 256, "desktop payload crossed standby"
+                else:
+                    assert relay_active()
+                if id_mode in LOSS_MODES:
+                    exercise_packet_loss(screen, remote_display, root, id_mode)
+                    check_keyboard(screen, win, remote_display)
+                    check_pointer("lossy direct")
+                    assert screen.find("直连", exact=True)
+                    assert 0 <= standby_bytes() - idle <= 256
+                    print("PASS loss repair kept video, keyboard and pointer on direct UDP", flush=True)
+                if id_mode == "ice-nat-no-backup":
+                    # Shut down this fixture's signed TCP relay, leaving ICE intact.
+                    run([*display.prefix, "ss", "-K", "-nt", "sport", "=", f':{authority["relay"]}'])
+                    screen.wait("relay lost", lambda: not relay_active(), timeout=5)
+                    check_pointer("standalone direct")
+                    check_keyboard(screen, win, remote_display)
+                    assert screen.find("直连", exact=True)
+                    print("PASS desktop remained direct after losing standby", flush=True)
+                if id_mode == "ice-nat-quality":
+                    # Keep UDP working but slower than the 100 ms test relay.
+                    def delay_path(enabled):
+                        for device in ("client", "host"):
+                            args = ["ip", "netns", "exec", "gw-" + device, "tc", "qdisc"]
+                            if enabled:
+                                run([*args, "add", "dev", "wan0", "root", "netem", "delay", "135ms"])
+                            else:
+                                run([*args, "del", "dev", "wan0", "root"])
+
+                    delay_path(True)
+                    time.sleep(1.2)
+                    assert screen.find("直连", exact=True), "premature switch on transient delay"
+                    screen.wait("faster standby selected", lambda: screen.find("中继", exact=True), timeout=12)
+                    delay_path(False)
+                    run(["xsetroot", "-display", remote_display, "-solid", "#415ae2"])
+                    screen.wait("fresh video after quality migration",
+                                lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 250, timeout=6)
+                    verify_resumed_relay(idle)
+                    screen.wait("same desktop returns to direct", switched, timeout=32)
+                    assert windows() == [win] and not screen.find("输入访问密码")
+                    check_pointer("low delay restored")
+                    print("PASS sustained high RTT switched to faster relay, returned to direct", flush=True)
+                if id_mode == "ice-nat-recovery":
+                    for index, side in enumerate(("client", "host")):
+                        # Drop one direction, including the next input or feedback packet.
+                        def outage():
+                            nonlocal started
+                            assert frame_hits(screen.sample()[1], (65, 90, 226)) < 250
+                            other = "client" if side == "host" else "host"
+                            run(["ip", "netns", "exec", "gw-" + side, "nft", "add", "rule",
+                                 "ip", "fixture", "direct", "ip", "daddr", nat_lab.GATEWAYS[other], "drop"])
+                            started = time.monotonic()
+
+                        def repaint():
+                            nonlocal elapsed
+                            # While only the viewer's uplink is blocked, the
+                            # old downlink could still deliver a fresh frame.
+                            # Trigger this repaint after the remote GTK entry
+                            # received the replayed Tab, before further editing.
+                            run(["xsetroot", "-display", remote_display, "-solid", "#415ae2"])
+                            screen.wait("fresh frame on restored relay",
+                                        lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 250, timeout=6)
+                            elapsed = time.monotonic() - started
+
+                        elapsed = None
+                        if index == 0:
+                            check_keyboard(screen, win, remote_display, cut=outage, after_tab=repaint)
+                        else:
+                            outage()
+                            repaint()
+                        screen.see("中继", exact=True)
+                        assert elapsed is not None
+                        assert windows() == [win] and not screen.find("输入访问密码")
+                        verify_resumed_relay(idle)
+                        nat_lab.allow_peer_traffic()
+                        screen.wait("same desktop returns to direct", switched, timeout=32)
+                        idle = standby_bytes()
+                        check_pointer("recovered")
+                        assert 0 <= standby_bytes() - idle <= 256
+                        print(f"PASS {side} outage, relay video confirmed in {elapsed:.2f}s, "
+                              "return to direct without login", flush=True)
                 print(f"PASS {id_mode} keeps real video and mouse input in the original guest session", flush=True)
             elif id_mode == "native":
                 assert not relay_active(), "a faster relay displaced the signed direct connection"
@@ -1178,7 +1326,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     expected = ["lost", "add", "renew"]
                     wait("short PCP lease renewed", lambda: events.read_text().splitlines() == expected, timeout=20)
                     check_pointer()
-                    assert not relay_active()
+                    assert relay_active() and screen.find("直连", exact=True)
                     print("PASS active PCP mapping renewed with the original nonce", flush=True)
                 assert events.read_text().splitlines() == expected
                 if id_mode == "ice-nat-revoke":
@@ -1628,8 +1776,8 @@ def main():
     p.add_argument("--relay-delay-ms", type=int, default=0,
                    help="one-way latency for the isolated ID relay with an ICE desktop")
     args = p.parse_args()
-    if not 0 <= args.relay_delay_ms <= 1000 or (args.relay_delay_ms and args.id_mode not in ("ice", *NAT_MODES)):
-        p.error("--relay-delay-ms requires --id-mode ice or a NAT mode and a value from 0 to 1000")
+    if not 0 <= args.relay_delay_ms <= 1000 or (args.relay_delay_ms and args.id_mode not in ICE_MODES):
+        p.error("--relay-delay-ms requires an ICE desktop and a value from 0 to 1000")
     if args.video:
         if args.id_mode:
             p.error("--video runs the private device-card session")

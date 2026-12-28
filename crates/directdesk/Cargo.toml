@@ -6,6 +6,10 @@ rust-version = "1.89"
 publish = false
 license = "AGPL-3.0-only"
 
+[[test]]
+name = "loss_repair"
+path = "../../src/transport/loss.rs"
+
 [dependencies]
 engine = { package = "rustdesk", path = "../../build/rustdesk", features = ["native", "hwcodec"] }
 anyhow.workspace = true

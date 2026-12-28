@@ -80,7 +80,7 @@ table ip fixture {
 """)
 
 
-def start_stun(stack, *, backup):
+def start_stun(stack, *, backup, profile):
     # The clients only need a Binding success response with their mapped
     # address. Requests for a changed source would fail the inbound filter.
     listeners = []
@@ -109,6 +109,14 @@ def start_stun(stack, *, backup):
                 ipv4 = int.from_bytes(socket.inet_aton(src[0]), "big")
                 mapped = struct.pack("!HHHHI", 0x20, 8, 1, src[1] ^ 0x2112, ipv4 ^ 0x2112A442)
                 response = b"\x01\x01\x00\x0c" + packet[4:20] + mapped
+                if profile:
+                    # Reply in reverse configuration order during parallel
+                    # discovery. The later single-socket sample must still
+                    # contact the three destinations in a stable order.
+                    lag = {WAN: 0.06, OTHER: 0.03, LOSSY_STUN: 0.0}[sock.getsockname()[0]]
+                    pending.append((time.monotonic() + lag, sock, response, src))
+                    pending = deque(sorted(pending, key=lambda entry: entry[0]))
+                    continue
                 if sock.getsockname()[0] == OTHER and backup:
                     # Lose the first binding. The usable carrier then answers
                     # 90 ms behind the fast exit on the same socket's retry.
@@ -143,7 +151,7 @@ def start_stun(stack, *, backup):
     stack.callback(stop.set)
 
 
-def setup_network(stack, *, client_tun=True, backup=False):
+def setup_network(stack, *, client_tun=True, backup=False, profile=False):
     parent = os.environ.get("DIRECTDESK_LAB_PARENT_NET")
     if not parent or parent == str(os.stat("/proc/self/ns/net").st_ino) or socket.if_nameindex() != [(1, "lo")]:
         raise RuntimeError("a fresh private network namespace is required")
@@ -160,7 +168,7 @@ def setup_network(stack, *, client_tun=True, backup=False):
         subprocess.run(["ip", "addr", "add", address + "/24", "dev", "wan"], check=True)
     gateway("host", "198.51.100")
     gateway("client", "203.0.113", tun=client_tun)
-    start_stun(stack, backup=backup)
+    start_stun(stack, backup=backup, profile=profile)
 
 
 def setup(stack, bins):
@@ -179,8 +187,8 @@ def allow_peer_traffic():
                        check=True)
 
 
-def desktop_network(stack, client_tun, *, backup=False):
-    setup_network(stack, client_tun=client_tun, backup=backup)
+def desktop_network(stack, client_tun, *, backup=False, profile=False):
+    setup_network(stack, client_tun=client_tun, backup=backup, profile=profile)
     # Separate TCP-only wire for the signed directory and relay. Neither
     # ICE nor a host candidate may short-circuit the two NATs on this link.
     subprocess.run(["ip", "link", "add", "id0", "netns", "host", "type", "veth",
@@ -200,6 +208,23 @@ def desktop_network(stack, client_tun, *, backup=False):
         subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "insert", "rule", "ip",
                         "fixture", "forward", "iifname", "wan0", "ip", "saddr", GATEWAYS[other],
                         "ip", "protocol", "udp", "ct", "state", "established", "counter"], check=True)
+
+
+def stride_gateways():
+    """Opposite allocation strides. None of the observed STUN ports can receive peer data."""
+    allocations = {"client": (43000, 3), "host": (46000, -2)}
+    for name, peer in (("client", "host"), ("host", "client")):
+        base, step = allocations[name]
+        expected = allocations[peer][0] + 3 * allocations[peer][1]
+        rules = [
+            f'insert rule ip fixture forward iifname "lan0" ip daddr {GATEWAYS[peer]} udp dport != {expected} drop',
+            f'insert rule ip fixture forward iifname "lan0" ip daddr {GATEWAYS[peer]} udp sport != 2048-15872 drop',
+        ]
+        for index, target in enumerate((WAN, OTHER, LOSSY_STUN, GATEWAYS[peer])):
+            rules.append(f'insert rule ip fixture translate oifname "wan0" ip daddr {target} '
+                         f'udp sport 2048-15872 snat to {GATEWAYS[name]}:{base + index * step}')
+        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"], check=True,
+                       text=True, input="\n".join(rules) + "\n")
 
 
 def narrow_window():

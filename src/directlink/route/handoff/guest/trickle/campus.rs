@@ -175,7 +175,7 @@ impl Announcement {
     }
 }
 
-fn router_candidate(foundation: &str, ip: Ipv4Addr, port: u16) -> String {
+pub(super) fn router_candidate(foundation: &str, ip: Ipv4Addr, port: u16) -> String {
     serde_json::json!({
         "candidate":format!("candidate:{foundation} 1 udp 16777215 {ip} {port} typ srflx raddr 0.0.0.0 rport {port}"),
         "sdpMid":"0", "sdpMLineIndex":0

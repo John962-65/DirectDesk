@@ -262,6 +262,7 @@ pub(super) struct Target {
     tag: Vec<u8>,
     guest: Option<Uuid>,
     trickle: bool,
+    recovery: bool,
 }
 
 pub(crate) async fn upgrade(
@@ -307,6 +308,9 @@ pub(crate) async fn upgrade(
                 tag,
                 guest,
                 trickle: hash.directdesk_trickle,
+                recovery: hash.directdesk_trickle
+                    && hash.directdesk_recovery
+                    && matches!(stream, Stream::Tcp(_)),
             });
         }
     }

@@ -742,7 +742,12 @@ mod isolated {
                         } else {
                             "127.0.0.1"
                         };
-                        Config::set_option("ice-servers".into(), format!("stun:{stun}:3478"));
+                        let servers = if nat && q["profile"] == true {
+                            "stun:192.0.2.1:3478,stun:192.0.2.2:3478,stun:192.0.2.3:3478".into()
+                        } else {
+                            format!("stun:{stun}:3478")
+                        };
+                        Config::set_option("ice-servers".into(), servers);
                     } else {
                         LocalConfig::set_option("enable-webrtc".into(), "N".into());
                     }

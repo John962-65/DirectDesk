@@ -222,6 +222,7 @@ jobs:
             python3 ../../scripts/desktop_e2e.py "$binary" ../native --id-mode "$mode"
           done
           for mode in ice-nat-alt ice-nat-dual ice-nat-v6 ice-nat-multi ice-nat-dtls ice-nat-dtls4 \
+              ice-nat-stride ice-nat-recovery ice-nat-loss ice-nat-burst ice-nat-quality ice-nat-no-backup \
               ice-nat-sync ice-nat-blocks ice-nat-backup ice-nat-cold ice-nat-campus ice-nat-campus-local \
               ice-nat-split ice-nat-egress ice-nat-carrier ice-nat-cgnat ice-nat-random \
               ice-nat-lease ice-nat-host-lease ice-nat-hotspot ice-nat-lease-off ice-nat-occupied \

@@ -65,9 +65,14 @@ def prepare_webrtc():
         raise RuntimeError("Unexpected WebRTC source")
     git(source, "restore", "--source=HEAD", "--", "util/Cargo.toml", "util/src/vnet/net.rs",
         "ice/Cargo.toml", "ice/src/agent/agent_gather.rs", "ice/src/agent/agent_internal.rs",
-        "ice/src/agent/agent_selector.rs", "ice/src/candidate/mod.rs", "ice/src/util/mod.rs")
-    for patch in ("webrtc-util-udp-device.patch", "webrtc-ice-stun.patch"):
+        "ice/src/agent/agent_selector.rs", "ice/src/candidate/mod.rs", "ice/src/util/mod.rs",
+        "webrtc/Cargo.toml", "webrtc/src/api/setting_engine/mod.rs", "webrtc/src/sctp_transport/mod.rs")
+    for patch in ("webrtc-util-udp-device.patch", "webrtc-ice-stun.patch", "webrtc-direct-repair.patch"):
         git(source, "apply", "--whitespace=nowarn", str(ROOT / "patches" / patch))
+    transport = source / "webrtc/src/sctp_transport"
+    (transport / "repair").mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "src/transport/repair.rs", transport / "repair.rs")
+    shutil.copyfile(ROOT / "src/transport/loss.rs", transport / "repair/loss.rs")
 
 
 def prepare_desktop_drop():
@@ -131,7 +136,7 @@ def main():
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-id-directory.patch"))
     # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
     desktop_patches = [ROOT / f"patches/rustdesk-1.5.4-{name}.patch"
-                       for name in ("directlink", "cross-screen", "lan-screen", "native")]
+                       for name in ("directlink", "cross-screen", "lan-screen", "native", "recovery")]
     paths = sorted({line.split(" b/", 1)[1] for patch in desktop_patches
                     for line in patch.read_text(encoding="utf-8").splitlines()
                     if line.startswith("diff --git ")})

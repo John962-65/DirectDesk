@@ -1,0 +1,70 @@
+diff --git a/libs/base/protos/message.proto b/libs/base/protos/message.proto
+--- a/libs/base/protos/message.proto
++++ b/libs/base/protos/message.proto
+@@ -340,6 +340,8 @@
+   // Per-session capability for a fresh ICE trial after a signed ID login.
+   bytes directdesk_guest = 6;
+   bool directdesk_trickle = 7;
++  // Encrypted relay standby and loss repair on negotiated WebRTC trials.
++  bool directdesk_recovery = 8;
+ }
+ 
+ enum ClipboardFormat {
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -297,6 +297,16 @@
+                 loop {
+                     tokio::select! {
+                         res = peer.next() => {
++                            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++                            if res.is_none() && handoff.recover(&mut peer).await {
++                                direct = false;
++                                last_recv_time = Instant::now();
++                                last_rx_progress = peer.rx_progress();
++                                webrtc_suspect_since = None;
++                                self.handler.update_direct(Some(false));
++                                self.handler.set_connection_type(true, false, stream_type);
++                                continue;
++                            }
+                             if let Some(mut res) = res {
+                                 match res {
+                                     Err(err) => {
+@@ -389,9 +399,8 @@
+                                     self.handle_msg_from_peer(bytes, stream).await
+                                 }).await {
+                                     Ok(Some((device, private))) => {
+-                                        peer.close_webrtc();
+                                         kcp.take();
+-                                        peer = private;
++                                        handoff.install(&mut peer, private);
+                                         direct = true;
+                                         last_recv_time = Instant::now();
+                                         self.handler.update_direct(Some(true));
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -593,6 +593,8 @@
+             directdesk_session_challenge: crate::directlink::channel::challenge().await.into(),
+             #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+             directdesk_trickle: true,
++            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++            directdesk_recovery: matches!(stream, Stream::Tcp(_)) && stream.is_secured(),
+             #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+             directdesk_guest: crate::directlink::route::handoff::guest_capability(
+                 !crate::directlink::channel::on_overlay() && stream.is_secured()
+@@ -1078,6 +1080,14 @@
+                     }
+                 },
+                 res = conn.stream.next() => {
++                    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++                    if res.is_none() && handoff.recover(conn.stream).await {
++                        last_recv_time = Instant::now();
++                        conn.hash.directdesk_handoff = true;
++                        conn.last_test_delay = None;
++                        conn.refresh_video_display(None);
++                        continue;
++                    }
+                     if let Some(res) = res {
+                         match res {
+                             Err(err) => {

@@ -23,6 +23,7 @@ use std::{
 use uuid::Uuid;
 
 mod guest;
+mod recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use guest::nat_fixture;
 #[cfg(test)]
@@ -261,6 +262,7 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct Host {
     guest: guest::Responder,
+    recovery: recovery::Standby,
     pending: Option<Pending>,
     relay_samples: [u32; 3],
 }
@@ -276,6 +278,7 @@ impl Host {
     // Treat both transports symmetrically. One delayed heartbeat while a
     // frame is being encoded must not make a slower route look attractive.
     pub(crate) fn heartbeat(&mut self, delay_ms: u32) {
+        self.recovery.sample(delay_ms);
         self.relay_samples.rotate_left(1);
         self.relay_samples[2] = delay_ms;
     }
@@ -296,6 +299,14 @@ impl Host {
         }
     }
 
+    pub(crate) async fn recover(&mut self, stream: &mut Stream) -> bool {
+        if !self.recovery.restore(stream).await {
+            return false;
+        }
+        self.relay_samples = [0; 3];
+        true
+    }
+
     pub(crate) fn answer(
         &mut self,
         data: &[u8],
@@ -303,7 +314,12 @@ impl Host {
         reply: impl FnMut(Message) + Send + 'static,
     ) {
         if self.pending.is_none() {
-            self.guest.answer(data, &hash.directdesk_guest, reply);
+            self.guest.answer(
+                data,
+                &hash.directdesk_guest,
+                hash.directdesk_recovery,
+                reply,
+            );
         }
     }
 
@@ -424,7 +440,7 @@ impl Host {
                 };
                 self.guest = guest::Responder::default();
                 next.set_send_timeout(send_timeout);
-                *original = next;
+                self.recovery.install(original, next, true);
                 log::info!("DirectDesk host switched authenticated desktop");
                 Outcome::Switched
             }
@@ -511,8 +527,8 @@ impl Path {
         Ok(Step::Verified(self))
     }
 
-    // The last controller packet on the old stream is Commit. Drain messages
-    // already queued there before handing input and display over to the new one.
+    // Dispatch outstanding desktop messages before the viewer seals TCP.
+    // A queued delay probe can still generate a reply after Commit.
     async fn switch(
         self,
         old: &mut Stream,
@@ -621,6 +637,9 @@ type Work = Pin<Box<dyn Future<Output = Progress> + Send>>;
 #[derive(Default)]
 pub(crate) struct Client {
     target: Option<Arc<Target>>,
+    recovery: recovery::Standby,
+    outages: u32,
+    direct_since: Option<Instant>,
     work: Option<Work>,
     exchange: Option<guest::Exchange>,
     candidates: guest::Candidates,
@@ -676,8 +695,11 @@ impl Client {
                     } else {
                         Status::Ice
                     });
-                    let offer =
-                        timeout(MAX_PROBE, guest::Offer::start(target.trickle, candidates)).await;
+                    let offer = timeout(
+                        MAX_PROBE,
+                        guest::Offer::start(target.trickle, candidates, target.recovery),
+                    )
+                    .await;
                     return Progress(Some(match offer {
                         Ok(Ok(offer)) => Step::Offer(Box::new(offer)),
                         _ => Step::GuestUnavailable(guest::Failure::Setup),
@@ -693,6 +715,44 @@ impl Client {
                 interval = (interval * 2).min(Duration::from_secs(4));
             }
         }));
+    }
+
+    pub(crate) fn install(&mut self, peer: &mut Stream, next: Stream) {
+        if self.recovery.install(peer, next, false) {
+            self.direct_since = Some(Instant::now());
+        } else {
+            self.target = None;
+        }
+    }
+
+    fn retry_after_outage(&mut self) -> Duration {
+        // A long, healthy connection ends the previous flapping episode.
+        if self
+            .direct_since
+            .take()
+            .is_some_and(|since| since.elapsed() >= Duration::from_secs(60))
+        {
+            self.outages = 0;
+        }
+        let pause = Duration::from_secs(2 << self.outages.min(4));
+        self.outages = self.outages.saturating_add(1);
+        pause
+    }
+
+    pub(crate) async fn recover(&mut self, peer: &mut Stream) -> bool {
+        if !self.recovery.restore(peer).await {
+            return false;
+        }
+        if let Some(target) = self.target.clone() {
+            // Revalidate identity, RTT and a fresh keyframe on each attempt.
+            // A flapping path gets a progressively longer cooling interval.
+            self.candidates = guest::Candidates::default();
+            self.failures = 0;
+            let pause = self.retry_after_outage();
+            target.report(Status::Retry);
+            self.schedule(target, pause);
+        }
+        true
     }
 
     fn rejected(&mut self) {
@@ -813,7 +873,7 @@ impl Client {
                 if let Some(next) =
                     timeout(crate::client::SEC30, path.switch(old, dispatch)).await??
                 {
-                    self.target = None;
+                    target.report(Status::Clear);
                     log::info!("DirectDesk viewer switched authenticated desktop");
                     return Ok(Some((next.device, next.stream)));
                 }

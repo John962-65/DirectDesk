@@ -1,0 +1,482 @@
+//! Preserve the already authenticated TCP path while the desktop uses ICE.
+//! SCTP orders the desktop records in each direction. Both sides stop reading
+//! SCTP at a TCP barrier and exchange the number of records actually delivered.
+//! Only unacknowledged reliable records cross the barrier. Video starts again
+//! with a fresh keyframe. Neither endpoint repeats login or changes authority.
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use hbb_common::{
+    anyhow::{bail, ensure, Context},
+    log,
+    tokio::{
+        self,
+        sync::mpsc,
+        task::JoinHandle,
+        time::{interval, timeout, Instant, MissedTickBehavior},
+    },
+    webrtc::WebRTCStream,
+    ResultType, Stream,
+};
+use std::{collections::VecDeque, time::Duration};
+
+const PULSE: Duration = Duration::from_millis(200);
+const STALL: Duration = Duration::from_millis(900);
+const RESUME_LIMIT: Duration = Duration::from_secs(5);
+const MAX_RECORDS: usize = 1024;
+const MAX_REPLAY: usize = 2 * 1024 * 1024;
+const RECORD: u8 = 1;
+const HEARTBEAT: u8 = 2;
+const RETURN: u8 = 3;
+const PROBE: u8 = 4;
+const REPLY: u8 = 5;
+const READY: &[u8] = b"DD standby 1";
+
+#[derive(Default)]
+pub(super) struct Standby {
+    worker: Option<JoinHandle<ResultType<Stream>>>,
+    samples: Option<mpsc::Sender<u32>>,
+}
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
+impl Standby {
+    pub fn sample(&self, delay_ms: u32) {
+        if let Some(tx) = &self.samples {
+            // A stale measurement loses its value when the worker is busy.
+            let _ = tx.try_send(delay_ms);
+        }
+    }
+
+    pub fn install(&mut self, original: &mut Stream, next: Stream, host: bool) -> bool {
+        let relay = std::mem::replace(original, next);
+        let Stream::WebRTC(rtc) = original else {
+            return false;
+        };
+        if !rtc.recovery
+            || !rtc.is_secured()
+            || !relay.is_secured()
+            || !matches!(relay, Stream::Tcp(_))
+        {
+            return false;
+        }
+        let (to_network, outgoing) = mpsc::channel(8);
+        let (incoming, to_desktop) = mpsc::channel(8);
+        let direct = rtc.clone();
+        rtc.attach_desktop(to_network, to_desktop);
+        let (tx, samples) = mpsc::channel(1);
+        self.samples = host.then_some(tx);
+        self.worker = Some(tokio::spawn(run(
+            direct, relay, outgoing, incoming, samples, host,
+        )));
+        true
+    }
+
+    // next() is cancelled by other desktop events. EOF is the single
+    // irreversible hand-off point, after all queued deliveries were read.
+    pub async fn restore(&mut self, stream: &mut Stream) -> bool {
+        let Some(mut worker) = self.worker.take() else {
+            return false;
+        };
+        self.samples = None;
+        if let Stream::WebRTC(rtc) = stream {
+            rtc.detach_desktop();
+        }
+        match timeout(RESUME_LIMIT, &mut worker).await {
+            Ok(Ok(Ok(relay))) => {
+                *stream = relay;
+                log::info!("DirectDesk resumed authenticated relay");
+                true
+            }
+            _ => {
+                worker.abort();
+                false
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Journal {
+    sent: u64,
+    delivered: u64,
+    acknowledged: u64,
+    bytes: usize,
+    pending: VecDeque<(u64, Bytes)>,
+}
+
+// The protobuf Message oneof uses length-delimited fields 6 and 11 for
+// video and audio. Keep input, clipboard, file and session state ordered.
+fn media(data: &[u8]) -> bool {
+    matches!(data.first(), Some(0x32 | 0x5a))
+}
+
+fn envelope(kind: u8, delivered: u64, data: &[u8]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(9 + data.len());
+    buf.put_u8(kind);
+    buf.put_u64(delivered);
+    buf.extend_from_slice(data);
+    buf.freeze()
+}
+
+impl Journal {
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.bytes = 0;
+    }
+
+    fn record(&mut self, data: Bytes, protected: bool) -> Option<Bytes> {
+        let retain = protected && !media(&data);
+        if retain && (self.bytes + data.len() > MAX_REPLAY || self.pending.len() >= MAX_RECORDS) {
+            return None;
+        }
+        let frame = envelope(RECORD, self.delivered, &data);
+        self.sent += 1;
+        if retain {
+            self.bytes += data.len();
+            self.pending.push_back((self.sent, data));
+        }
+        Some(frame)
+    }
+
+    fn acknowledge(&mut self, count: u64) -> ResultType<()> {
+        ensure!(
+            (self.acknowledged..=self.sent).contains(&count),
+            "invalid desktop acknowledgement"
+        );
+        self.acknowledged = count;
+        while self
+            .pending
+            .front()
+            .is_some_and(|(sequence, _)| *sequence <= count)
+        {
+            self.bytes -= self.pending.pop_front().unwrap().1.len();
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, mut data: BytesMut) -> ResultType<Option<BytesMut>> {
+        ensure!(data.len() >= 9, "short desktop record");
+        let kind = data.get_u8();
+        self.acknowledge(data.get_u64())?;
+        match kind {
+            RECORD => {
+                self.delivered += 1;
+                Ok(Some(data))
+            }
+            HEARTBEAT if data.is_empty() => Ok(None),
+            _ => bail!("unexpected desktop record"),
+        }
+    }
+}
+
+// Only the host supplies samples, one per native TestDelay response.
+// A healthy direct path needs no extra probes on the paid relay.
+#[derive(Default)]
+struct Quality {
+    sequence: u64,
+    pending: Option<(Instant, u32)>,
+    faster: u8,
+}
+
+impl Quality {
+    fn probe(&mut self, direct_ms: u32, now: Instant) -> Option<u64> {
+        if self.pending.take().is_some() || direct_ms < 180 {
+            self.faster = 0;
+        }
+        if direct_ms < 180 {
+            return None;
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        self.pending = Some((now, direct_ms));
+        Some(self.sequence)
+    }
+
+    fn reply(&mut self, sequence: u64, now: Instant) -> bool {
+        if sequence != self.sequence {
+            return false;
+        }
+        let Some((sent, direct_ms)) = self.pending.take() else {
+            return false;
+        };
+        let relay = now.saturating_duration_since(sent).as_millis();
+        let margin = (direct_ms / 4).max(60);
+        if relay + u128::from(margin) < u128::from(direct_ms) {
+            self.faster += 1;
+        } else {
+            self.faster = 0;
+        }
+        self.faster >= 3
+    }
+}
+
+// The viewer can still answer an in-flight TestDelay on TCP while it
+// drains the switch receipt. Deliver these replies before the first
+// WebRTC record. READY ends that prelude, even when there are no replies.
+async fn seal(relay: &mut Stream, incoming: &mpsc::Sender<BytesMut>, host: bool) -> ResultType<()> {
+    if !host {
+        return relay.send_raw(READY.to_vec()).await;
+    }
+    loop {
+        let data = super::packet(relay).await?;
+        if data == READY {
+            return Ok(());
+        }
+        incoming.send(data).await?;
+    }
+}
+
+async fn control(relay: &mut Stream) -> ResultType<(u8, u64)> {
+    let mut record = super::packet(relay).await?;
+    ensure!(record.len() == 9, "invalid standby packet");
+    Ok((record.get_u8(), record.get_u64()))
+}
+
+async fn read_barrier(relay: &mut Stream) -> ResultType<u64> {
+    loop {
+        let (kind, value) = control(relay).await?;
+        match kind {
+            RETURN => return Ok(value),
+            PROBE | REPLY => continue,
+            _ => bail!("invalid recovery barrier"),
+        }
+    }
+}
+
+async fn send_control(relay: &mut Stream, kind: u8, value: u64) -> bool {
+    let bytes = envelope(kind, value, &[]).to_vec();
+    matches!(timeout(STALL, relay.send_raw(bytes)).await, Ok(Ok(())))
+}
+
+async fn run(
+    mut direct: WebRTCStream,
+    mut relay: Stream,
+    mut outgoing: mpsc::Receiver<Bytes>,
+    incoming: mpsc::Sender<BytesMut>,
+    mut samples: mpsc::Receiver<u32>,
+    host: bool,
+) -> ResultType<Stream> {
+    let mut backup = matches!(
+        timeout(RESUME_LIMIT, seal(&mut relay, &incoming, host)).await,
+        Ok(Ok(()))
+    );
+    let mut quality = Quality::default();
+    let mut journal = Journal::default();
+    let mut tick = interval(PULSE);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_keep = Instant::now();
+    // The marker on the relay can take longer than a direct round trip.
+    let mut deadline = Instant::now() + Duration::from_secs(4);
+    let mut progress = direct.rx_progress();
+    let mut oversized = None;
+    let mut peer_return = None;
+    let mut writer = direct.clone();
+    writer.set_send_timeout(STALL.as_millis() as u64);
+    let mut last_write = None;
+    loop {
+        let send = tokio::select! {
+            _ = incoming.closed() => bail!("desktop closed"),
+            result = control(&mut relay), if backup => {
+                match result {
+                    Ok((RETURN, ack)) => {
+                        peer_return = Some(ack);
+                        break;
+                    }
+                    Ok((PROBE, seq)) => {
+                        backup = send_control(&mut relay, REPLY, seq).await;
+                    }
+                    Ok((REPLY, seq)) => {
+                        if quality.reply(seq, Instant::now()) {
+                            log::info!("DirectDesk standby repeatedly faster than direct");
+                            break;
+                        }
+                    }
+                    _ => backup = false,
+                }
+                if !backup {
+                    log::info!("DirectDesk standby unavailable, keeping direct stream");
+                    journal.clear_pending();
+                }
+                continue;
+            }
+            Some(delay_ms) = samples.recv(), if backup && host => {
+                if let Some(seq) = quality.probe(delay_ms, Instant::now()) {
+                    backup = send_control(&mut relay, PROBE, seq).await;
+                    if !backup {
+                        journal.clear_pending();
+                    }
+                    last_keep = Instant::now();
+                }
+                continue;
+            }
+            packet = direct.next() => {
+                let Some(Ok(data)) = packet else { break };
+                if let Some(message) = journal.receive(data)? {
+                    timeout(RESUME_LIMIT, incoming.send(message)).await??;
+                }
+                progress = direct.rx_progress();
+                deadline = Instant::now() + STALL;
+                continue;
+            }
+            msg = outgoing.recv() => {
+                let data = msg.context("desktop closed")?;
+                let Some(frame) = journal.record(data.clone(), backup) else {
+                    oversized = Some(data);
+                    break;
+                };
+                frame
+            }
+            _ = tick.tick() => {
+                // next() emits only complete records. A fragmented keyframe
+                // or clipboard image can take longer than STALL on a slow link.
+                let current = direct.rx_progress();
+                if current != progress {
+                    progress = current;
+                    deadline = Instant::now() + STALL;
+                }
+                if backup && Instant::now() >= deadline {
+                    break;
+                }
+                if backup && last_keep.elapsed() >= Duration::from_secs(12) {
+                    if !send_control(&mut relay, PROBE, 0).await {
+                        backup = false;
+                        journal.clear_pending();
+                    }
+                    last_keep = Instant::now();
+                }
+                if last_write.is_some_and(|at: Instant| at.elapsed() < PULSE / 2) {
+                    continue;
+                }
+                envelope(HEARTBEAT, journal.delivered, &[])
+            }
+        };
+        if writer.send_bytes(send).await.is_err() {
+            break;
+        }
+        last_write = Some(Instant::now());
+    }
+    ensure!(backup, "both desktop paths unavailable");
+    timeout(RESUME_LIMIT, async {
+        relay
+            .send_raw(envelope(RETURN, journal.delivered, &[]).to_vec())
+            .await?;
+        let ack = match peer_return {
+            Some(ack) => ack,
+            None => read_barrier(&mut relay).await?,
+        };
+        journal.acknowledge(ack)?;
+        // Signal EOF only after all direct records were queued. The session
+        // loop detaches the sender after draining them, so no input can slip
+        // between the replay and the restored native stream.
+        drop(incoming);
+        for (_, record) in journal.pending {
+            relay.send_raw(record.to_vec()).await?;
+        }
+        if let Some(record) = oversized {
+            relay.send_raw(record.to_vec()).await?;
+        }
+        while let Some(data) = outgoing.recv().await {
+            if !media(&data) {
+                relay.send_raw(data.to_vec()).await?;
+            }
+        }
+        Ok(relay)
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn crossed_reply_precedes_standby_controls_and_survives_the_switch() {
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, peer) = listener.accept().await.unwrap();
+        let mut viewer = Stream::from(client, addr);
+        let mut host = Stream::from(server, peer);
+        let (tx, mut rx) = mpsc::channel(2);
+
+        // The viewer answers an earlier heartbeat after Commit. Another
+        // probe response crosses the request to return to TCP.
+        viewer.send_raw(b"late reply".to_vec()).await.unwrap();
+        seal(&mut viewer, &tx, false).await.unwrap();
+        assert!(send_control(&mut viewer, REPLY, 4).await);
+        assert!(send_control(&mut viewer, RETURN, 7).await);
+        seal(&mut host, &tx, true).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), b"late reply"[..]);
+        assert_eq!(read_barrier(&mut host).await.unwrap(), 7);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn degraded_direct_requires_three_consecutive_faster_relay_probes() {
+        let mut quality = Quality::default();
+        let now = Instant::now();
+        let fast = now + Duration::from_millis(110);
+        assert!(quality.probe(100, now).is_none());
+        let first = quality.probe(235, now).unwrap();
+        assert!(!quality.reply(first, fast));
+        assert!(!quality.reply(first, fast));
+        assert!(quality.probe(120, now).is_none());
+        assert_eq!(quality.faster, 0);
+        let second = quality.probe(210, now).unwrap();
+        assert!(!quality.reply(second, now + Duration::from_millis(160)));
+        assert_eq!(quality.faster, 0);
+        let stale = quality.probe(260, now).unwrap();
+        for index in 1..=3 {
+            let current = quality.probe(260, now).unwrap();
+            assert!(!quality.reply(stale, fast));
+            assert_eq!(quality.reply(current, fast), index == 3);
+        }
+    }
+
+    #[test]
+    fn replay_retains_unconfirmed_input_and_discards_old_media() {
+        let mut journal = Journal::default();
+        for data in [0x52, 0x32, 0x5a, 0x7a, 0x52] {
+            assert!(journal.record(vec![data, 1].into(), true).is_some());
+        }
+        assert_eq!(journal.pending.len(), 3);
+        assert_eq!(journal.bytes, 6);
+        journal.acknowledge(3).unwrap();
+        assert_eq!(journal.pending.front().unwrap().0, 4);
+        assert!(journal.acknowledge(2).is_err());
+        assert!(journal.acknowledge(6).is_err());
+        journal.acknowledge(4).unwrap();
+        assert_eq!(journal.pending.len(), 1);
+        journal.acknowledge(5).unwrap();
+        assert_eq!(journal.bytes, 0);
+    }
+
+    #[test]
+    fn replay_is_bounded_and_heartbeats_are_never_desktop_events() {
+        let mut journal = Journal::default();
+        assert!(journal
+            .record(vec![0; MAX_REPLAY + 1].into(), true)
+            .is_none());
+        for _ in 0..MAX_RECORDS {
+            journal.record(Bytes::from_static(b"key"), true).unwrap();
+        }
+        assert!(journal.record(Bytes::new(), true).is_none());
+        assert!(journal.receive(BytesMut::from(&[0; 8][..])).is_err());
+        assert!(journal.receive(envelope(RETURN, 0, &[]).into()).is_err());
+        assert!(journal
+            .receive(envelope(HEARTBEAT, 0, &[]).into())
+            .unwrap()
+            .is_none());
+        let input = journal
+            .receive(envelope(RECORD, 0, b"key").into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(input, b"key"[..]);
+        assert_eq!(journal.delivered, 1);
+    }
+}

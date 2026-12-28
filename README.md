@@ -43,9 +43,15 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 新版访客通过 ID 登录后，若首帧来自中继，双方启用 WebRTC 且允许直连时，DirectDesk 会在原会话中再次尝试 UDP 打洞。访客只需通过原有的密码或点击确认。试连期间可以继续操作，成功后标签显示「直连」。两端都需升级。严格的 NAT、UDP 封锁或候选线路质量差时，会继续使用中继。
 
+**直连后掉线怎么办？** 两端都支持线路恢复时，访客从加密 TCP 中继切到 WebRTC 后，画面和输入走直连，原中继保持待命。若直连停顿，或连续三次实测中继明显更快，应用会在原标签页恢复中继画面，补送尚未确认的操作，再试直连。单独失去备用中继时仍可继续使用直连。两条线路同时失效时需要重新连接。
+
+**弱网下如何减少卡顿？** 双方会短暂等待乱序数据，再请求补发缺失的包。近期出现丢包时，发送端还会给密集数据加纠错包，帮助接收端在本地恢复单个丢包。
+
 双方支持增量协商时，每发现一条候选线路就立即交换。新版会在已认证的桌面会话内测量最多三次往返时间，协调双方同时向已交换的公网 UDP 端口发包。两台设备的系统时间可以不同。
 
 STUN 丢包后会用同一个本地端口重试。主控端按实测往返时间选择线路，交替检查 IPv4 和 IPv6。多网卡设备会优先通告系统为直连选用的 IPv4 地址和最多两个公网 IPv6 地址，避免虚拟网卡占满名额。若尚未连通，双方会在四个 UDP 端口区段各尝试两轮。第二轮换用新的本地端口，优先选择已经观察到不同公网出口的 STUN 服务器。若出口相同，则优先切换服务器 IP。每个套接字最多使用四个本地配置的 STUN 地址。若运营商只改写 STUN 的端口，双方还会各通告一次本机已绑定的高位端口，尝试从同一个公网地址接收连接。若首选线路通过小包检测后握手失败，双栈设备可单独尝试 IPv6 或 IPv4 映射。与旧版协商时仍可交换完整的线路信息。只要试连还在进行，当前桌面和输入就继续走中继。
+
+若三个不同的 STUN 地址都能响应，DirectDesk 可用同一 UDP 套接字观察端口分配规律。公网地址相同且连续两次端口变化的方向和小步长一致时，只额外尝试下一个预测端口。多出口、随机映射或过滤规则仍可能使打洞失败。
 
 双方都升级后，「代理与加速 → ID 直连 → 局域网和上级私网直连」默认开启。当两台路由器位于同一上级私网且支持查询 WAN 地址时，DirectDesk 可用原有 UDP 端口尝试校内直连。即使公网 STUN 没有回应，也能尝试复用通往路由器的本机 UDP 端口。双方须允许局域网发现。任一端关闭该选项即可停用这条路径。
 
@@ -165,9 +171,15 @@ When both updated devices share a private network and the host allows incoming c
 
 After a relayed first frame, compatible desktops with WebRTC enabled can retry direct UDP inside the authorized ID session. This works for unpaired guests. The existing relay carries video and input during the trial. A verified switch changes the badge to **Direct**. Restricted NAT, blocked UDP or poor trial quality can keep the session on the relay.
 
+**If the direct path stalls.** When both peers support recovery, a guest desktop switching from an encrypted TCP relay to WebRTC keeps the original relay on standby. Video and input travel directly. If the direct path stalls or the relay wins three consecutive latency comparisons by a clear margin, the same tab resumes on the relay, replays unacknowledged actions and retries direct connectivity. Losing only the standby leaves the direct desktop usable. Losing both paths requires reconnection.
+
+**On lossy networks.** The receiver briefly allows for reordering before requesting a missing packet. After recent loss, the sender can add parity to dense bursts so the receiver can reconstruct a missing packet locally.
+
 Compatible peers exchange ICE candidates as they appear. Updated peers use up to three round trips on the authenticated desktop stream to coordinate the first UDP checks for public IPv4 mappings. Each peer uses its own monotonic clock.
 
 The controller interleaves IPv4 and IPv6 checks and compares measured round trips before nomination. On hosts with many virtual adapters, up to two global IPv6 addresses go first so private addresses cannot exhaust the host budget. Both ends retry lost STUN requests on the original socket and can sample four local UDP port ranges during a pending attempt. Each supplemental socket can try up to four locally configured STUN destinations, even if all initial probes time out. A second pass on each block uses a fresh socket and prefers a STUN server that observed a different public address, then one with a different server IP. When a STUN server sees a translated source port, each peer can also advertise one existing high local port at that same public address. This helps when the peer route preserves the port and the STUN route rewrites it. If a path passes connectivity checks but fails the transport handshake, the controller can retry IPv4 mappings or IPv6 separately. Older peers can still exchange complete descriptions. **Show quality monitor** distinguishes missing mappings on each side, unreachable peers, and handshake or identity failures. When the first direct path is too slow, the monitor reports its measured round trip. A separate retry uses just the IPv4 STUN mappings so a slow adapter cannot keep winning nomination. Subsequent attempts restore all candidates.
+
+With three distinct responding STUN addresses, a single UDP socket can reveal sequential port allocation. Two equal small steps on the same public address allow one extra candidate for the predicted next port. Multiple exits, random allocation and restrictive filtering can still prevent a direct connection.
 
 With both desktops updated, **代理与加速 → ID 直连 → 局域网和上级私网直连** is enabled by default. When the routers share an upstream private network, the application queries their WAN addresses through UPnP and tries the existing UDP sockets over that network. Both sides must allow LAN discovery. If public STUN is unavailable, the gateway-facing host socket may still work. Either participant can disable this option. [Privacy and authentication](SECURITY.md)
 

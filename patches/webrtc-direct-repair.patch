@@ -1,0 +1,78 @@
+diff --git a/webrtc/Cargo.toml b/webrtc/Cargo.toml
+--- a/webrtc/Cargo.toml
++++ b/webrtc/Cargo.toml
+@@ -11,19 +11,19 @@
+ readme = "../README.md"
+ 
+ [dependencies]
+-data = { version = "0.11.0", path = "../data", package = "webrtc-data" }
+-dtls = { version = "0.12.0", path = "../dtls", package = "webrtc-dtls" }
++data = { version = "0.11.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63", package = "webrtc-data" }
++dtls = { version = "0.12.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63", package = "webrtc-dtls" }
+ ice = { version = "0.13.0", path = "../ice", package = "webrtc-ice" }
+-interceptor = { version = "0.14.0", path = "../interceptor" }
+-mdns = { version = "0.9.0", path = "../mdns", package = "webrtc-mdns" }
+-media = { version = "0.10.0", path = "../media", package = "webrtc-media" }
+-rtcp = { version = "0.13.0", path = "../rtcp" }
+-rtp = { version = "0.13.0", path = "../rtp" }
+-sctp = { version = "0.12.0", path = "../sctp", package = "webrtc-sctp" }
+-sdp = { version = "0.8.0", path = "../sdp" }
+-srtp = { version = "0.15.0", path = "../srtp", package = "webrtc-srtp" }
+-stun = { version = "0.8.0", path = "../stun" }
+-turn = { version = "0.10.0", path = "../turn" }
++interceptor = { version = "0.14.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
++mdns = { version = "0.9.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63", package = "webrtc-mdns" }
++media = { version = "0.10.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63", package = "webrtc-media" }
++rtcp = { version = "0.13.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
++rtp = { version = "0.13.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
++sctp = { version = "0.12.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63", package = "webrtc-sctp" }
++sdp = { version = "0.8.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
++srtp = { version = "0.15.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63", package = "webrtc-srtp" }
++stun = { version = "0.8.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
++turn = { version = "0.10.0", git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
+ util = { version = "0.11.0", path = "../util", package = "webrtc-util" }
+ 
+ arc-swap = "1"
+diff --git a/webrtc/src/api/setting_engine/mod.rs b/webrtc/src/api/setting_engine/mod.rs
+--- a/webrtc/src/api/setting_engine/mod.rs
++++ b/webrtc/src/api/setting_engine/mod.rs
+@@ -87,6 +87,7 @@
+     pub(crate) receive_mtu: usize,
+     pub(crate) mid_generator: Option<Arc<dyn Fn(isize) -> String + Send + Sync>>,
+     pub(crate) enable_sender_rtx: bool,
++    pub directdesk_repair: bool,
+ }
+ 
+ impl SettingEngine {
+diff --git a/webrtc/src/sctp_transport/mod.rs b/webrtc/src/sctp_transport/mod.rs
+--- a/webrtc/src/sctp_transport/mod.rs
++++ b/webrtc/src/sctp_transport/mod.rs
+@@ -14,6 +14,8 @@
+ use data::data_channel::DataChannel;
+ use data::message::message_channel_open::ChannelType;
+ use portable_atomic::{AtomicBool, AtomicU32, AtomicU8};
++mod repair;
++
+ use sctp::association::Association;
+ use sctp_transport_state::RTCSctpTransportState;
+ use tokio::sync::{Mutex, Notify};
+@@ -144,6 +146,10 @@
+ 
+         let dtls_transport = self.transport();
+         if let Some(net_conn) = &dtls_transport.conn().await {
++            let mut transport = Arc::clone(net_conn) as Arc<dyn Conn + Send + Sync>;
++            if self.setting_engine.directdesk_repair {
++                transport = Arc::new(repair::Repair::new(transport));
++            }
+             let sctp_association = loop {
+                 tokio::select! {
+                     _ = self.notify_tx.notified() => {
+@@ -155,7 +161,7 @@
+                         }
+                     },
+                     association = sctp::association::Association::client(sctp::association::Config {
+-                        net_conn: Arc::clone(net_conn) as Arc<dyn Conn + Send + Sync>,
++                        net_conn: Arc::clone(&transport),
+                         max_receive_buffer_size: 0,
+                         max_message_size: 0,
+                         name: String::new(),

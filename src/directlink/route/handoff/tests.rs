@@ -53,6 +53,17 @@ fn latency_has_a_small_margin_and_a_hard_cap() {
 }
 
 #[test]
+fn only_consecutive_outages_extend_the_direct_retry_delay() {
+    let mut client = Client::default();
+    for seconds in [2, 4, 8, 16, 32, 32] {
+        client.direct_since = Some(Instant::now());
+        assert_eq!(client.retry_after_outage(), Duration::from_secs(seconds));
+    }
+    client.direct_since = Some(Instant::now() - Duration::from_secs(61));
+    assert_eq!(client.retry_after_outage(), Duration::from_secs(2));
+}
+
+#[test]
 fn isolated_relay_delay_spikes_do_not_trigger_a_bad_switch() {
     let mut host = Host::default();
     for ms in [1, 2, 240] {

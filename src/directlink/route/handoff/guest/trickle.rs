@@ -10,8 +10,8 @@ mod clock;
 pub(super) const PREFIX: &str = "trickle:";
 const LIMIT: usize = 24;
 // Four normal mappings, two passes over four blocks, a campus prefix
-// and address, a leased endpoint and one STUN base-port alternative.
-const RESERVED: usize = 4 + 2 * 4 + 4;
+// and address, a lease, a STUN base-port alternative and a prediction.
+const RESERVED: usize = 4 + 2 * 4 + 5;
 const ENTRY_SIZE: usize = 1024;
 
 struct Candidate {
@@ -29,6 +29,12 @@ impl Candidate {
                 timing.record(local, SocketAddr::new(self.ip, self.port));
             }
         }
+    }
+
+    fn predicted(&self, clock: Option<&hbb_common::webrtc::DirectClock>) -> Option<String> {
+        let IpAddr::V4(ip) = self.ip else { return None };
+        let port = clock?.prediction(SocketAddr::new(self.ip, self.port), self.base_port?)?;
+        Some(campus::router_candidate("ddnext", ip, port))
     }
 
     fn local_v4(&self) -> Option<SocketAddrV4> {
@@ -70,7 +76,8 @@ fn parse_candidate(json: &str) -> Option<Candidate> {
         return None;
     }
     // Only actual STUN observations take part in coordinated checks.
-    let mapped = kind == "srflx" && !matches!(foundation, "ddwan" | "ddlease" | "ddbase");
+    let mapped =
+        kind == "srflx" && !matches!(foundation, "ddwan" | "ddlease" | "ddbase" | "ddnext");
     let mut base_port = None;
     if mapped && matches!(address, IpAddr::V4(ip) if directlink_platform::network::public_v4(ip)) {
         while let (Some(key), Some(value)) = (fields.next(), fields.next()) {
@@ -106,6 +113,7 @@ pub(super) struct Local {
     hints: mpsc::Receiver<campus::Announcement>,
     sent_hosts: Vec<SocketAddrV4>,
     waiting: Option<campus::Announcement>,
+    prediction: Option<String>,
     base: Option<String>,
     base_sent: bool,
 }
@@ -124,6 +132,7 @@ impl Local {
             hints: remote.hints.take().unwrap_or_else(|| mpsc::channel(2).1),
             sent_hosts: Vec::new(),
             waiting: None,
+            prediction: None,
             base: None,
             base_sent: false,
         }
@@ -132,6 +141,12 @@ impl Local {
     pub async fn next(&mut self) -> Message {
         loop {
             if self.remaining > 0 {
+                if let Some(json) = self.prediction.take() {
+                    if let Ok(message) = signal(self.id, &json) {
+                        self.remaining -= 1;
+                        return message;
+                    }
+                }
                 if let Some(json) = self.base.take() {
                     if let Ok(message) = signal(self.id, &json) {
                         self.remaining -= 1;
@@ -184,6 +199,7 @@ impl Local {
                 // Some NATs translate only the STUN path. Announce at most
                 // one existing local socket at its own verified public IP.
                 // Never generate extra destinations from remote input.
+                self.prediction = entry.predicted(self.timing.as_ref());
                 if !self.base_sent {
                     self.base = campus::base_alias(&entry);
                 }
@@ -298,6 +314,7 @@ mod tests {
             hints: mpsc::channel(2).1,
             sent_hosts: Vec::new(),
             waiting: None,
+            prediction: None,
             base: None,
             base_sent: false,
         };
@@ -338,6 +355,7 @@ mod tests {
             hints: mpsc::channel(2).1,
             sent_hosts: Vec::new(),
             waiting: None,
+            prediction: None,
             base: None,
             base_sent: false,
         };
@@ -374,6 +392,7 @@ mod tests {
             hints: inbox,
             sent_hosts: Vec::new(),
             waiting: None,
+            prediction: None,
             base: None,
             base_sent: false,
         };
@@ -399,6 +418,43 @@ mod tests {
                 .contains(value));
         }
         assert_eq!(local.remaining, LIMIT - 2);
+    }
+
+    #[test]
+    fn only_consistent_same_socket_mappings_predict_one_adjacent_allocation() {
+        use hbb_common::webrtc::DirectClock;
+        for (ports, class, expected) in [
+            ([5800, 5800, 5800], "preserved", None),
+            ([4000, 4000, 4000], "stable", None),
+            ([4000, 4003, 4006], "ascending", Some(4009)),
+            ([4006, 4004, 4002], "descending", Some(4000)),
+            ([4000, 4010, 4019], "irregular", None),
+            ([4000, 4100, 4200], "irregular", None),
+            ([65533, 65534, 65535], "ascending", None),
+            ([2052, 2050, 2048], "descending", None),
+        ] {
+            let timing = DirectClock::default();
+            let samples = ports.map(|p| SocketAddr::from(([192, 0, 2, 1], p)));
+            assert_eq!(timing.observe_mappings(5800, samples), class);
+            assert_eq!(timing.prediction(samples[0], 5800), expected);
+            assert!(timing.prediction(samples[0], 5801).is_none());
+            let json = format!(
+                r#"{{"candidate":"candidate:1 1 udp 100 192.0.2.1 {} typ srflx raddr 0.0.0.0 rport 5800"}}"#,
+                ports[0]
+            );
+            let extra = parse_candidate(&json).unwrap().predicted(Some(&timing));
+            assert_eq!(
+                extra.as_deref().and_then(parse_candidate).map(|c| c.port),
+                expected
+            );
+            if let Some(json) = extra {
+                assert_eq!(candidate(&json), Some(false));
+            }
+        }
+        let timing = DirectClock::default();
+        let mappings = [1, 2, 1].map(|x| SocketAddr::from(([192, 0, 2, x], 5800)));
+        assert_eq!(timing.observe_mappings(5800, mappings), "multi-egress");
+        assert!(timing.prediction(mappings[0], 5800).is_none());
     }
 
     #[test]
