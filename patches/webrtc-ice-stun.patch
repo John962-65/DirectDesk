@@ -16,7 +16,7 @@ index 18324538..9e912965 100644
  arc-swap = "1"
  async-trait = "0.1"
 diff --git a/ice/src/agent/agent_gather.rs b/ice/src/agent/agent_gather.rs
-index 899908ad..87e6bbc4 100644
+index 899908ad..7ccaab44 100644
 --- a/ice/src/agent/agent_gather.rs
 +++ b/ice/src/agent/agent_gather.rs
 @@ -2,6 +2,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
@@ -204,7 +204,7 @@ index 899908ad..87e6bbc4 100644
                  let network = network_type.to_string();
                  let is_ipv4 = network_type.is_ipv4();
                  let url = url.clone();
-@@ -627,45 +782,63 @@ impl Agent {
+@@ -627,45 +782,67 @@ impl Agent {
                  tokio::spawn(async move {
                      let _d = w;
  
@@ -285,7 +285,11 @@ index 899908ad..87e6bbc4 100644
 +                        tokio::select! {
 +                            biased;
 +                            _ = stop.changed() => return Ok(()),
-+                            result = direct_mapping(&conn, &targets) => match result {
++                            result = direct_mapping(
++                                &conn,
++                                &targets,
++                                followup.is_some_and(|(_, second)| second),
++                            ) => match result {
 +                                Ok((address, source)) => {
 +                                    if retry {
 +                                        let block = followup.map(|(index, _)| index);
@@ -300,7 +304,7 @@ index 899908ad..87e6bbc4 100644
                          match get_xormapped_addr(&conn, server_addr, STUN_GATHER_TIMEOUT).await {
                              Ok(xoraddr) => xoraddr,
                              Err(err) => {
-@@ -678,7 +851,11 @@ impl Agent {
+@@ -678,7 +855,11 @@ impl Agent {
                                  );
                                  return Ok(());
                              }
@@ -879,10 +883,10 @@ index dbc814d6..6a072069 100644
              nominate_on_binding_success: AtomicBool::new(false),
          }
 diff --git a/ice/src/util/mod.rs b/ice/src/util/mod.rs
-index 58cdfd03..1827fd48 100644
+index 58cdfd03..63b133ca 100644
 --- a/ice/src/util/mod.rs
 +++ b/ice/src/util/mod.rs
-@@ -66,6 +66,67 @@ pub async fn get_xormapped_addr(
+@@ -66,6 +66,82 @@ pub async fn get_xormapped_addr(
  
  const MAX_MESSAGE_SIZE: usize = 1280;
  
@@ -891,6 +895,7 @@ index 58cdfd03..1827fd48 100644
 +pub(crate) async fn direct_mapping(
 +    conn: &Arc<dyn Conn + Send + Sync>,
 +    servers: &[SocketAddr],
++    prefer_primary: bool,
 +) -> Result<(XorMappedAddress, SocketAddr)> {
 +    // One transaction ID per destination. On a lost reply, try the other
 +    // locally configured endpoints on exactly the same bound port.
@@ -901,10 +906,14 @@ index 58cdfd03..1827fd48 100644
 +        requests.push((server, request.raw));
 +    }
 +    let mut buf = [0u8; MAX_MESSAGE_SIZE];
++    let mut backup = None;
 +    for (round, delay) in [500, 1000, 1000, 1000].into_iter().enumerate() {
++        if round == 3 && backup.is_some() {
++            break;
++        }
 +        let mut sent = false;
 +        for (i, (server, data)) in requests.iter().enumerate() {
-+            if round == 0 && sent {
++            if (round == 0 && sent) || (i > 0 && backup.is_some()) {
 +                break;
 +            }
 +            // Three transmissions per destination. Start backups after the
@@ -915,11 +924,15 @@ index 58cdfd03..1827fd48 100644
 +            sent |= conn.send_to(data, *server).await.is_ok();
 +        }
 +        if !sent && round < 3 {
-+            return Err(Error::Other("no STUN route".into()));
++            return backup.ok_or_else(|| Error::Other("no STUN route".into()));
 +        }
 +        let until = tokio::time::Instant::now() + Duration::from_millis(delay);
 +        while let Ok(received) = tokio::time::timeout_at(until, conn.recv_from(&mut buf)).await {
-+            let (size, source) = received?;
++            let (size, source) = match received {
++                Ok(packet) => packet,
++                Err(_) if backup.is_some() => break,
++                Err(err) => return Err(err.into()),
++            };
 +            if size < 20
 +                || !requests
 +                    .iter()
@@ -940,11 +953,17 @@ index 58cdfd03..1827fd48 100644
 +                && !address.ip.is_loopback()
 +                && address.port >= 1024
 +            {
-+                return Ok((address, source));
++                // The first pass already tried the fastest exit. On the
++                // second pass allow the preferred destination its three
++                // transmissions even if the faster exit answers a retry.
++                if !prefer_primary || round == 3 || Some(&source) == servers.first() {
++                    return Ok((address, source));
++                }
++                backup.get_or_insert((address, source));
 +            }
 +        }
 +    }
-+    Err(Error::Other("STUN binding timed out".into()))
++    backup.ok_or_else(|| Error::Other("STUN binding timed out".into()))
 +}
 +
  pub async fn stun_request(

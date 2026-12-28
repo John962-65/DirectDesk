@@ -27,11 +27,12 @@ from backend_e2e import (
 
 HERE = Path(__file__).resolve()
 CAMPUS_MODES = ("ice-nat-campus", "ice-nat-campus-local")
-EGRESS_MODES = ("ice-nat-egress", "ice-nat-carrier")
+CARRIER_MODES = ("ice-nat-carrier", "ice-nat-cgnat")
+EGRESS_MODES = ("ice-nat-egress", *CARRIER_MODES)
 BLOCK_MODES = (*EGRESS_MODES, "ice-nat-split", "ice-nat-blocks", "ice-nat-backup", "ice-nat-cold")
 HOST_LEASES = ("ice-nat-host-lease", "ice-nat-hotspot")
 LEASE_MODES = ("ice-nat-lease", "ice-nat-pcp", "ice-nat-revoke", "ice-nat-owner", *HOST_LEASES)
-BLOCKED_LEASE_MODES = ("ice-nat-lease-off", "ice-nat-occupied", "ice-nat-stale", "ice-nat-unreachable")
+BLOCKED_LEASE_MODES = ("ice-nat-random", "ice-nat-lease-off", "ice-nat-occupied", "ice-nat-stale", "ice-nat-unreachable")
 PRESET_MAPPING = {"ice-nat-lease", "ice-nat-pcp", "ice-nat-owner",
                   "ice-nat-occupied", "ice-nat-stale", "ice-nat-unreachable"}
 ROUTER_MODES = ("ice-nat-uplink", "ice-nat-pmp")
@@ -630,6 +631,9 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             import nat_lab
             nat_lab.desktop_network(stack, client_tun=id_mode in ("ice-nat-tun", "ice-nat-pmp"),
                                     backup=id_mode in ("ice-nat-backup", *EGRESS_MODES))
+            if id_mode in ("ice-nat-cgnat", "ice-nat-random"):
+                for side in nat_lab.GATEWAYS:
+                    nat_lab.access_nat(side, randomize=id_mode == "ice-nat-random")
             if id_mode == "ice-nat-alt":
                 nat_lab.competing_desktop_paths()
             if id_mode in (*CAMPUS_MODES, "ice-nat-campus-off"):
@@ -640,7 +644,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     nat_lab.hotspot()
                 elif id_mode == "ice-nat-host-lease":
                     nat_lab.crowded_interfaces()
-                routers = {"ice-nat-occupied": "occupied", "ice-nat-pcp": "pcp",
+                routers = {"ice-nat-random": None, "ice-nat-occupied": "occupied", "ice-nat-pcp": "pcp",
                            "ice-nat-stale": "stale", "ice-nat-owner": "owner"}
                 nat_lab.symmetric_paths(stack, background,
                                         name="host" if id_mode in HOST_LEASES else "client",
@@ -656,7 +660,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 elif id_mode == "ice-nat-split":
                     nat_lab.split_egress()
                 elif id_mode in EGRESS_MODES:
-                    nat_lab.translated_blocks(multi_egress=id_mode == "ice-nat-carrier")
+                    nat_lab.translated_blocks(multi_egress=id_mode in CARRIER_MODES)
                 elif id_mode in BLOCK_MODES:
                     nat_lab.restrict_mappings(require_backup=id_mode == "ice-nat-backup",
                                               cold_start=id_mode == "ice-nat-cold")
@@ -800,7 +804,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 servers = f"stun:{stun}:3479,{servers}"
             elif id_mode in ("ice-nat-sync", "ice-nat-backup", "ice-nat-cold", *EGRESS_MODES):
                 servers = f"stun:{nat_lab.WAN}:3478,stun:{nat_lab.OTHER}:3478"
-                if id_mode == "ice-nat-carrier":
+                if id_mode in CARRIER_MODES:
                     servers += f",stun:{nat_lab.LOSSY_STUN}:3478"
             if id_mode == "ice" or id_mode in RACING_NAT_MODES:
                 # A fast local trial can finish between first paint and

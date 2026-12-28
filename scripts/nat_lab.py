@@ -1,4 +1,5 @@
 """Two private networks with real Linux conntrack, a shared seed and local STUN."""
+from collections import deque
 import json
 import os
 import select
@@ -91,8 +92,13 @@ def start_stun(stack, *, backup):
 
     def serve():
         attempts = {}
+        pending = deque()
         while not stop.is_set():
-            for sock in select.select(listeners, [], [], 0.2)[0]:
+            while pending and pending[0][0] <= time.monotonic():
+                _, server, reply, target = pending.popleft()
+                server.sendto(reply, target)
+            delay = max(0, pending[0][0] - time.monotonic()) if pending else 0.2
+            for sock in select.select(listeners, [], [], delay)[0]:
                 packet, src = sock.recvfrom(2048)
                 if src[0] not in (*GATEWAYS.values(), ALT_EGRESS) or len(packet) < 20 or packet[:2] != b"\x00\x01":
                     continue
@@ -104,11 +110,14 @@ def start_stun(stack, *, backup):
                 mapped = struct.pack("!HHHHI", 0x20, 8, 1, src[1] ^ 0x2112, ipv4 ^ 0x2112A442)
                 response = b"\x01\x01\x00\x0c" + packet[4:20] + mapped
                 if sock.getsockname()[0] == OTHER and backup:
-                    # Respond after the primary, in time for the four port blocks.
+                    # Lose the first binding. The usable carrier then answers
+                    # 90 ms behind the fast exit on the same socket's retry.
                     key = (src, packet[8:20])
                     if key not in attempts:
                         attempts[key] = 1
                         continue
+                    pending.append((time.monotonic() + 0.09, sock, response, src))
+                    continue
                 # The multi-egress fixture has one responsive low-block
                 # binding. Ordinary requests exercise the lossy responder.
                 if sock.getsockname()[0] == LOSSY_STUN and src != (GATEWAYS["client"], 49001):
@@ -278,8 +287,8 @@ def crowded_interfaces():
             subprocess.run(ip + ["addr", "add", f"10.{subnet}.{n}.1/24", "dev", "containers"], check=True)
 
 
-def hotspot():
-    """Place the guest behind a handset NAT and the existing carrier NAT."""
+def access_nat(name, *, randomize, cellular=False):
+    """Insert an isolated home or mobile router before a carrier gateway."""
     parent = os.environ.get("DIRECTDESK_LAB_PARENT_NET")
     if not parent or str(os.stat("/proc/self/ns/net").st_ino) == parent:
         raise RuntimeError("private WAN required")
@@ -287,38 +296,44 @@ def hotspot():
     def ip(*args):
         subprocess.run(["ip", *args], check=True)
 
-    ip("netns", "add", "handset")
-    ip("-n", "gw-client", "link", "set", "lan0", "netns", "handset")
-    ip("-n", "handset", "link", "add", "cell0", "type", "veth", "peer", "name", "lan0", "netns", "gw-client")
-    for ns, dev, addr in (("gw-client", "lan0", "100.96.0.1/30"),
-                          ("handset", "cell0", "100.96.0.2/30"),
-                          ("handset", "lan0", "203.0.113.1/24")):
-        ip("-n", ns, "addr", "replace", addr, "dev", dev)
+    upstream, lan = {"host": ("100.90.1", "198.51.100.1"), "client": ("100.96.0", "203.0.113.1")}[name]
+    carrier = "gw-" + name
+    router = "home-" + name
+    ip("netns", "add", router)
+    ip("-n", carrier, "link", "set", "lan0", "netns", router)
+    ip("-n", router, "link", "add", "access0", "type", "veth", "peer", "name", "lan0", "netns", carrier)
+    for ns, dev, address in ((carrier, "lan0", upstream + ".1/30"),
+                             (router, "access0", upstream + ".2/30"),
+                             (router, "lan0", lan + "/24")):
+        ip("-n", ns, "addr", "replace", address, "dev", dev)
         ip("-n", ns, "link", "set", dev, "up")
-    ip("-n", "handset", "link", "set", "lo", "up")
-    ip("-n", "handset", "route", "add", "default", "via", "100.96.0.1")
-    ip("netns", "exec", "handset", "sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
-    subprocess.run(["ip", "netns", "exec", "handset", "nft", "-f", "-"],
-                   check=True, text=True, input="""
-table ip hotspot {
-    chain forward {
+    ip("-n", router, "link", "set", "lo", "up")
+    ip("-n", router, "route", "add", "default", "via", upstream + ".1")
+    ip("netns", "exec", router, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
+    mode = "fully-random" if randomize else ""
+    subprocess.run(["ip", "netns", "exec", router, "nft", "-f", "-"],
+                   check=True, text=True, input=f"""
+table ip access {{
+    chain forward {{
         type filter hook forward priority filter; policy drop;
-        iifname "lan0" oifname "cell0" accept
-        iifname "cell0" oifname "lan0" ct state established,related accept
-    }
-    chain translate {
+        iifname "lan0" oifname "access0" accept
+        iifname "access0" oifname "lan0" ct state established,related accept
+    }}
+    chain translate {{
         type nat hook postrouting priority srcnat;
-        oifname "cell0" ip protocol udp masquerade fully-random
-    }
-}
+        oifname "access0" ip protocol udp masquerade {mode}
+    }}
+}}
 """)
-    # Neither side can use a public STUN server on this path. The home
-    # gateway lease and an outbound packet from the handset must suffice.
+    delay = ("32ms", "5ms") if cellular else ("10ms", "2ms")
+    ip("netns", "exec", router, "tc", "qdisc", "add", "dev", "access0", "root", "netem", "delay", *delay)
+
+
+def hotspot():
+    access_nat("client", randomize=True, cellular=True)
+    # The home gateway lease and a packet from the handset must suffice.
     for name in GATEWAYS:
         block_stun(name)
-    # Model a cellular leg. Even the fastest path has real, measurable delay.
-    ip("netns", "exec", "handset", "tc", "qdisc", "add", "dev", "cell0", "root", "netem",
-       "delay", "32ms", "5ms")
 
 
 def symmetric_paths(stack, background, *, name, kind):
@@ -331,8 +346,9 @@ def symmetric_paths(stack, background, *, name, kind):
 insert rule ip fixture translate oifname "wan0" udp dport 3478 snat to {external}:32000-32999 fully-random
 insert rule ip fixture translate oifname "wan0" ip daddr {peer} ip protocol udp snat to {external}:63000-64999 fully-random
 """)
-    lan = "203.0.113.1" if name == "client" else "198.51.100.1"
-    router_fixture(stack, background, name, lan, GATEWAYS[name], kind)
+    if kind is not None:
+        lan = "203.0.113.1" if name == "client" else "198.51.100.1"
+        router_fixture(stack, background, name, lan, GATEWAYS[name], kind)
 
 
 class GatewayLease:
