@@ -36,9 +36,10 @@ def receive(sock, size):
 
 
 def probe(sender, proto, backend, allowed, previous_port=None):
-    local_port = free_port()
+    # A free TCP port can already belong to a UDP listener on the same runner.
+    local_port = free_port(backend.type)
     while local_port == previous_port:
-        local_port = free_port()
+        local_port = free_port(backend.type)
     bind = f"{LO}:{local_port}"
     dst = f"{VIP_B}:{backend.getsockname()[1]}"
     sender.cli("port-forward", "add", proto, bind, dst, mutate=True)

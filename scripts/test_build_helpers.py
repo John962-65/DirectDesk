@@ -6,10 +6,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import tempfile
 from threading import Barrier
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 import zipfile
 
@@ -17,8 +18,40 @@ import build_backend
 import configure_id_msi
 import package_linux
 import package_windows
+import spike_node
 import stage_sidecar
 import test_guest_msi
+import transport_probe
+
+
+class TransportProbeTests(unittest.TestCase):
+    def test_forward_port_matches_backend_protocol_including_reselection(self):
+        class StopAfterSelection(Exception):
+            pass
+
+        for protocol, kind in (("tcp", socket.SOCK_STREAM), ("udp", socket.SOCK_DGRAM)):
+            with self.subTest(protocol=protocol), patch.object(socket, "socket") as create:
+                create.return_value.__enter__.return_value.getsockname.side_effect = [
+                    (spike_node.LO, 40000), (spike_node.LO, 40001)]
+                backend = Mock(type=kind)
+                backend.getsockname.return_value = (spike_node.LO, 40002)
+                sender = Mock()
+                sender.cli.side_effect = StopAfterSelection
+                with self.assertRaises(StopAfterSelection):
+                    transport_probe.probe(sender, protocol, backend, True, previous_port=40000)
+                self.assertEqual([call.kwargs["type"] for call in create.call_args_list], [kind, kind])
+                sender.cli.assert_called_once_with("port-forward", "add", protocol,
+                                                   f"{spike_node.LO}:40001", f"{spike_node.VIP_B}:40002",
+                                                   mutate=True)
+
+    def test_rpc_failure_reports_only_operation_and_exit_status(self):
+        node = spike_node.Node(".", ".", None, spike_node.VIP_A, "fixture")
+        node.process = Mock()
+        node.process.poll.return_value = None
+        with patch.object(spike_node.subprocess, "run", return_value=Mock(returncode=1, stderr=b"details")):
+            with self.assertRaises(RuntimeError) as error:
+                node.cli("port-forward", "add", "udp", "bind", "destination", mutate=True)
+        self.assertEqual(str(error.exception), "instance-scoped CLI mutation failed for port-forward add udp (exit 1)")
 
 
 class WindowsInstallState(unittest.TestCase):

@@ -17,8 +17,8 @@ VIP_B = "192.0.2.202"
 ANCHOR = dict(proto="tcp", bind_addr=LO + ":0", dst_addr=LO + ":0")
 
 
-def free_port():
-    with socket.socket() as sock:
+def free_port(sock_type=socket.SOCK_STREAM):
+    with socket.socket(type=sock_type) as sock:
         sock.bind((LO, 0))
         return sock.getsockname()[1]
 
@@ -104,7 +104,10 @@ class Node:
         proc = subprocess.run(command, cwd=self.directory, capture_output=True, timeout=8)
         if proc.returncode:
             if mutate:
-                raise RuntimeError("instance-scoped CLI mutation failed")
+                # Keep command arguments and sidecar diagnostics out of public CI logs.
+                op = args[:3] if args[0] == "port-forward" else args[:2]
+                raise RuntimeError(f"instance-scoped CLI mutation failed for {' '.join(op)} "
+                                   f"(exit {proc.returncode})")
             return None
         if mutate:
             return True
