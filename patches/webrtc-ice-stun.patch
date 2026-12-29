@@ -16,7 +16,7 @@ index 18324538..9e912965 100644
  arc-swap = "1"
  async-trait = "0.1"
 diff --git a/ice/src/agent/agent_gather.rs b/ice/src/agent/agent_gather.rs
-index 899908ad..8e5c1b3e 100644
+index 899908ad..c9b55711 100644
 --- a/ice/src/agent/agent_gather.rs
 +++ b/ice/src/agent/agent_gather.rs
 @@ -2,6 +2,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
@@ -28,7 +28,7 @@ index 899908ad..8e5c1b3e 100644
  use util::vnet::net::*;
  use util::Conn;
  use waitgroup::WaitGroup;
-@@ -20,6 +22,189 @@ use crate::util::*;
+@@ -20,6 +22,191 @@ use crate::util::*;
  
  const STUN_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
  
@@ -107,7 +107,9 @@ index 899908ad..8e5c1b3e 100644
 +        // Classify a single socket in configuration order, independent
 +        // of the order DNS and initial STUN replies completed. Keep the
 +        // fastest responder first for every other ordinary block.
-+        if block == 0 && !second && self.prompt.len() >= 2 {
++        // Exactly two observers need the same pass-one order on both
++        // blocks, so both pass-two samples start with the alternate.
++        if block == 0 && !second && targets.len() >= 3 && self.prompt.len() >= 2 {
 +            targets.sort_by_key(|addr| {
 +                (
 +                    !self.prompt.contains(addr),
@@ -218,7 +220,7 @@ index 899908ad..8e5c1b3e 100644
  pub(crate) struct GatherCandidatesInternalParams {
      pub(crate) udp_network: UDPNetwork,
      pub(crate) candidate_types: Vec<CandidateType>,
-@@ -240,6 +425,31 @@ impl Agent {
+@@ -240,6 +427,31 @@ impl Agent {
              include_loopback,
          )
          .await;
@@ -250,7 +252,7 @@ index 899908ad..8e5c1b3e 100644
          for ip in ips {
              let mut mapped_ip = ip;
  
-@@ -616,7 +826,24 @@ impl Agent {
+@@ -616,7 +828,24 @@ impl Agent {
                  continue;
              }
  
@@ -276,7 +278,7 @@ index 899908ad..8e5c1b3e 100644
                  let network = network_type.to_string();
                  let is_ipv4 = network_type.is_ipv4();
                  let url = url.clone();
-@@ -627,45 +854,97 @@ impl Agent {
+@@ -627,45 +856,97 @@ impl Agent {
                  tokio::spawn(async move {
                      let _d = w;
  
@@ -406,7 +408,7 @@ index 899908ad..8e5c1b3e 100644
                          match get_xormapped_addr(&conn, server_addr, STUN_GATHER_TIMEOUT).await {
                              Ok(xoraddr) => xoraddr,
                              Err(err) => {
-@@ -678,7 +957,11 @@ impl Agent {
+@@ -678,7 +959,11 @@ impl Agent {
                                  );
                                  return Ok(());
                              }
@@ -419,7 +421,7 @@ index 899908ad..8e5c1b3e 100644
  
                      let (ip, port) = (xoraddr.ip, xoraddr.port);
  
-@@ -726,6 +1009,44 @@ impl Agent {
+@@ -726,6 +1011,44 @@ impl Agent {
                                  agent_internal2.get_name(),
                                  err
                              );
