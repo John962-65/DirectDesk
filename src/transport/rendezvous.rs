@@ -72,15 +72,6 @@ impl Rendezvous {
 }
 
 impl DirectSchedule {
-    pub fn mapping_offer(&self, mapped: SocketAddr, base: u16) -> Option<(bool, Salt)> {
-        let profile = self.profile.get()?;
-        if profile.first == mapped && profile.local_port == base {
-            profile.offer
-        } else {
-            None
-        }
-    }
-
     pub async fn meet(
         &self,
         net: &Net,

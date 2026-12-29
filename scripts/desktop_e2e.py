@@ -40,7 +40,7 @@ HANDSHAKE_MODES = {"ice-nat-dtls": "v6", "ice-nat-dtls4": "v4"}
 LOSS_MODES = {"ice-nat-loss": (19, "3"), "ice-nat-burst": (31, "3-4")}
 LIVE_NAT_MODES = (*LOSS_MODES, "ice-nat-recovery", "ice-nat-quality", "ice-nat-no-backup", "ice-nat-early-cut")
 STRIDE_MODES = ("ice-nat-stride", "ice-nat-wide", "ice-nat-shift", "ice-nat-skip")
-ALIAS_MODES = {"ice-nat-alias": "client", "ice-nat-host-alias": "host"}
+ALIAS_MODES = {"ice-nat-alias": "client", "ice-nat-host-alias": "host", "ice-nat-two": "client"}
 PROFILE_MODES = (*STRIDE_MODES, *ALIAS_MODES)
 RACING_NAT_MODES = (*LIVE_NAT_MODES, *PROFILE_MODES, "ice-nat-multi", "ice-nat-sync",
                     "ice-nat-dual", "ice-nat-v6", *HANDSHAKE_MODES, *BLOCK_MODES, *CAMPUS_MODES,
@@ -716,6 +716,13 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     nat_lab.stride_gateways(id_mode)
                 elif id_mode in ALIAS_MODES:
                     nat_lab.reciprocal_gateways(ALIAS_MODES[id_mode])
+                    if id_mode == "ice-nat-two":
+                        # The stable side only hears two distinct STUN servers.
+                        # It must collect two independent samples before the
+                        # variable peer can use its reciprocal candidate.
+                        run(["ip", "netns", "exec", "gw-host", "nft", "insert", "rule",
+                             "ip", "fixture", "forward", "iifname", "wan0",
+                             "ip", "saddr", nat_lab.LOSSY_STUN, "udp", "sport", "3478", "drop"])
                 elif id_mode == "ice-nat-sync":
                     nat_lab.narrow_window()
                 elif id_mode == "ice-nat-split":

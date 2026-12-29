@@ -11,10 +11,10 @@ index fe09dab5..5d0e9378 100644
  winapi = { version = "0.3.9", features = [
      "basetsd",
 diff --git a/util/src/vnet/net.rs b/util/src/vnet/net.rs
-index 7378e711..7f848ead 100644
+index 7378e711..8233fc5b 100644
 --- a/util/src/vnet/net.rs
 +++ b/util/src/vnet/net.rs
-@@ -391,11 +391,234 @@ pub struct NetConfig {
+@@ -391,11 +391,166 @@ pub struct NetConfig {
      pub static_ip: String,
  }
  
@@ -52,28 +52,20 @@ index 7378e711..7f848ead 100644
 +/// A missing epoch leaves ordinary checks active, including for older peers.
 +pub type DirectClock = Arc<DirectSchedule>;
 +
++mod mapping;
 +mod rendezvous;
 +pub use rendezvous::Rendezvous;
 +
 +#[derive(Default)]
 +pub struct DirectSchedule {
 +    pub rendezvous: Rendezvous,
-+    profile: std::sync::OnceLock<MappingProfile>,
++    profile: std::sync::OnceLock<mapping::MappingProfile>,
++    partial: std::sync::OnceLock<mapping::MappingPair>,
 +    pub epoch: std::sync::OnceLock<std::time::Instant>,
 +    hosts: std::sync::Mutex<Vec<DirectHost>>,
 +    selected: std::sync::Mutex<Option<SocketAddr>>,
 +    local: std::sync::Mutex<Vec<SocketAddr>>,
 +    remote: std::sync::Mutex<Vec<SocketAddr>>,
-+}
-+
-+// Three successful bindings on one socket, sent in order to distinct
-+// destinations. This estimates allocation behavior, never filtering policy.
-+struct MappingProfile {
-+    first: SocketAddr,
-+    local_port: u16,
-+    predictions: Vec<u16>,
-+    offer: Option<(bool, [u8; 16])>,
-+    started: std::time::Instant,
 +}
 +
 +struct DirectHost {
@@ -82,66 +74,6 @@ index 7378e711..7f848ead 100644
 +}
 +
 +impl DirectSchedule {
-+    pub fn needs_profile(&self) -> bool {
-+        self.profile.get().is_none()
-+    }
-+
-+    pub fn observe_mappings(&self, local_port: u16, samples: [SocketAddr; 3]) -> &'static str {
-+        let [a, b, c] = samples;
-+        let step = i32::from(b.port()) - i32::from(a.port());
-+        let mut predictions = Vec::new();
-+        let class = if !a.is_ipv4() || a.ip() != b.ip() || b.ip() != c.ip() {
-+            "multi-egress"
-+        } else if a == b && b == c {
-+            if a.port() == local_port { "preserved" } else { "stable" }
-+        } else if samples.iter().all(|s| s.port() >= 2048)
-+            && (1..=64).contains(&step.abs())
-+            && i32::from(c.port()) - i32::from(b.port()) == step
-+        {
-+            // A concurrent allocation can consume one stride, or the NAT
-+            // may adjust the next free port by one. Only predict forward
-+            // in the observed direction, without wrapping the UDP range.
-+            let last = i32::from(c.port());
-+            let next = last + step;
-+            for value in [next, next + step, next + 1, next - 1] {
-+                if !(2048..=65535).contains(&value) || (value - last).signum() != step.signum() {
-+                    continue;
-+                }
-+                let port = value as u16;
-+                if port != local_port && !predictions.contains(&port) {
-+                    predictions.push(port);
-+                }
-+            }
-+            if step > 0 { "ascending" } else { "descending" }
-+        } else {
-+            "irregular"
-+        };
-+        let offer = match class {
-+            "preserved" | "stable" if a.port() >= 2048 => Some((false, rand::random())),
-+            "irregular" if samples.iter().all(|s| s.port() >= 2048)
-+                && a.port().abs_diff(b.port()) > 64
-+                && b.port().abs_diff(c.port()) > 64
-+                && a != c => Some((true, rand::random())),
-+            _ => None,
-+        };
-+        let _ = self.profile.set(MappingProfile {
-+            first: a, local_port, predictions, offer, started: std::time::Instant::now(),
-+        });
-+        class
-+    }
-+
-+    // Never extrapolate ports from the peer's SDP or from two local sockets.
-+    pub fn predictions(&self, mapped: SocketAddr, local_port: u16) -> &[u16] {
-+        self.profile.get()
-+            .filter(|p| p.first == mapped && p.local_port == local_port)
-+            .map_or(&[], |p| p.predictions.as_slice())
-+    }
-+
-+    pub fn reserve_prediction(&self, mapped: SocketAddr, local_port: u16) -> bool {
-+        !self.predictions(mapped, local_port).is_empty()
-+            && self.profile.get().is_some_and(|p| p.started.elapsed().as_millis() < 750)
-+    }
-+
 +    pub fn announce_host(&self, addr: SocketAddr) {
 +        if let Ok(mut hosts) = self.hosts.lock() {
 +            if let Some(host) = hosts.iter_mut().find(|host| {
@@ -249,7 +181,7 @@ index 7378e711..7f848ead 100644
  }
  
  impl Net {
-@@ -467,6 +690,13 @@ impl Net {
+@@ -467,6 +622,13 @@ impl Net {
          }
      }
  
@@ -263,7 +195,7 @@ index 7378e711..7f848ead 100644
      // Interfaces returns a list of the system's network interfaces.
      pub async fn get_interfaces(&self) -> Vec<Interface> {
          match self {
-@@ -474,7 +704,7 @@ impl Net {
+@@ -474,7 +636,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.get_interfaces().to_vec()
              }
@@ -272,7 +204,7 @@ index 7378e711..7f848ead 100644
          }
      }
  
-@@ -485,7 +715,7 @@ impl Net {
+@@ -485,7 +647,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.get_interface(ifc_name).await
              }
@@ -281,7 +213,7 @@ index 7378e711..7f848ead 100644
                  for ifc in ifs {
                      if ifc.name == ifc_name {
                          return Some(ifc.clone());
-@@ -500,7 +730,7 @@ impl Net {
+@@ -500,7 +662,7 @@ impl Net {
      pub fn is_virtual(&self) -> bool {
          match self {
              Net::VNet(_) => true,
@@ -290,7 +222,7 @@ index 7378e711..7f848ead 100644
          }
      }
  
-@@ -510,7 +740,7 @@ impl Net {
+@@ -510,7 +672,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.resolve_addr(use_ipv4, address).await
              }
@@ -299,7 +231,7 @@ index 7378e711..7f848ead 100644
          }
      }
  
-@@ -520,7 +750,43 @@ impl Net {
+@@ -520,7 +682,43 @@ impl Net {
                  let net = vnet.lock().await;
                  net.bind(addr).await
              }
@@ -344,7 +276,7 @@ index 7378e711..7f848ead 100644
          }
      }
  
-@@ -534,7 +800,7 @@ impl Net {
+@@ -534,7 +732,7 @@ impl Net {
                  let net = vnet.lock().await;
                  net.dail(use_ipv4, remote_addr).await
              }
@@ -353,7 +285,7 @@ index 7378e711..7f848ead 100644
                  let any_ip = if use_ipv4 {
                      Ipv4Addr::new(0, 0, 0, 0).into()
                  } else {
-@@ -553,7 +819,7 @@ impl Net {
+@@ -553,7 +751,7 @@ impl Net {
      pub fn get_nic(&self) -> Result<Arc<Mutex<dyn Nic + Send + Sync>>> {
          match self {
              Net::VNet(vnet) => Ok(Arc::clone(vnet) as Arc<Mutex<dyn Nic + Send + Sync>>),

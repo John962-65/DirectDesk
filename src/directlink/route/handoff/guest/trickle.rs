@@ -554,6 +554,79 @@ mod tests {
     }
 
     #[test]
+    fn two_observers_require_consistent_samples_on_independent_sockets() {
+        let servers = [1, 2].map(|i| SocketAddr::from(([192, 0, 2, i], 3478)));
+        let mapped = |port| SocketAddr::from(([192, 0, 2, 30], port));
+        let first = [4000, 4030].map(mapped);
+        let next = [6200, 6230].map(mapped);
+        let clock = DirectClock::default();
+        assert_eq!(clock.observe_pair(5000, servers, first, true), "incomplete");
+        assert!(clock.needs_profile());
+        assert!(clock.predictions(first[0], 5000).is_empty());
+        let mut targets = [servers[1], mapped(3478), servers[0]];
+        clock.prioritize_observers(&mut targets);
+        assert_eq!(&targets[..2], &servers);
+        let swapped = [servers[1], servers[0]];
+        let different = [7000, 7030].map(|port| SocketAddr::from(([192, 0, 2, 31], port)));
+        for (base, sources, observed) in [
+            (5000, servers, next),
+            (5001, swapped, next),
+            (5001, servers, different),
+            (5001, [servers[0]; 2], next),
+            (5001, servers, [mapped(1024), next[1]]),
+        ] {
+            assert_eq!(
+                clock.observe_pair(base, sources, observed, true),
+                "incomplete"
+            );
+            assert!(clock.needs_profile());
+        }
+        assert_eq!(clock.observe_pair(5001, servers, next, true), "ascending");
+        assert_eq!(clock.predictions(next[0], 5001), [6290, 6320, 6291, 6289]);
+        assert!(clock.predictions(first[0], 5000).is_empty());
+        assert!(clock.mapping_offer(next[0], 5001).is_none());
+    }
+
+    #[test]
+    fn partial_bindings_only_offer_matching_behaviors() {
+        let servers = [1, 2].map(|i| SocketAddr::from(([192, 0, 2, i], 3478)));
+        let mapped = |port| SocketAddr::from(([192, 0, 2, 30], port));
+        for (first, second, offer, expected) in [
+            ([4000, 4000], [6000, 6000], Some(false), vec![]),
+            ([4000, 4900], [6000, 4100], Some(true), vec![]),
+            ([4000, 4000], [6000, 7200], None, vec![]),
+            ([4000, 4900], [6000, 6000], None, vec![]),
+            ([4000, 4900], [4000, 4900], None, vec![]),
+            ([4000, 4003], [6000, 6002], None, vec![]),
+            (
+                [4000, 3997],
+                [6000, 5997],
+                None,
+                vec![5994, 5991, 5995, 5993],
+            ),
+        ] {
+            let clock = DirectClock::default();
+            clock.observe_pair(5000, servers, first.map(mapped), false);
+            assert!(clock.mapping_offer(mapped(first[0]), 5000).is_none());
+            clock.observe_pair(5001, servers, second.map(mapped), false);
+            assert_eq!(
+                clock
+                    .mapping_offer(mapped(second[0]), 5001)
+                    .map(|info| info.0),
+                offer
+            );
+            assert_eq!(clock.predictions(mapped(second[0]), 5001), expected);
+        }
+        let clock = DirectClock::default();
+        clock.observe_pair(5000, servers, [4000, 4800].map(mapped), true);
+        assert_eq!(
+            clock.observe_mappings(5001, [6000, 6003, 6006].map(mapped)),
+            "ascending"
+        );
+        assert_eq!(clock.predictions(mapped(6000), 5001)[0], 6009);
+    }
+
+    #[test]
     fn only_a_profiled_public_socket_can_offer_reciprocal_candidates() {
         let json = r#"{"candidate":"candidate:1 1 udp 100 192.0.2.1 4000 typ srflx raddr 0.0.0.0 rport 5800"}"#;
         for (ports, eligible) in [
