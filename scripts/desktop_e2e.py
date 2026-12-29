@@ -28,7 +28,7 @@ from backend_e2e import (
 HERE = Path(__file__).resolve()
 CAMPUS_MODES = ("ice-nat-campus", "ice-nat-campus-local")
 CARRIER_MODES = ("ice-nat-carrier", "ice-nat-cgnat")
-EGRESS_MODES = ("ice-nat-egress", *CARRIER_MODES)
+EGRESS_MODES = ("ice-nat-egress", "ice-nat-egress-missing", *CARRIER_MODES)
 BLOCK_MODES = (*EGRESS_MODES, "ice-nat-split", "ice-nat-blocks", "ice-nat-backup", "ice-nat-cold")
 HOST_LEASES = ("ice-nat-host-lease", "ice-nat-hotspot")
 LEASE_MODES = ("ice-nat-lease", "ice-nat-pcp", "ice-nat-revoke", "ice-nat-owner", *HOST_LEASES)
@@ -40,7 +40,8 @@ HANDSHAKE_MODES = {"ice-nat-dtls": "v6", "ice-nat-dtls4": "v4"}
 LOSS_MODES = {"ice-nat-loss": (19, "3"), "ice-nat-burst": (31, "3-4")}
 LIVE_NAT_MODES = (*LOSS_MODES, "ice-nat-recovery", "ice-nat-quality", "ice-nat-no-backup", "ice-nat-early-cut")
 STRIDE_MODES = ("ice-nat-stride", "ice-nat-wide", "ice-nat-shift", "ice-nat-skip")
-ALIAS_MODES = {"ice-nat-alias": "client", "ice-nat-host-alias": "host", "ice-nat-two": "client"}
+ALIAS_MODES = {"ice-nat-alias": "client", "ice-nat-host-alias": "host", "ice-nat-two": "client",
+               "ice-nat-two-only": "host"}
 PROFILE_MODES = (*STRIDE_MODES, *ALIAS_MODES)
 RACING_NAT_MODES = (*LIVE_NAT_MODES, *PROFILE_MODES, "ice-nat-multi", "ice-nat-sync",
                     "ice-nat-dual", "ice-nat-v6", *HANDSHAKE_MODES, *BLOCK_MODES, *CAMPUS_MODES,
@@ -872,7 +873,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 servers = f"stun:{stun}:3479,{servers}"
             elif id_mode in (*PROFILE_MODES, "ice-nat-sync", "ice-nat-backup", "ice-nat-cold", *EGRESS_MODES):
                 servers = f"stun:{nat_lab.WAN}:3478,stun:{nat_lab.OTHER}:3478"
-                if id_mode in (*PROFILE_MODES, *CARRIER_MODES):
+                if id_mode == "ice-nat-egress-missing":
+                    # A third configured endpoint can be unreachable. Preserve
+                    # the alternate translation even in that configuration.
+                    servers += f",stun:{nat_lab.LOSSY_STUN}:3479"
+                elif id_mode in (*PROFILE_MODES, *CARRIER_MODES) and id_mode != "ice-nat-two-only":
                     servers += f",stun:{nat_lab.LOSSY_STUN}:3478"
             if id_mode == "ice" or id_mode in RACING_NAT_MODES:
                 # A fast local trial can finish between first paint and

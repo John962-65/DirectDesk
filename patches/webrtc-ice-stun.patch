@@ -16,7 +16,7 @@ index 18324538..9e912965 100644
  arc-swap = "1"
  async-trait = "0.1"
 diff --git a/ice/src/agent/agent_gather.rs b/ice/src/agent/agent_gather.rs
-index 899908ad..81d1c7f3 100644
+index 899908ad..8e5c1b3e 100644
 --- a/ice/src/agent/agent_gather.rs
 +++ b/ice/src/agent/agent_gather.rs
 @@ -2,6 +2,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
@@ -28,7 +28,7 @@ index 899908ad..81d1c7f3 100644
  use util::vnet::net::*;
  use util::Conn;
  use waitgroup::WaitGroup;
-@@ -20,6 +22,173 @@ use crate::util::*;
+@@ -20,6 +22,189 @@ use crate::util::*;
  
  const STUN_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
  
@@ -64,6 +64,9 @@ index 899908ad..81d1c7f3 100644
 +    resolved: Vec<SocketAddr>,
 +    configured: std::collections::HashMap<SocketAddr, usize>,
 +    responding: Vec<SocketAddr>,
++    // Classifying on a retry-only route can consume a unique translated
++    // port before the normal backup check gets a chance to use it.
++    prompt: Vec<SocketAddr>,
 +    observed: std::collections::HashMap<SocketAddr, std::net::IpAddr>,
 +    // Remember which locally configured endpoint answered for each block.
 +    // Even a successful STUN binding may belong to another carrier egress.
@@ -77,7 +80,16 @@ index 899908ad..81d1c7f3 100644
 +        }
 +    }
 +
-+    fn confirmed(&mut self, source: SocketAddr, public: std::net::IpAddr, block: Option<usize>) {
++    fn confirmed(
++        &mut self,
++        source: SocketAddr,
++        public: std::net::IpAddr,
++        block: Option<usize>,
++        first_try: bool,
++    ) {
++        if block.is_none() && first_try {
++            Self::remember(&mut self.prompt, source);
++        }
 +        Self::remember(&mut self.responding, source);
 +        if self.responding.contains(&source) {
 +            self.observed.insert(source, public);
@@ -95,9 +107,13 @@ index 899908ad..81d1c7f3 100644
 +        // Classify a single socket in configuration order, independent
 +        // of the order DNS and initial STUN replies completed. Keep the
 +        // fastest responder first for every other ordinary block.
-+        if block == 0 && !second && self.responding.len() >= 2 {
++        if block == 0 && !second && self.prompt.len() >= 2 {
 +            targets.sort_by_key(|addr| {
-+                (!self.responding.contains(addr), self.configured.get(addr).copied())
++                (
++                    !self.prompt.contains(addr),
++                    !self.responding.contains(addr),
++                    self.configured.get(addr).copied(),
++                )
 +            });
 +        }
 +        if second {
@@ -202,7 +218,7 @@ index 899908ad..81d1c7f3 100644
  pub(crate) struct GatherCandidatesInternalParams {
      pub(crate) udp_network: UDPNetwork,
      pub(crate) candidate_types: Vec<CandidateType>,
-@@ -240,6 +409,31 @@ impl Agent {
+@@ -240,6 +425,31 @@ impl Agent {
              include_loopback,
          )
          .await;
@@ -234,7 +250,7 @@ index 899908ad..81d1c7f3 100644
          for ip in ips {
              let mut mapped_ip = ip;
  
-@@ -616,7 +810,24 @@ impl Agent {
+@@ -616,7 +826,24 @@ impl Agent {
                  continue;
              }
  
@@ -260,7 +276,7 @@ index 899908ad..81d1c7f3 100644
                  let network = network_type.to_string();
                  let is_ipv4 = network_type.is_ipv4();
                  let url = url.clone();
-@@ -627,45 +838,89 @@ impl Agent {
+@@ -627,45 +854,97 @@ impl Agent {
                  tokio::spawn(async move {
                      let _d = w;
  
@@ -297,13 +313,24 @@ index 899908ad..81d1c7f3 100644
 +                                    pool.configured.entry(addr).and_modify(|n| *n = (*n).min(index)).or_insert(index);
 +                                }
 +                            });
-+                        }
+                         }
 +                        vec![addr]
 +                    };
-+                    if matches!(followup, Some((0, true))) {
++                    // With only two destinations the other server can be
++                    // the only usable mapping for this block. Sampling it
++                    // during pass one may reserve its port on a socket
++                    // advertised with the wrong mapping. Keep both first
++                    // bindings intact, then use two second-pass sockets.
++                    let profile_socket = match followup {
++                        Some((0, false)) => targets.len() >= 3 && servers.borrow().prompt.len() >= 2,
++                        Some((0, true)) => targets.len() >= 2,
++                        Some((1, true)) => targets.len() == 2,
++                        _ => false,
++                    };
++                    if targets.len() >= 3 && matches!(followup, Some((0, true))) {
 +                        if let Net::DirectIfs(_, _, Some(clock)) = net2.as_ref() {
 +                            clock.prioritize_observers(&mut targets);
-                         }
++                        }
 +                    }
 +                    let Some(&server_addr) = targets.first() else {
 +                        return Ok(());
@@ -355,10 +382,7 @@ index 899908ad..81d1c7f3 100644
 +                                followup.is_some_and(|(_, second)| second),
 +                            ) => match result {
 +                                Ok((address, source, first_try)) => {
-+                                    // If the first sample was incomplete, the last
-+                                    // low-block retry gets an independent chance.
-+                                    // Keep the two sockets' observations separate.
-+                                    if first_try && matches!(followup, Some((0, _))) && targets.len() >= 2 {
++                                    if first_try && profile_socket {
 +                                        if let Net::DirectIfs(_, _, Some(clock)) = net2.as_ref() {
 +                                            if clock.needs_profile() {
 +                                                tokio::select! {
@@ -371,7 +395,7 @@ index 899908ad..81d1c7f3 100644
 +                                    }
 +                                    if retry {
 +                                        let block = followup.map(|(index, _)| index);
-+                                        servers.send_modify(|pool| pool.confirmed(source, address.ip, block));
++                                        servers.send_modify(|pool| pool.confirmed(source, address.ip, block, first_try));
 +                                    }
 +                                    address
 +                                },
@@ -382,7 +406,7 @@ index 899908ad..81d1c7f3 100644
                          match get_xormapped_addr(&conn, server_addr, STUN_GATHER_TIMEOUT).await {
                              Ok(xoraddr) => xoraddr,
                              Err(err) => {
-@@ -678,7 +933,11 @@ impl Agent {
+@@ -678,7 +957,11 @@ impl Agent {
                                  );
                                  return Ok(());
                              }
@@ -395,7 +419,7 @@ index 899908ad..81d1c7f3 100644
  
                      let (ip, port) = (xoraddr.ip, xoraddr.port);
  
-@@ -726,6 +985,44 @@ impl Agent {
+@@ -726,6 +1009,44 @@ impl Agent {
                                  agent_internal2.get_name(),
                                  err
                              );
@@ -405,7 +429,7 @@ index 899908ad..81d1c7f3 100644
 +
 +                    // Keep the sampled socket alive on the normal checklist.
 +                    // Only a reciprocal trial can publish one extra socket.
-+                    if matches!(followup, Some((0, _))) {
++                    if profile_socket {
 +                        if let (Net::DirectIfs(_, _, Some(clock)), Some(conn), Some(stop)) =
 +                            (net2.as_ref(), candidate.get_conn(), stop.as_mut())
 +                        {
