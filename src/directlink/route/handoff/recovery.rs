@@ -9,7 +9,7 @@ use hbb_common::{
     log,
     tokio::{
         self,
-        sync::mpsc,
+        sync::{mpsc, oneshot},
         task::JoinHandle,
         time::{interval, timeout, Instant, MissedTickBehavior},
     },
@@ -52,7 +52,7 @@ impl Standby {
         }
     }
 
-    pub fn install(&mut self, original: &mut Stream, next: Stream, host: bool) -> bool {
+    pub async fn install(&mut self, original: &mut Stream, next: Stream, host: bool) -> bool {
         let relay = std::mem::replace(original, next);
         let Stream::WebRTC(rtc) = original else {
             return false;
@@ -70,9 +70,21 @@ impl Standby {
         rtc.attach_desktop(to_network, to_desktop);
         let (tx, samples) = mpsc::channel(1);
         self.samples = host.then_some(tx);
+        let (started, confirmed) = oneshot::channel();
         self.worker = Some(tokio::spawn(run(
-            direct, relay, outgoing, incoming, samples, host,
+            direct,
+            relay,
+            outgoing,
+            incoming,
+            samples,
+            (!host).then_some(started),
         )));
+        // The first validated envelope from the host also acknowledges the
+        // switch. Keep the viewer's busy state until then, with a short cap
+        // so a failed handoff can still reach the desktop recovery loop.
+        if !host {
+            let _ = timeout(STALL, confirmed).await;
+        }
         true
     }
 
@@ -230,6 +242,29 @@ async fn seal(relay: &mut Stream, incoming: &mpsc::Sender<BytesMut>, host: bool)
     }
 }
 
+// READY follows any final TCP replies, but can be lost with the relay.
+// An authenticated SCTP record proves the viewer already crossed the
+// barrier. Hold that record while draining the older replies and bound
+// this last wait independently of the (longer) relay recovery timeout.
+async fn start_paths(
+    relay: &mut Stream,
+    incoming: &mpsc::Sender<BytesMut>,
+    host: bool,
+    first: impl std::future::Future<Output = Option<std::io::Result<BytesMut>>>,
+) -> (bool, Option<BytesMut>) {
+    let limit = if host { RESUME_LIMIT } else { STALL };
+    let prelude = timeout(limit, seal(relay, incoming, host));
+    tokio::pin!(prelude);
+    tokio::select! {
+        biased;
+        ready = &mut prelude => (matches!(ready, Ok(Ok(()))), None),
+        Some(Ok(data)) = first, if host => {
+            let ready = matches!(timeout(STALL, prelude).await, Ok(Ok(Ok(()))));
+            (ready, Some(data))
+        }
+    }
+}
+
 async fn control(relay: &mut Stream) -> ResultType<(u8, u64)> {
     let mut record = super::packet(relay).await?;
     ensure!(record.len() == 9, "invalid standby packet");
@@ -258,14 +293,17 @@ async fn run(
     mut outgoing: mpsc::Receiver<Bytes>,
     incoming: mpsc::Sender<BytesMut>,
     mut samples: mpsc::Receiver<u32>,
-    host: bool,
+    mut started: Option<oneshot::Sender<()>>,
 ) -> ResultType<Stream> {
-    let mut backup = matches!(
-        timeout(RESUME_LIMIT, seal(&mut relay, &incoming, host)).await,
-        Ok(Ok(()))
-    );
+    let host = started.is_none();
+    let (mut backup, first) = start_paths(&mut relay, &incoming, host, direct.next()).await;
     let mut quality = Quality::default();
     let mut journal = Journal::default();
+    if let Some(data) = first {
+        if let Some(message) = journal.receive(data)? {
+            timeout(RESUME_LIMIT, incoming.send(message)).await??;
+        }
+    }
     let mut tick = interval(PULSE);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_keep = Instant::now();
@@ -317,6 +355,9 @@ async fn run(
                 let Some(Ok(data)) = packet else { break };
                 if let Some(message) = journal.receive(data)? {
                     timeout(RESUME_LIMIT, incoming.send(message)).await??;
+                }
+                if let Some(started) = started.take() {
+                    let _ = started.send(());
                 }
                 progress = direct.rx_progress();
                 deadline = Instant::now() + STALL;
@@ -393,15 +434,57 @@ async fn run(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn crossed_reply_precedes_standby_controls_and_survives_the_switch() {
+    async fn tcp_pair() -> (Stream, Stream) {
         use tokio::net::{TcpListener, TcpStream};
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).await.unwrap();
         let (server, peer) = listener.accept().await.unwrap();
-        let mut viewer = Stream::from(client, addr);
-        let mut host = Stream::from(server, peer);
+        (Stream::from(client, addr), Stream::from(server, peer))
+    }
+
+    #[tokio::test]
+    async fn lost_standby_marker_cannot_stall_the_first_direct_input() {
+        let (mut viewer, mut host) = tcp_pair().await;
+        let (tx, mut rx) = mpsc::channel(2);
+        viewer.send_raw(b"late reply".to_vec()).await.unwrap();
+        // Leave TCP open, with no EOF, reset or READY. The old 5s wait
+        // exceeded the viewer's first recovery deadline.
+        let first = async { Some(Ok(envelope(RECORD, 0, b"click").into())) };
+        let (backup, data) = timeout(STALL * 2, start_paths(&mut host, &tx, true, first))
+            .await
+            .expect("healthy direct path blocked on a silent relay");
+        assert!(!backup);
+        assert_eq!(rx.try_recv().unwrap(), b"late reply"[..]);
+        assert!(rx.try_recv().is_err());
+        let mut journal = Journal::default();
+        assert_eq!(
+            journal.receive(data.unwrap()).unwrap().unwrap(),
+            b"click"[..]
+        );
+        assert_eq!(journal.delivered, 1);
+        drop(viewer);
+    }
+
+    #[tokio::test]
+    async fn early_direct_input_waits_for_crossed_replies_without_losing_standby() {
+        let (mut viewer, mut host) = tcp_pair().await;
+        let (tx, mut rx) = mpsc::channel(2);
+        let first = async {
+            viewer.send_raw(b"last reply".to_vec()).await.unwrap();
+            viewer.send_raw(READY.to_vec()).await.unwrap();
+            Some(Ok(envelope(RECORD, 0, b"key").into()))
+        };
+        let (backup, data) = start_paths(&mut host, &tx, true, first).await;
+        assert!(backup);
+        assert_eq!(rx.try_recv().unwrap(), b"last reply"[..]);
+        assert_eq!(data.unwrap(), envelope(RECORD, 0, b"key"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn crossed_reply_precedes_standby_controls_and_survives_the_switch() {
+        let (mut viewer, mut host) = tcp_pair().await;
         let (tx, mut rx) = mpsc::channel(2);
 
         // The viewer answers an earlier heartbeat after Commit. Another

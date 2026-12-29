@@ -51,7 +51,9 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 STUN 丢包后会用同一个本地端口重试。主控端按实测往返时间选择线路，交替检查 IPv4 和 IPv6。多网卡设备会优先通告系统为直连选用的 IPv4 地址和最多两个公网 IPv6 地址，避免虚拟网卡占满名额。若尚未连通，双方会在四个 UDP 端口区段各尝试两轮。第二轮换用新的本地端口，优先选择已经观察到不同公网出口的 STUN 服务器。若出口相同，则优先切换服务器 IP。每个套接字最多使用四个本地配置的 STUN 地址。若运营商只改写 STUN 的端口，双方还会各通告一次本机已绑定的高位端口，尝试从同一个公网地址接收连接。若首选线路通过小包检测后握手失败，双栈设备可单独尝试 IPv6 或 IPv4 映射。与旧版协商时仍可交换完整的线路信息。只要试连还在进行，当前桌面和输入就继续走中继。
 
-若三个不同的 STUN 地址都能响应，DirectDesk 可用同一 UDP 套接字观察端口分配规律。公网地址相同且连续两次端口变化的方向和小步长一致时，只额外尝试下一个预测端口。多出口、随机映射或过滤规则仍可能使打洞失败。
+三个不同的 STUN 地址都响应时，DirectDesk 会用同一 UDP 套接字观察端口分配规律。若出口地址一致、连续两次端口变化的步长相同，客户端会尝试下一端口，也能容忍一次跳号或相邻端口偏差。
+
+当一侧端口稳定、另一侧随机变化时，两端升级后可在已授权的 ID 会话内协商短时 UDP 候选。常规直连优先。选中可用通道或试连结束时自动释放多余套接字。双方都随机分配端口、出口频繁变化或网络限制 UDP 时，仍可能需要中继。
 
 双方都升级后，「代理与加速 → ID 直连 → 局域网和上级私网直连」默认开启。当两台路由器位于同一上级私网且支持查询 WAN 地址时，DirectDesk 可用原有 UDP 端口尝试校内直连。即使公网 STUN 没有回应，也能尝试复用通往路由器的本机 UDP 端口。双方须允许局域网发现。任一端关闭该选项即可停用这条路径。
 
@@ -179,7 +181,9 @@ Compatible peers exchange ICE candidates as they appear. Updated peers use up to
 
 The controller interleaves IPv4 and IPv6 checks and compares measured round trips before nomination. On hosts with many virtual adapters, up to two global IPv6 addresses go first so private addresses cannot exhaust the host budget. Both ends retry lost STUN requests on the original socket and can sample four local UDP port ranges during a pending attempt. Each supplemental socket can try up to four locally configured STUN destinations, even if all initial probes time out. A second pass on each block uses a fresh socket and prefers a STUN server that observed a different public address, then one with a different server IP. When a STUN server sees a translated source port, each peer can also advertise one existing high local port at that same public address. This helps when the peer route preserves the port and the STUN route rewrites it. If a path passes connectivity checks but fails the transport handshake, the controller can retry IPv4 mappings or IPv6 separately. Older peers can still exchange complete descriptions. **Show quality monitor** distinguishes missing mappings on each side, unreachable peers, and handshake or identity failures. When the first direct path is too slow, the monitor reports its measured round trip. A separate retry uses just the IPv4 STUN mappings so a slow adapter cannot keep winning nomination. Subsequent attempts restore all candidates.
 
-With three distinct responding STUN addresses, a single UDP socket can reveal sequential port allocation. Two equal small steps on the same public address allow one extra candidate for the predicted next port. Multiple exits, random allocation and restrictive filtering can still prevent a direct connection.
+With three distinct responding STUN addresses, DirectDesk checks port allocation on one socket. Two equal steps on the same public address allow a prediction that can tolerate one skipped allocation or a neighboring port.
+
+If one side has a stable mapping and the other side has a variable mapping, two upgraded peers can negotiate short-lived UDP candidates within an authorized ID session. Ordinary direct paths get the first opportunity. Selection or trial expiry releases unused sockets. Random allocation on both sides, multiple exits and restrictive filtering can still require a relay.
 
 With both desktops updated, **代理与加速 → ID 直连 → 局域网和上级私网直连** is enabled by default. When the routers share an upstream private network, the application queries their WAN addresses through UPnP and tries the existing UDP sockets over that network. Both sides must allow LAN discovery. If public STUN is unavailable, the gateway-facing host socket may still work. Either participant can disable this option. [Privacy and authentication](SECURITY.md)
 

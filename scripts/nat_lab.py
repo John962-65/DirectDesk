@@ -210,21 +210,49 @@ def desktop_network(stack, client_tun, *, backup=False, profile=False):
                         "ip", "protocol", "udp", "ct", "state", "established", "counter"], check=True)
 
 
-def stride_gateways():
+def stride_gateways(mode):
     """Opposite allocation strides. None of the observed STUN ports can receive peer data."""
-    allocations = {"client": (43000, 3), "host": (46000, -2)}
-    for name, peer in (("client", "host"), ("host", "client")):
+    scale = 10 if mode == "ice-nat-wide" else 1
+    allocations = {"client": (43000, 3 * scale), "host": (46000, -2 * scale)}
+
+    def mapped(name, index):
         base, step = allocations[name]
-        expected = allocations[peer][0] + 3 * allocations[peer][1]
+        extra = {"ice-nat-skip": step, "ice-nat-shift": 1}.get(mode, 0)
+        return base + index * step + (extra if index == 3 else 0)
+
+    for name, peer in (("client", "host"), ("host", "client")):
+        expected = mapped(peer, 3)
         rules = [
             f'insert rule ip fixture forward iifname "lan0" ip daddr {GATEWAYS[peer]} udp dport != {expected} drop',
             f'insert rule ip fixture forward iifname "lan0" ip daddr {GATEWAYS[peer]} udp sport != 2048-15872 drop',
         ]
         for index, target in enumerate((WAN, OTHER, LOSSY_STUN, GATEWAYS[peer])):
             rules.append(f'insert rule ip fixture translate oifname "wan0" ip daddr {target} '
-                         f'udp sport 2048-15872 snat to {GATEWAYS[name]}:{base + index * step}')
+                         f'udp sport 2048-15872 snat to {GATEWAYS[name]}:{mapped(name, index)}')
         subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"], check=True,
                        text=True, input="\n".join(rules) + "\n")
+
+
+def reciprocal_gateways(variable):
+    """Only open the fixture peer path for a successfully bound alias.
+
+    Use deterministic irregular translations at STUN and a port-preserving
+    last hop. The test must pass through the rendezvous and authenticated ICE
+    without making CI depend on a random collision.
+    """
+    fixed = "host" if variable == "client" else "client"
+    wan, peer = GATEWAYS[variable], GATEWAYS[fixed]
+    rules = [
+        "add set ip fixture offered { type inet_service; flags dynamic; size 512; }",
+        f'insert rule ip fixture forward iifname "lan0" ip daddr {peer} meta l4proto udp udp sport != @offered drop',
+        f'insert rule ip fixture forward iifname "lan0" ip daddr {peer} udp sport 32768-65534 '
+        'udp length 28 @th,64,32 0x00110000 @th,96,32 0x2112a442 add @offered { udp sport }',
+    ]
+    for address, base in zip((WAN, OTHER, LOSSY_STUN), (22000, 31000, 26500)):
+        rules.append(f'insert rule ip fixture translate oifname "wan0" ip daddr {address} '
+                     f'udp sport 2048-15872 snat to {wan}:{base}')
+    subprocess.run(["ip", "netns", "exec", "gw-" + variable, "nft", "-f", "-"],
+                   check=True, text=True, input="\n".join(rules) + "\n")
 
 
 def narrow_window():

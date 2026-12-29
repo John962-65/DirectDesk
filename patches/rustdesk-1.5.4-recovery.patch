@@ -37,7 +37,7 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
 -                                        peer.close_webrtc();
                                          kcp.take();
 -                                        peer = private;
-+                                        handoff.install(&mut peer, private);
++                                        handoff.install(&mut peer, private).await;
                                          direct = true;
                                          last_recv_time = Instant::now();
                                          self.handler.update_direct(Some(true));

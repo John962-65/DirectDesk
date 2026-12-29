@@ -69,6 +69,7 @@ def prepare_webrtc():
         "webrtc/Cargo.toml", "webrtc/src/api/setting_engine/mod.rs", "webrtc/src/sctp_transport/mod.rs")
     for patch in ("webrtc-util-udp-device.patch", "webrtc-ice-stun.patch", "webrtc-direct-repair.patch"):
         git(source, "apply", "--whitespace=nowarn", str(ROOT / "patches" / patch))
+    shutil.copyfile(ROOT / "src/transport/rendezvous.rs", source / "util/src/vnet/net/rendezvous.rs")
     transport = source / "webrtc/src/sctp_transport"
     (transport / "repair").mkdir(exist_ok=True)
     shutil.copyfile(ROOT / "src/transport/repair.rs", transport / "repair.rs")

@@ -1,7 +1,8 @@
 //! Incremental candidates travel over the already authorized desktop.
 //! An older endpoint still gets the original complete SDP exchange.
 use super::{session, signal, Message, ResultType, Uuid, WebRTCStream};
-use hbb_common::tokio::sync::mpsc;
+use hbb_common::{tokio::sync::mpsc, webrtc::DirectClock};
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 
 mod campus;
@@ -11,8 +12,42 @@ pub(super) const PREFIX: &str = "trickle:";
 const LIMIT: usize = 24;
 // Four normal mappings, two passes over four blocks, a campus prefix
 // and address, a lease, a STUN base-port alternative and a prediction.
+// Share spare host slots with up to three alternatives on the sampled
+// socket. Reserve room for the primary IPv4 and global IPv6 interfaces.
 const RESERVED: usize = 4 + 2 * 4 + 5;
+const MIN_HOSTS: usize = 4;
 const ENTRY_SIZE: usize = 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mapping {
+    variable: bool,
+    salt: [u8; 16],
+}
+
+// Keep the profile attached to its real srflx candidate. Older clients
+// ignore the optional JSON member and continue checking that candidate.
+fn announce_mapping(json: &str, entry: &Candidate, timing: Option<&DirectClock>) -> Option<String> {
+    let (variable, salt) =
+        timing?.mapping_offer(SocketAddr::new(entry.ip, entry.port), entry.base_port?)?;
+    let mut message = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    message["dd_mapping1"] = serde_json::to_value(Mapping { variable, salt }).ok()?;
+    let data = message.to_string();
+    (data.len() <= ENTRY_SIZE).then_some(data)
+}
+
+async fn bound_slots(timing: Option<&DirectClock>) -> String {
+    let Some(clock) = timing else {
+        return std::future::pending().await;
+    };
+    serde_json::json!({"dd_bound1": clock.rendezvous.bound().await}).to_string()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundSlots {
+    dd_bound1: Vec<u8>,
+}
 
 struct Candidate {
     ip: IpAddr,
@@ -20,10 +55,11 @@ struct Candidate {
     host: bool,
     mapped: bool,
     base_port: Option<u16>,
+    mapping: Option<Mapping>,
 }
 
 impl Candidate {
-    fn record(&self, timing: Option<&hbb_common::webrtc::DirectClock>, local: bool) {
+    fn record(&self, timing: Option<&DirectClock>, local: bool) {
         if self.mapped && self.ip.is_ipv4() {
             if let Some(timing) = timing {
                 timing.record(local, SocketAddr::new(self.ip, self.port));
@@ -31,10 +67,16 @@ impl Candidate {
         }
     }
 
-    fn predicted(&self, clock: Option<&hbb_common::webrtc::DirectClock>) -> Option<String> {
-        let IpAddr::V4(ip) = self.ip else { return None };
-        let port = clock?.prediction(SocketAddr::new(self.ip, self.port), self.base_port?)?;
-        Some(campus::router_candidate("ddnext", ip, port))
+    fn predicted(&self, clock: Option<&DirectClock>, slots: usize) -> VecDeque<String> {
+        let (IpAddr::V4(ip), Some(base), Some(clock)) = (self.ip, self.base_port, clock) else {
+            return VecDeque::new();
+        };
+        clock
+            .predictions(SocketAddr::new(self.ip, self.port), base)
+            .iter()
+            .take(slots)
+            .map(|&port| campus::router_candidate("ddnext", ip, port))
+            .collect()
     }
 
     fn local_v4(&self) -> Option<SocketAddrV4> {
@@ -87,12 +129,20 @@ fn parse_candidate(json: &str) -> Option<Candidate> {
             }
         }
     }
+    let mapping = if base_port.is_some() && port >= 2048 {
+        envelope
+            .get("dd_mapping1")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    } else {
+        None
+    };
     Some(Candidate {
         ip: address,
         port,
         host: kind == "host",
         mapped,
         base_port,
+        mapping,
     })
 }
 
@@ -108,12 +158,13 @@ pub(super) struct Local {
     rx: mpsc::UnboundedReceiver<String>,
     remaining: usize,
     clock: clock::Clock,
-    timing: Option<hbb_common::webrtc::DirectClock>,
-    hosts: usize,
+    timing: Option<DirectClock>,
+    // Supplemental predictions share the unreserved host budget.
+    host_slots_used: usize,
     hints: mpsc::Receiver<campus::Announcement>,
     sent_hosts: Vec<SocketAddrV4>,
     waiting: Option<campus::Announcement>,
-    prediction: Option<String>,
+    predictions: VecDeque<String>,
     base: Option<String>,
     base_sent: bool,
 }
@@ -128,11 +179,11 @@ impl Local {
             remaining: LIMIT,
             clock: remote.clock.take().expect("one ICE sender per trial"),
             timing: rtc.direct_clock.clone(),
-            hosts: 0,
+            host_slots_used: 0,
             hints: remote.hints.take().unwrap_or_else(|| mpsc::channel(2).1),
             sent_hosts: Vec::new(),
             waiting: None,
-            prediction: None,
+            predictions: VecDeque::new(),
             base: None,
             base_sent: false,
         }
@@ -141,7 +192,7 @@ impl Local {
     pub async fn next(&mut self) -> Message {
         loop {
             if self.remaining > 0 {
-                if let Some(json) = self.prediction.take() {
+                if let Some(json) = self.predictions.pop_front() {
                     if let Ok(message) = signal(self.id, &json) {
                         self.remaining -= 1;
                         return message;
@@ -176,6 +227,13 @@ impl Local {
                     }
                     continue;
                 }
+                json = bound_slots(self.timing.as_ref()), if self.remaining > 0 => {
+                    if let Ok(message) = signal(self.id, &json) {
+                        self.remaining -= 1;
+                        return message;
+                    }
+                    continue;
+                }
                 Some(hint) = self.hints.recv(), if self.remaining > 0 && self.waiting.is_none() => {
                     self.waiting = Some(hint);
                     continue;
@@ -185,10 +243,11 @@ impl Local {
             let Some(entry) = parse_candidate(&json) else {
                 continue;
             };
-            if entry.host && self.hosts >= LIMIT - RESERVED {
+            if entry.host && self.host_slots_used >= LIMIT - RESERVED {
                 continue;
             }
-            self.hosts += usize::from(entry.host);
+            self.host_slots_used += usize::from(entry.host);
+            let json = announce_mapping(&json, &entry, self.timing.as_ref()).unwrap_or(json);
             if let Ok(message) = signal(self.id, &json) {
                 if let Some(host) = entry.local_v4() {
                     self.sent_hosts.push(host);
@@ -196,10 +255,12 @@ impl Local {
                         clock.announce_host(SocketAddr::V4(host));
                     }
                 }
+                let spare = (LIMIT - RESERVED).saturating_sub(self.host_slots_used.max(MIN_HOSTS));
+                self.predictions = entry.predicted(self.timing.as_ref(), 1 + spare);
+                self.host_slots_used += self.predictions.len().saturating_sub(1);
                 // Some NATs translate only the STUN path. Announce at most
                 // one existing local socket at its own verified public IP.
                 // Never generate extra destinations from remote input.
-                self.prediction = entry.predicted(self.timing.as_ref());
                 if !self.base_sent {
                     self.base = campus::base_alias(&entry);
                 }
@@ -273,12 +334,23 @@ impl Remote {
                 if let Some(entry) = parse_candidate(&json) {
                     entry.record(rtc.direct_clock.as_ref(), false);
                     rtc.add_remote_ice_candidate(&json).await?;
+                    if let (Some(clock), Some(profile)) = (&rtc.direct_clock, &entry.mapping) {
+                        clock.rendezvous.offer(
+                            SocketAddr::new(entry.ip, entry.port),
+                            profile.variable,
+                            profile.salt,
+                        );
+                    }
                     self.ipv6 |= entry.ip.is_ipv6();
                     if entry.mapped {
                         self.mapped = true;
                         self.campus.mapped(entry.base_port);
                     } else if let Some(host) = entry.local_v4() {
                         self.campus.advertised_host(host);
+                    }
+                } else if json.starts_with(r#"{"dd_bound1":"#) {
+                    if let (Some(clock), Ok(bound)) = (&rtc.direct_clock, serde_json::from_str::<BoundSlots>(&json)) {
+                        clock.rendezvous.accept(&bound.dd_bound1);
                     }
                 } else {
                     self.campus.hint(&json);
@@ -310,11 +382,11 @@ mod tests {
             remaining: LIMIT,
             clock: clock::channel(false).1,
             timing: None,
-            hosts: 0,
+            host_slots_used: 0,
             hints: mpsc::channel(2).1,
             sent_hosts: Vec::new(),
             waiting: None,
-            prediction: None,
+            predictions: VecDeque::new(),
             base: None,
             base_sent: false,
         };
@@ -351,11 +423,11 @@ mod tests {
             remaining: LIMIT,
             clock: clock::channel(false).1,
             timing: None,
-            hosts: 0,
+            host_slots_used: 0,
             hints: mpsc::channel(2).1,
             sent_hosts: Vec::new(),
             waiting: None,
-            prediction: None,
+            predictions: VecDeque::new(),
             base: None,
             base_sent: false,
         };
@@ -388,11 +460,11 @@ mod tests {
             remaining: LIMIT,
             clock: clock::channel(false).1,
             timing: None,
-            hosts: 0,
+            host_slots_used: 0,
             hints: inbox,
             sent_hosts: Vec::new(),
             waiting: None,
-            prediction: None,
+            predictions: VecDeque::new(),
             base: None,
             base_sent: false,
         };
@@ -421,45 +493,128 @@ mod tests {
     }
 
     #[test]
-    fn only_consistent_same_socket_mappings_predict_one_adjacent_allocation() {
-        use hbb_common::webrtc::DirectClock;
+    fn consistent_same_socket_mappings_cover_stride_skip_and_small_displacement() {
         for (ports, class, expected) in [
-            ([5800, 5800, 5800], "preserved", None),
-            ([4000, 4000, 4000], "stable", None),
-            ([4000, 4003, 4006], "ascending", Some(4009)),
-            ([4006, 4004, 4002], "descending", Some(4000)),
-            ([4000, 4010, 4019], "irregular", None),
-            ([4000, 4100, 4200], "irregular", None),
-            ([65533, 65534, 65535], "ascending", None),
-            ([2052, 2050, 2048], "descending", None),
+            ([5800, 5800, 5800], "preserved", vec![]),
+            ([4000, 4000, 4000], "stable", vec![]),
+            (
+                [4000, 4003, 4006],
+                "ascending",
+                vec![4009, 4012, 4010, 4008],
+            ),
+            (
+                [4006, 4004, 4002],
+                "descending",
+                vec![4000, 3998, 4001, 3999],
+            ),
+            (
+                [4000, 4030, 4060],
+                "ascending",
+                vec![4090, 4120, 4091, 4089],
+            ),
+            (
+                [4060, 4040, 4020],
+                "descending",
+                vec![4000, 3980, 4001, 3999],
+            ),
+            ([4000, 4001, 4002], "ascending", vec![4003, 4004]),
+            ([5797, 5798, 5799], "ascending", vec![5801]),
+            ([4000, 4010, 4019], "irregular", vec![]),
+            ([4000, 4100, 4200], "irregular", vec![]),
+            ([65533, 65534, 65535], "ascending", vec![]),
+            ([2052, 2050, 2048], "descending", vec![]),
         ] {
             let timing = DirectClock::default();
             let samples = ports.map(|p| SocketAddr::from(([192, 0, 2, 1], p)));
             assert_eq!(timing.observe_mappings(5800, samples), class);
-            assert_eq!(timing.prediction(samples[0], 5800), expected);
-            assert!(timing.prediction(samples[0], 5801).is_none());
+            assert_eq!(timing.predictions(samples[0], 5800), expected);
+            assert!(timing.predictions(samples[0], 5801).is_empty());
             let json = format!(
                 r#"{{"candidate":"candidate:1 1 udp 100 192.0.2.1 {} typ srflx raddr 0.0.0.0 rport 5800"}}"#,
                 ports[0]
             );
-            let extra = parse_candidate(&json).unwrap().predicted(Some(&timing));
+            let entry = parse_candidate(&json).unwrap();
             assert_eq!(
-                extra.as_deref().and_then(parse_candidate).map(|c| c.port),
-                expected
+                entry.predicted(Some(&timing), 1).len(),
+                expected.len().min(1)
             );
-            if let Some(json) = extra {
-                assert_eq!(candidate(&json), Some(false));
+            let extra = entry.predicted(Some(&timing), 4);
+            assert_eq!(extra.len(), expected.len());
+            for (json, port) in extra.iter().zip(expected) {
+                let candidate = parse_candidate(json).unwrap();
+                assert_eq!(candidate.port, port);
+                assert_eq!(candidate.ip, samples[0].ip());
+                assert!(!candidate.mapped);
             }
         }
         let timing = DirectClock::default();
         let mappings = [1, 2, 1].map(|x| SocketAddr::from(([192, 0, 2, x], 5800)));
         assert_eq!(timing.observe_mappings(5800, mappings), "multi-egress");
-        assert!(timing.prediction(mappings[0], 5800).is_none());
+        assert!(timing.predictions(mappings[0], 5800).is_empty());
+    }
+
+    #[test]
+    fn only_a_profiled_public_socket_can_offer_reciprocal_candidates() {
+        let json = r#"{"candidate":"candidate:1 1 udp 100 192.0.2.1 4000 typ srflx raddr 0.0.0.0 rport 5800"}"#;
+        for (ports, eligible) in [
+            ([4000, 4000, 4000], Some(false)),
+            ([4000, 5000, 30000], Some(true)),
+            ([4000, 4003, 4006], None),
+            ([4000, 4010, 4019], None),
+            ([4000, 5000, 4000], None),
+            ([4000, 5000, 2000], None),
+        ] {
+            let timing = DirectClock::default();
+            let samples = ports.map(|port| SocketAddr::from(([192, 0, 2, 1], port)));
+            timing.observe_mappings(5800, samples);
+            let mut entry = parse_candidate(json).unwrap();
+            let offer = announce_mapping(json, &entry, Some(&timing));
+            assert_eq!(offer.is_some(), eligible.is_some());
+            if let Some(extra) = offer {
+                assert_eq!(candidate(&extra), Some(true));
+                assert_eq!(
+                    parse_candidate(&extra).unwrap().mapping.map(|p| p.variable),
+                    eligible
+                );
+                assert!(extra.len() < ENTRY_SIZE);
+            }
+            entry.base_port = Some(5801);
+            assert!(announce_mapping(json, &entry, Some(&timing)).is_none());
+            entry.base_port = Some(5800);
+            entry.port += 1;
+            assert!(announce_mapping(json, &entry, Some(&timing)).is_none());
+        }
+        for ip in ["10.0.0.1", "100.64.1.1", "192.168.0.1"] {
+            assert!(parse_candidate(&json.replace("192.0.2.1", ip))
+                .unwrap()
+                .base_port
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn mapping_annotations_require_a_public_mapping_and_a_valid_version() {
+        let value = serde_json::json!({
+            "candidate": "candidate:1 1 udp 10 192.0.2.1 4000 typ srflx raddr 0.0.0.0 rport 4200",
+            "dd_mapping1": {"variable": true, "salt": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}
+        });
+        let json = value.to_string();
+        assert!(parse_candidate(&json).unwrap().mapping.is_some());
+        for invalid in [
+            json.replace("192.0.2.1", "10.0.0.1"),
+            json.replace("dd_mapping1", "dd_mapping2"),
+            json.replace("4000", "1024"),
+            json.replace("srflx", "host"),
+            json.replace("candidate:1", "candidate:ddnext"),
+            json.replace("4200", "80"),
+            json.replace("14,15]", "14]"),
+        ] {
+            assert!(parse_candidate(&invalid).unwrap().mapping.is_none());
+        }
     }
 
     #[test]
     fn late_lower_ports_do_not_renumber_coordinated_checks() {
-        use hbb_common::webrtc::DirectClock;
         let a = DirectClock::default();
         let b = DirectClock::default();
         let first = "192.0.2.1:61000".parse().unwrap();

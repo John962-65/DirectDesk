@@ -158,6 +158,15 @@ pub(super) enum Failure {
 }
 
 impl Failure {
+    pub fn retry_promptly(self) -> bool {
+        // The ICE deadline already elapsed when two mapped peers failed
+        // to meet. A fresh socket can recover a transient allocation.
+        matches!(
+            self,
+            Self::Unreachable | Self::Handshake | Self::Ipv4Handshake
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Setup => "ice_failed",
@@ -496,6 +505,24 @@ mod tests {
         assert_eq!(candidates.begin(), All);
         candidates.failed(Failure::Identity);
         assert_eq!(candidates.begin(), All);
+    }
+
+    #[test]
+    fn prompt_retry_requires_two_mappings_or_a_failed_transport_handshake() {
+        use Failure::*;
+        for reason in [Unreachable, Handshake, Ipv4Handshake] {
+            assert!(reason.retry_promptly());
+        }
+        for reason in [
+            Setup,
+            Signaling,
+            Identity,
+            LocalMapping,
+            PeerMapping,
+            BothMappings,
+        ] {
+            assert!(!reason.retry_promptly());
+        }
     }
 
     #[test]

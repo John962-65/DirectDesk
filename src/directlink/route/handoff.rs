@@ -440,7 +440,7 @@ impl Host {
                 };
                 self.guest = guest::Responder::default();
                 next.set_send_timeout(send_timeout);
-                self.recovery.install(original, next, true);
+                self.recovery.install(original, next, true).await;
                 log::info!("DirectDesk host switched authenticated desktop");
                 Outcome::Switched
             }
@@ -717,8 +717,8 @@ impl Client {
         }));
     }
 
-    pub(crate) fn install(&mut self, peer: &mut Stream, next: Stream) {
-        if self.recovery.install(peer, next, false) {
+    pub(crate) async fn install(&mut self, peer: &mut Stream, next: Stream) {
+        if self.recovery.install(peer, next, false).await {
             self.direct_since = Some(Instant::now());
         } else {
             self.target = None;
@@ -832,14 +832,9 @@ impl Client {
             Some(Step::GuestUnavailable(reason)) => {
                 self.candidates.failed(reason);
                 target.report(Status::IceFailed(reason));
-                if self.failures == 0
-                    && matches!(
-                        reason,
-                        guest::Failure::Handshake | guest::Failure::Ipv4Handshake
-                    )
-                {
-                    // The first handshake has already used its timeout. The
-                    // scheduler also enforces the responder's offer interval.
+                if self.failures == 0 && reason.retry_promptly() {
+                    // Keep the responder's minimum offer interval and the
+                    // normal backoff after this one early retry.
                     self.failures = 1;
                     self.schedule(target, Duration::from_millis(500));
                     return Ok(None);
