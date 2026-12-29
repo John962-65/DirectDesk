@@ -120,6 +120,9 @@ def main():
         (core / name).unlink(missing_ok=True)
     for patch in core_patches:
         git(core, "apply", "--whitespace=nowarn", str(patch))
+    pcp = core / "crates/directlink-core/src/discovery/pcp"
+    pcp.mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "src/transport/nat_pmp.rs", pcp / "nat_pmp.rs")
     # All three embedded crates share DirectDesk's resolution and unit-test targets.
     (core / "Cargo.toml").unlink(missing_ok=True)
     checkout(UPSTREAM, DESKTOP, REV)
@@ -133,9 +136,10 @@ def main():
     if config.count(old) != 1:
         raise RuntimeError("Unexpected upstream application name")
     (DESKTOP / common / name_file).write_bytes(config.replace(old, b'RwLock::new("DirectDesk".to_owned())'))
-    git(DESKTOP / common, "restore", "--source=HEAD", "--", "src/webrtc.rs")
+    git(DESKTOP / common, "restore", "--source=HEAD", "--", "src/webrtc.rs", "src/stream.rs")
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-direct-ice.patch"))
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-id-directory.patch"))
+    git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-desktop.patch"))
     # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
     desktop_patches = [ROOT / f"patches/rustdesk-1.5.4-{name}.patch"
                        for name in ("directlink", "cross-screen", "lan-screen", "native", "recovery")]

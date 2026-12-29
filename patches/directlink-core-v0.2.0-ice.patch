@@ -83,7 +83,7 @@ diff --git a/crates/directlink-core/src/discovery/igd.rs b/crates/directlink-cor
 +    None
 +}
 +
-+fn pmp_response(bytes: &[u8]) -> Option<Ipv4Addr> {
++pub(super) fn pmp_response(bytes: &[u8]) -> Option<Ipv4Addr> {
 +    let [0, 128, 0, 0, _, _, _, _, a, b, c, d] = *bytes else {
 +        return None;
 +    };

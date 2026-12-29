@@ -52,6 +52,11 @@ Run each of the following ID modes with `--relay-delay-ms 50`. The test holds ba
 * `ice-nat-sync` requires the first UDP datagrams in both directions to reach a private WAN bridge within the same 8 ms timeout. The bridge counts successful pairs. A missed pair stays blocked for the trial.
 * `ice-nat-dual` keeps a 350 ms IPv6 route open while IPv4 STUN replies arrive late. The first trial must choose the 30 ms IPv4 mappings.
 * `ice-nat-v6` reverses the preference with a 16 ms IPv6 path and slow IPv4.
+* `ice-nat-v6-backup` adds eight IPv6 privacy addresses on an unreachable preferred prefix. Public IPv4 is blocked. Verify two-way data via the surviving IPv6 prefix.
+* `ice-nat-pool` makes both gateways translate STUN irregularly. Each gateway permits only the ninth reciprocal trial socket. Verify each endpoint releases every unused trial socket.
+* `ice-nat-tcp` randomizes UDP on both gateways and allows simultaneous TCP open. `ice-nat-tcp-only` drops all forwarded UDP, including STUN, with gateway sharing enabled. Both tests check bidirectional TCP traffic, zero direct UDP traffic, video, input and restoration of the same standby desktop after a silent TCP outage.
+* `ice-nat-tcp-off` disables TCP punching on one endpoint and requires zero peer TCP attempts at both gateways during the first trial.
+* `ice-nat-pmp-lease` requires an explicit PCP version rejection. The companion `ice-nat-denied` case rejects PCP, then injects a stale version error and requires zero fallback requests. The local NAT-PMP gateway drops the first mapping request, sends an unrelated internal port, grants a 30-second lease, renews it and verifies deletion.
 * `ice-nat-multi` gives each end 32 additional container addresses. IPv4 peer traffic is blocked. The first trial must carry video and input over IPv6 within the normal candidate limit.
 * `ice-nat-blocks` gives each router a different port-preserving range and an unreachable first STUN URL on the controller. The only usable server drops a packet and sends invalid responses before the valid mapping.
 * `ice-nat-backup` lets the first STUN server respond until the only usable source block. A second responder must map the same bound socket to complete the trial.

@@ -13,7 +13,6 @@ use hbb_common::{
         task::JoinHandle,
         time::{interval, timeout, Instant, MissedTickBehavior},
     },
-    webrtc::WebRTCStream,
     ResultType, Stream,
 };
 use std::{collections::VecDeque, time::Duration};
@@ -52,22 +51,33 @@ impl Standby {
         }
     }
 
-    pub async fn install(&mut self, original: &mut Stream, next: Stream, host: bool) -> bool {
+    pub async fn install(
+        &mut self,
+        original: &mut Stream,
+        next: Stream,
+        host: bool,
+        guest: bool,
+    ) -> bool {
         let relay = std::mem::replace(original, next);
-        let Stream::WebRTC(rtc) = original else {
-            return false;
-        };
-        if !rtc.recovery
-            || !rtc.is_secured()
-            || !relay.is_secured()
-            || !matches!(relay, Stream::Tcp(_))
-        {
+        if !original.is_secured() || !relay.is_secured() || !matches!(relay, Stream::Tcp(_)) {
             return false;
         }
         let (to_network, outgoing) = mpsc::channel(8);
         let (incoming, to_desktop) = mpsc::channel(8);
-        let direct = rtc.clone();
-        rtc.attach_desktop(to_network, to_desktop);
+        let direct = match original {
+            Stream::WebRTC(rtc) if rtc.recovery => {
+                let direct = Stream::WebRTC(rtc.clone());
+                rtc.attach_desktop(to_network, to_desktop);
+                direct
+            }
+            Stream::Tcp(_) if guest => {
+                let Some(direct) = original.take_desktop_tcp(to_network, to_desktop) else {
+                    return false;
+                };
+                direct
+            }
+            _ => return false,
+        };
         let (tx, samples) = mpsc::channel(1);
         self.samples = host.then_some(tx);
         let (started, confirmed) = oneshot::channel();
@@ -95,8 +105,10 @@ impl Standby {
             return false;
         };
         self.samples = None;
-        if let Stream::WebRTC(rtc) = stream {
-            rtc.detach_desktop();
+        match stream {
+            Stream::WebRTC(rtc) => rtc.detach_desktop(),
+            Stream::Desktop(queue) => queue.detach(),
+            _ => return false,
         }
         match timeout(RESUME_LIMIT, &mut worker).await {
             Ok(Ok(Ok(relay))) => {
@@ -288,7 +300,7 @@ async fn send_control(relay: &mut Stream, kind: u8, value: u64) -> bool {
 }
 
 async fn run(
-    mut direct: WebRTCStream,
+    mut direct: Stream,
     mut relay: Stream,
     mut outgoing: mpsc::Receiver<Bytes>,
     incoming: mpsc::Sender<BytesMut>,
@@ -312,8 +324,7 @@ async fn run(
     let mut progress = direct.rx_progress();
     let mut oversized = None;
     let mut peer_return = None;
-    let mut writer = direct.clone();
-    writer.set_send_timeout(STALL.as_millis() as u64);
+    direct.set_send_timeout(STALL.as_millis() as u64);
     let mut last_write = None;
     loop {
         let send = tokio::select! {
@@ -395,7 +406,13 @@ async fn run(
                 envelope(HEARTBEAT, journal.delivered, &[])
             }
         };
-        if writer.send_bytes(send).await.is_err() {
+        // TCP send_bytes writes pre-encrypted frames. send_raw applies
+        // the freshly negotiated session keys and sequence counters.
+        let result = match &mut direct {
+            Stream::WebRTC(rtc) => rtc.send_bytes(send).await,
+            _ => direct.send_raw(send.to_vec()).await,
+        };
+        if result.is_err() {
             break;
         }
         last_write = Some(Instant::now());

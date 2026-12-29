@@ -1608,7 +1608,7 @@ index 5fb8699..df8660a 100644
 +                                        self.handler.update_direct(Some(true));
 +                                        let transport = match device {
 +                                            Some(id) => format!("DirectLink:{id}"),
-+                                            None => "WebRTC".to_owned(),
++                                            None => if peer.is_webrtc() { "WebRTC" } else { "TCP" }.to_owned(),
 +                                        };
 +                                        self.handler.set_connection_type(true, true, &transport);
 +                                    }

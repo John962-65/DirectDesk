@@ -423,7 +423,9 @@ impl Host {
             }
             Some(message::Union::DirectdeskCommit(receipt)) if original.is_secured() => {
                 let next = match self.commit(receipt).await {
-                    Some((stream, binding)) if binding.allowed().await => Some(stream),
+                    Some((stream, binding)) if binding.allowed().await => {
+                        Some((stream, matches!(binding, Binding::Guest(_))))
+                    }
                     _ => None,
                 };
                 let mut marker = Message::new();
@@ -435,12 +437,12 @@ impl Host {
                 if original.send(&marker).await.is_err() {
                     return Outcome::Declined;
                 }
-                let Some(mut next) = next else {
+                let Some((mut next, guest)) = next else {
                     return Outcome::Declined;
                 };
                 self.guest = guest::Responder::default();
                 next.set_send_timeout(send_timeout);
-                self.recovery.install(original, next, true).await;
+                self.recovery.install(original, next, true, guest).await;
                 log::info!("DirectDesk host switched authenticated desktop");
                 Outcome::Switched
             }
@@ -718,7 +720,11 @@ impl Client {
     }
 
     pub(crate) async fn install(&mut self, peer: &mut Stream, next: Stream) {
-        if self.recovery.install(peer, next, false).await {
+        if self
+            .recovery
+            .install(peer, next, false, self.guest_trial)
+            .await
+        {
             self.direct_since = Some(Instant::now());
         } else {
             self.target = None;

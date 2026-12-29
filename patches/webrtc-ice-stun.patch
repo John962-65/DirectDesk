@@ -28,7 +28,7 @@ index 899908ad..c9b55711 100644
  use util::vnet::net::*;
  use util::Conn;
  use waitgroup::WaitGroup;
-@@ -20,6 +22,191 @@ use crate::util::*;
+@@ -20,6 +22,209 @@ use crate::util::*;
  
  const STUN_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
  
@@ -45,12 +45,15 @@ index 899908ad..c9b55711 100644
 +// A UDP connect asks the OS for its outbound address without sending a
 +// packet. Reuse the trial's optional device binding and a documentation
 +// destination. Only promote addresses that already passed ICE filtering.
-+async fn direct_ipv4_source(net: &Net) -> Option<std::net::IpAddr> {
-+    let conn = net
-+        .bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
-+        .await
-+        .ok()?;
-+    conn.connect(SocketAddr::from(([192, 0, 2, 1], 9)))
++async fn direct_source(net: &Net, ipv6: bool) -> Option<std::net::IpAddr> {
++    let (any, destination) = if ipv6 {
++        (SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
++         SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 9)))
++    } else {
++        (SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), SocketAddr::from(([192, 0, 2, 1], 9)))
++    };
++    let conn = net.bind(any).await.ok()?;
++    conn.connect(destination)
 +        .await
 +        .ok()?;
 +    Some(conn.local_addr().ok()?.ip())
@@ -130,6 +133,21 @@ index 899908ad..c9b55711 100644
 +                        .is_some_and(|(a, b)| a != b);
 +                    (!changed, addr.ip() == first.ip(), *addr == first)
 +                });
++                // Avoid spending every second-pass block on the same
++                // alternate carrier if a third public egress was verified.
++                if let Some(previous) = previous {
++                    let mut distinct = Vec::new();
++                    for (index, target) in targets.iter().enumerate() {
++                        if let Some(&ip) = self.observed.get(target) {
++                            if ip != *previous && !distinct.iter().any(|&(_, seen)| seen == ip) {
++                                distinct.push((index, ip));
++                            }
++                        }
++                    }
++                    if distinct.len() > 1 {
++                        targets.swap(0, distinct[block % distinct.len()].0);
++                    }
++                }
 +            }
 +        }
 +        targets
@@ -220,39 +238,30 @@ index 899908ad..c9b55711 100644
  pub(crate) struct GatherCandidatesInternalParams {
      pub(crate) udp_network: UDPNetwork,
      pub(crate) candidate_types: Vec<CandidateType>,
-@@ -240,6 +427,31 @@ impl Agent {
+@@ -240,6 +445,22 @@ impl Agent {
              include_loopback,
          )
          .await;
-+        // Protect the gateway socket and up to two global IPv6 addresses
-+        // from crowded container bridges. Keep the original privacy filter.
++        // Keep the primary v4 route and prefer distinct public v6 prefixes
++        // when many virtual or privacy addresses would fill the host budget.
 +        let mut ips: Vec<_> = ips.into_iter().collect();
-+        if matches!(net.as_ref(), Net::DirectIfs(_, _, Some(_))) {
-+            let mut promoted = 0;
-+            if ips.iter().filter(|ip| ip.is_ipv4()).nth(1).is_some() {
-+                if let Some(source) = direct_ipv4_source(&net).await {
-+                    if let Some(index) = ips.iter().position(|ip| *ip == source) {
-+                        ips.swap(0, index);
-+                        promoted = 1;
-+                    }
-+                }
-+            }
-+            let first_v6 = promoted;
-+            for index in first_v6..ips.len() {
-+                if matches!(ips[index], std::net::IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000)
-+                {
-+                    ips.swap(index, promoted);
-+                    promoted += 1;
-+                    if promoted == first_v6 + 2 {
-+                        break;
-+                    }
-+                }
-+            }
++        if let Net::DirectIfs(_, _, Some(clock)) = net.as_ref() {
++            let v4 = if ips.iter().filter(|a| a.is_ipv4()).nth(1).is_some() {
++                direct_source(&net, false).await
++            } else {
++                ips.iter().copied().find(|a| a.is_ipv4())
++            };
++            let v6 = if ips.iter().filter(|a| a.is_ipv6()).nth(1).is_some() {
++                direct_source(&net, true).await
++            } else {
++                None
++            };
++            clock.order_interfaces(&mut ips, v4, v6);
 +        }
          for ip in ips {
              let mut mapped_ip = ip;
  
-@@ -616,7 +828,24 @@ impl Agent {
+@@ -616,7 +837,24 @@ impl Agent {
                  continue;
              }
  
@@ -278,7 +287,7 @@ index 899908ad..c9b55711 100644
                  let network = network_type.to_string();
                  let is_ipv4 = network_type.is_ipv4();
                  let url = url.clone();
-@@ -627,45 +856,97 @@ impl Agent {
+@@ -627,45 +865,97 @@ impl Agent {
                  tokio::spawn(async move {
                      let _d = w;
  
@@ -408,7 +417,7 @@ index 899908ad..c9b55711 100644
                          match get_xormapped_addr(&conn, server_addr, STUN_GATHER_TIMEOUT).await {
                              Ok(xoraddr) => xoraddr,
                              Err(err) => {
-@@ -678,7 +959,11 @@ impl Agent {
+@@ -678,7 +968,11 @@ impl Agent {
                                  );
                                  return Ok(());
                              }
@@ -421,7 +430,7 @@ index 899908ad..c9b55711 100644
  
                      let (ip, port) = (xoraddr.ip, xoraddr.port);
  
-@@ -726,6 +1011,44 @@ impl Agent {
+@@ -726,6 +1020,44 @@ impl Agent {
                                  agent_internal2.get_name(),
                                  err
                              );
@@ -590,7 +599,7 @@ index 6532f7f7..d8d50097 100644
  
              self.update_connection_state(ConnectionState::Connected)
                  .await;
-@@ -360,7 +410,181 @@ impl AgentInternal {
+@@ -360,7 +410,183 @@ impl AgentInternal {
          }
      }
  
@@ -705,7 +714,9 @@ index 6532f7f7..d8d50097 100644
 +                })
 +            };
 +            let matched = |p: &CandidatePair| self.direct_clock.as_ref().is_some_and(|clock| {
-+                clock.rendezvous.matched(p.local.addr(), p.remote.addr())
++                p.local.related_address().is_some_and(|base| {
++                    clock.rendezvous.matched(p.local.addr(), base.port, p.remote.addr())
++                })
 +            });
 +            let scheduled = slot.and_then(|index| self.scheduled_pair(&eligible, index));
 +            let Some(pair) = eligible
@@ -772,7 +783,7 @@ index 6532f7f7..d8d50097 100644
          log::trace!("[{}]: pinging all candidates", self.get_name(),);
  
          let mut pairs: Vec<(
-@@ -512,7 +736,7 @@ impl AgentInternal {
+@@ -512,7 +738,7 @@ impl AgentInternal {
          }
      }
  
@@ -781,7 +792,7 @@ index 6532f7f7..d8d50097 100644
          let _ = self.force_candidate_contact_tx.try_send(true);
      }
  
-@@ -566,6 +790,12 @@ impl AgentInternal {
+@@ -566,6 +792,12 @@ impl AgentInternal {
          let network_type = c.network_type();
          {
              let mut local_candidates = self.local_candidates.lock().await;
@@ -794,7 +805,7 @@ index 6532f7f7..d8d50097 100644
              if let Some(cands) = local_candidates.get(&network_type) {
                  for cand in cands {
                      if cand.equal(&**c) {
-@@ -619,6 +849,9 @@ impl AgentInternal {
+@@ -619,6 +851,9 @@ impl AgentInternal {
                  return Err(Error::ErrClosed);
              }
              done_tx.take();
@@ -804,7 +815,7 @@ index 6532f7f7..d8d50097 100644
          };
          self.delete_all_candidates().await;
          {
-@@ -653,6 +886,9 @@ impl AgentInternal {
+@@ -653,6 +888,9 @@ impl AgentInternal {
      ///
      /// This is used for restarts, failures and on close.
      pub(crate) async fn delete_all_candidates(&self) {
@@ -814,7 +825,7 @@ index 6532f7f7..d8d50097 100644
          {
              let mut local_candidates = self.local_candidates.lock().await;
              for cs in local_candidates.values_mut() {
-@@ -922,7 +1158,7 @@ impl AgentInternal {
+@@ -922,7 +1160,7 @@ impl AgentInternal {
              }
  
              if remote_candidate.is_none() {
@@ -833,7 +844,7 @@ index 72ba1c5f..da54bd2c 100644
  
 +    // Only DirectDesk's authenticated desktop creates a DirectIfs agent.
 +    // Prefer a verified low RTT pair before committing to one nomination.
-+    // The original priority breaks ties within a small jitter band.
++    // Within a small jitter band, prefer IPv6, then the original ICE priority.
 +    async fn nomination_candidate(&self) -> Option<Arc<CandidatePair>> {
 +        if self.direct_stop.is_none() {
 +            let pair = self.agent_conn.get_best_valid_candidate_pair().await?;
@@ -846,7 +857,7 @@ index 72ba1c5f..da54bd2c 100644
 +            .filter(|p| p.state.load(Ordering::Acquire) == CandidatePairState::Succeeded as u8)
 +            .min_by_key(|p| {
 +                let rtt = p.direct_rtt_us.load(Ordering::Relaxed);
-+                (rtt / 5000, std::cmp::Reverse(p.priority()))
++                (rtt / 5000, !p.direct_v6, std::cmp::Reverse(p.priority()))
 +            })?;
 +        let rtt = best.direct_rtt_us.load(Ordering::Relaxed);
 +        // A fast LAN or WAN is ready now. For a slow host path allow

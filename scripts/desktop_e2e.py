@@ -31,10 +31,10 @@ CARRIER_MODES = ("ice-nat-carrier", "ice-nat-cgnat")
 EGRESS_MODES = ("ice-nat-egress", "ice-nat-egress-missing", *CARRIER_MODES)
 BLOCK_MODES = (*EGRESS_MODES, "ice-nat-split", "ice-nat-blocks", "ice-nat-backup", "ice-nat-cold")
 HOST_LEASES = ("ice-nat-host-lease", "ice-nat-hotspot")
-LEASE_MODES = ("ice-nat-lease", "ice-nat-pcp", "ice-nat-revoke", "ice-nat-owner", *HOST_LEASES)
-BLOCKED_LEASE_MODES = ("ice-nat-random", "ice-nat-lease-off", "ice-nat-occupied", "ice-nat-stale", "ice-nat-unreachable")
-PRESET_MAPPING = {"ice-nat-lease", "ice-nat-pcp", "ice-nat-owner",
-                  "ice-nat-occupied", "ice-nat-stale", "ice-nat-unreachable"}
+LEASE_MODES = ("ice-nat-lease", "ice-nat-pcp", "ice-nat-pmp-lease", "ice-nat-revoke", "ice-nat-owner", *HOST_LEASES)
+BLOCKED_LEASE_MODES = ("ice-nat-random", "ice-nat-lease-off", "ice-nat-occupied", "ice-nat-stale", "ice-nat-denied", "ice-nat-unreachable")
+PRESET_MAPPING = {"ice-nat-lease", "ice-nat-pcp", "ice-nat-pmp-lease", "ice-nat-owner",
+                  "ice-nat-occupied", "ice-nat-stale", "ice-nat-denied", "ice-nat-unreachable"}
 ROUTER_MODES = ("ice-nat-uplink", "ice-nat-pmp")
 HANDSHAKE_MODES = {"ice-nat-dtls": "v6", "ice-nat-dtls4": "v4"}
 LOSS_MODES = {"ice-nat-loss": (19, "3"), "ice-nat-burst": (31, "3-4")}
@@ -42,11 +42,13 @@ LIVE_NAT_MODES = (*LOSS_MODES, "ice-nat-recovery", "ice-nat-quality", "ice-nat-n
 STRIDE_MODES = ("ice-nat-stride", "ice-nat-wide", "ice-nat-shift", "ice-nat-skip")
 ALIAS_MODES = {"ice-nat-alias": "client", "ice-nat-host-alias": "host", "ice-nat-two": "client",
                "ice-nat-two-only": "host"}
-PROFILE_MODES = (*STRIDE_MODES, *ALIAS_MODES)
-RACING_NAT_MODES = (*LIVE_NAT_MODES, *PROFILE_MODES, "ice-nat-multi", "ice-nat-sync",
+TCP_MODES = ("ice-nat-tcp", "ice-nat-tcp-only")
+PROFILE_MODES = (*STRIDE_MODES, *ALIAS_MODES, *TCP_MODES, "ice-nat-pool")
+MULTI_V6_MODES = ("ice-nat-multi", "ice-nat-v6-backup")
+RACING_NAT_MODES = (*LIVE_NAT_MODES, *PROFILE_MODES, *MULTI_V6_MODES, "ice-nat-sync",
                     "ice-nat-dual", "ice-nat-v6", *HANDSHAKE_MODES, *BLOCK_MODES, *CAMPUS_MODES,
                     *ROUTER_MODES, *LEASE_MODES)
-NAT_MODES = ("ice-nat", "ice-nat-tun", "ice-nat-alt", "ice-nat-campus-off", "ice-nat-uplink-off", *BLOCKED_LEASE_MODES, *RACING_NAT_MODES)
+NAT_MODES = ("ice-nat", "ice-nat-tun", "ice-nat-tcp-off", "ice-nat-alt", "ice-nat-campus-off", "ice-nat-uplink-off", *BLOCKED_LEASE_MODES, *RACING_NAT_MODES)
 ICE_MODES = ("ice", *NAT_MODES, "ice-blocked", "ice-forced")
 
 
@@ -706,7 +708,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             import nat_lab
             nat_lab.desktop_network(stack, client_tun=id_mode in ("ice-nat-tun", "ice-nat-pmp"),
                                     backup=id_mode in ("ice-nat-backup", *EGRESS_MODES),
-                                    profile=id_mode in PROFILE_MODES)
+                                    profile=id_mode in PROFILE_MODES, tcp=id_mode in (*TCP_MODES, "ice-nat-tcp-off"))
             if id_mode in ("ice-nat-cgnat", "ice-nat-random"):
                 for side in nat_lab.GATEWAYS:
                     nat_lab.access_nat(side, randomize=id_mode == "ice-nat-random")
@@ -721,6 +723,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 elif id_mode == "ice-nat-host-lease":
                     nat_lab.crowded_interfaces()
                 routers = {"ice-nat-random": None, "ice-nat-occupied": "occupied", "ice-nat-pcp": "pcp",
+                           "ice-nat-pmp-lease": "pmp-lease", "ice-nat-denied": "denied",
                            "ice-nat-stale": "stale", "ice-nat-owner": "owner"}
                 nat_lab.symmetric_paths(stack, background,
                                         name="host" if id_mode in HOST_LEASES else "client",
@@ -730,10 +733,28 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             elif id_mode == "ice-nat-uplink-off":
                 nat_lab.no_stun_paths(stack, background, both=False, client_only=True)
                 nat_lab.allow_peer_traffic()
+            elif id_mode == "ice-nat-tcp-off":
+                nat_lab.simultaneous_tcp()
+                nat_lab.allow_peer_traffic()
+                for side, other in (("client", "host"), ("host", "client")):
+                    # Keep the STUN servers reachable. Count outgoing SYNs too.
+                    prefix = ["ip", "netns", "exec", "gw-" + side, "nft", "insert", "rule",
+                              "ip", "fixture", "direct", "ip", "daddr", nat_lab.GATEWAYS[other]]
+                    run([*prefix, "ip", "protocol", "udp", "drop"])
+                    run([*prefix, "ip", "protocol", "tcp", "counter"])
             elif id_mode in RACING_NAT_MODES:
                 if id_mode in LIVE_NAT_MODES:
                     # Only ordinary IPv4 paths are available on this link.
                     pass
+                elif id_mode in TCP_MODES:
+                    nat_lab.simultaneous_tcp()
+                    if id_mode == "ice-nat-tcp-only":
+                        nat_lab.no_stun_paths(stack, background, both=True)
+                        for side in nat_lab.GATEWAYS:
+                            run(["ip", "netns", "exec", "gw-" + side, "nft", "insert", "rule",
+                                 "ip", "fixture", "forward", "ip", "protocol", "udp", "drop"])
+                elif id_mode == "ice-nat-pool":
+                    nat_lab.dual_pool_gateways()
                 elif id_mode in STRIDE_MODES:
                     nat_lab.stride_gateways(id_mode)
                 elif id_mode in ALIAS_MODES:
@@ -757,10 +778,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 elif id_mode in ROUTER_MODES:
                     nat_lab.no_stun_paths(stack, background, both=id_mode == "ice-nat-pmp")
                 else:
-                    nat_lab.competing_desktop_paths(ipv6=True, fast_ipv6=id_mode in ("ice-nat-v6", "ice-nat-multi"),
+                    nat_lab.competing_desktop_paths(ipv6=True, fast_ipv6=id_mode in ("ice-nat-v6", *MULTI_V6_MODES),
                                                     stun_only=HANDSHAKE_MODES.get(id_mode))
-                if id_mode == "ice-nat-multi":
+                if id_mode in MULTI_V6_MODES:
                     nat_lab.crowded_interfaces()
+                    if id_mode == "ice-nat-v6-backup":
+                        nat_lab.competing_ipv6_prefixes()
                 elif id_mode != "ice-nat-dtls4":
                     nat_lab.allow_peer_traffic()
         client_ns = ["ip", "netns", "exec", "client"] if nat else []
@@ -909,7 +932,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             if ice:
                 (client_config / "directdesk/DirectDesk_local.toml").write_text(
                     '[options]\nenable-webrtc = "Y"\n'
-                    + ('allow-directdesk-id-uplink = "Y"\n' if id_mode in ("ice-nat-tun", "ice-nat-pmp") else '')
+                    + ('allow-directdesk-id-uplink = "Y"\n' if id_mode in ("ice-nat-tun", "ice-nat-pmp", "ice-nat-tcp-only") else '')
+                    + ('enable-tcp-punch = "N"\n' if id_mode == "ice-nat-tcp-off" else '')
                     + ('enable-directdesk-id-campus = "N"\n' if id_mode == "ice-nat-campus-off" else '')
                     + ('allow-directdesk-id-mapping = "Y"\n'
                        if id_mode in PRESET_MAPPING else '')
@@ -1168,12 +1192,19 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                         screen.wait("both mapped but unreachable", lambda: screen.find("已有映射，直连未通"), timeout=30)
                     assert relay_active() and windows() == [win]
                     assert nat_lab.peer_udp_packets() == [0, 0]
+                    if id_mode == "ice-nat-tcp-off":
+                        assert nat_lab.peer_packets(tcp=True, outbound=True) == [0, 0]
+                        check_pointer()
+                        assert relay_active()
+                        host.exit()
+                        print("PASS disabled TCP trial left the desktop on the signed relay", flush=True)
+                        return
                     if id_mode in BLOCKED_LEASE_MODES:
                         events = Path("/tmp/session/lease.events")
                         if id_mode == "ice-nat-occupied":
                             assert events.read_text().splitlines() == ["occupied"] * 3
-                        elif id_mode == "ice-nat-stale":
-                            assert events.read_text().splitlines() == ["stale", "cleanup"]
+                        elif id_mode in ("ice-nat-stale", "ice-nat-denied"):
+                            assert events.read_text().splitlines() == [id_mode.split("-")[-1], "cleanup"]
                         elif id_mode == "ice-nat-unreachable":
                             wait("failed trial releases its lease",
                                  lambda: events.read_text().splitlines() == ["add", "delete"], timeout=4)
@@ -1208,7 +1239,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                             return True
                         run(["xsetroot", "-display", remote_display, "-solid", "#cc269c"])
                         return False
-                    screen.wait("unpaired live WebRTC switch", switched, timeout=32)
+                    protocol = "TCP" if id_mode in TCP_MODES else "WebRTC"
+                    screen.wait(f"unpaired live {protocol} switch", switched, timeout=32)
                     if id_mode == "ice-nat-early-cut":
                         # Drop both directions without sending a TCP reset or EOF.
                         for side in ("client", "host"):
@@ -1216,28 +1248,29 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                                  "inet", "lab", "input", "iifname", "id0", "drop"])
                         check_keyboard(screen, win, remote_display)
                     screen.see("直连")
-                    print(f"PASS unpaired ID switched from relay to WebRTC in {time.monotonic() - started:.2f}s", flush=True)
+                    print(f"PASS unpaired ID switched from relay to {protocol} in {time.monotonic() - started:.2f}s", flush=True)
                 else:
                     screen.see("中继")
                     time.sleep(5)
                     assert relay_active() and not screen.find("正在尝试 ID 直连")
                 if nat:
-                    over_v6 = id_mode in ("ice-nat-v6", "ice-nat-dtls4", "ice-nat-multi")
+                    over_v6 = id_mode in ("ice-nat-v6", "ice-nat-dtls4", *MULTI_V6_MODES)
                     def packets():
+                        if id_mode in TCP_MODES:
+                            return nat_lab.peer_packets(tcp=True)
                         return nat_lab.peer_udp_packets(ipv6=over_v6,
                                                         campus=id_mode in CAMPUS_MODES)
-                    if id_mode in ALIAS_MODES:
-                        side = "gw-" + ALIAS_MODES[id_mode]
+                    def check_retained_aliases(node, minimum, limit):
+                        side = "gw-" + node
                         rules = json.loads(run(["ip", "netns", "exec", side, "nft", "-j",
                                                 "list", "set", "ip", "fixture", "offered"]))
                         ports, = [item["set"].get("elem", []) for item in rules["nftables"] if "set" in item]
-                        expected_limit = 128 if id_mode == "ice-nat-host-alias" else 448
-                        assert 1 <= len(ports) <= expected_limit, "unexpected number of reciprocal aliases"
-                        assert all(isinstance(port, int) and 32768 <= port < 65535 for port in ports)
+                        assert minimum <= len(ports) <= limit, "unexpected number of reciprocal aliases"
+                        assert all(isinstance(port, int) and (2048 if id_mode == "ice-nat-pool" else 32768) <= port <= 65535 for port in ports)
                         # Only sockets in this fixture's private network namespace.
                         # On nomination, exactly the winning alias should survive.
                         def retained_aliases():
-                            output = run(["ip", "netns", "exec", ALIAS_MODES[id_mode],
+                            output = run(["ip", "netns", "exec", node,
                                           "ss", "-Huan4"])
                             active = {int(row.split()[3].rsplit(b":", 1)[1])
                                       for row in output.splitlines()}
@@ -1245,6 +1278,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
 
                         screen.wait("unused UDP aliases closed", lambda: retained_aliases() == 1, timeout=3)
                         print("PASS bounded UDP aliases and release of all except the active socket", flush=True)
+                    if id_mode in ALIAS_MODES:
+                        check_retained_aliases(ALIAS_MODES[id_mode], 1, 128 if id_mode == "ice-nat-host-alias" else 448)
+                    if id_mode == "ice-nat-pool":
+                        for node in nat_lab.GATEWAYS:
+                            check_retained_aliases(node, 9, 959)
                     if id_mode == "ice-nat-sync":
                         assert nat_lab.simultaneous_pairs() > 0, "direct traffic missed the first-packet gate"
                         print("PASS opposing first UDP checks crossed within the NAT window", flush=True)
@@ -1258,9 +1296,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 check_pointer("direct" if nat and relay_delay_ms else None)
                 if nat:
                     assert all(a > b for a, b in zip(packets(), before))
-                    if id_mode in CAMPUS_MODES or id_mode == "ice-nat-multi":
+                    if id_mode in CAMPUS_MODES or id_mode in MULTI_V6_MODES:
                         assert nat_lab.peer_udp_packets() == [0, 0], "unexpected public IPv4 route"
                     path = "IPv6" if over_v6 else "both NAT gateways"
+                    if id_mode in TCP_MODES:
+                        assert nat_lab.peer_udp_packets() == [0, 0], "unexpected UDP direct path"
+                        path = "simultaneous TCP"
                     print(f"PASS post-switch traffic over {path} in both directions", flush=True)
                 assert not screen.find("在这台设备上记住密码", exact=True)
                 assert windows() == [win] and not (root / "client.pid").exists()
@@ -1283,6 +1324,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     check_keyboard(screen, win, remote_display)
                     assert screen.find("直连", exact=True)
                     print("PASS desktop remained direct after losing standby", flush=True)
+                if id_mode in TCP_MODES:
+                    for side in ("client", "host"):
+                        run(["ip", "netns", "exec", "gw-" + side, "nft", "insert", "rule",
+                             "ip", "fixture", "direct", "ip", "protocol", "tcp", "drop"])
+                    screen.wait("recover after direct TCP loss", lambda: screen.find("中继", exact=True), timeout=8)
+                    check_pointer("TCP recovery")
+                    assert windows() == [win] and relay_active()
+                    print("PASS simultaneous TCP loss restored the authenticated relay", flush=True)
                 if id_mode == "ice-nat-quality":
                     # Keep UDP working but slower than the 100 ms test relay.
                     def delay_path(enabled):
@@ -1377,12 +1426,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             if id_mode in LEASE_MODES:
                 events = Path("/tmp/session/lease.events")
                 expected = ["add"]
-                if id_mode == "ice-nat-pcp":
+                if id_mode in ("ice-nat-pcp", "ice-nat-pmp-lease"):
                     expected = ["lost", "add", "renew"]
-                    wait("short PCP lease renewed", lambda: events.read_text().splitlines() == expected, timeout=20)
+                    if id_mode == "ice-nat-pmp-lease":
+                        expected.insert(0, "unsupported")
+                    wait("short UDP lease renewed", lambda: events.read_text().splitlines() == expected, timeout=20)
                     check_pointer()
                     assert relay_active() and screen.find("直连", exact=True)
-                    print("PASS active PCP mapping renewed with the original nonce", flush=True)
+                    print("PASS gateway lease renewed on the authenticated route", flush=True)
                 assert events.read_text().splitlines() == expected
                 if id_mode == "ice-nat-revoke":
                     screen.click("首页", exact=True)

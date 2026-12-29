@@ -187,7 +187,7 @@ def allow_peer_traffic():
                        check=True)
 
 
-def desktop_network(stack, client_tun, *, backup=False, profile=False):
+def desktop_network(stack, client_tun, *, backup=False, profile=False, tcp=False):
     setup_network(stack, client_tun=client_tun, backup=backup, profile=profile)
     # Separate TCP-only wire for the signed directory and relay. Neither
     # ICE nor a host candidate may short-circuit the two NATs on this link.
@@ -204,10 +204,29 @@ def desktop_network(stack, client_tun, *, backup=False, profile=False):
     }
 }
 """)
+        if not tcp:
+            # UDP-only regressions must not pass via a new TCP connection.
+            subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "insert", "rule",
+                            "ip", "fixture", "forward", "ip", "daddr", GATEWAYS[other],
+                            "meta", "l4proto", "tcp", "drop"], check=True)
         # Count only incoming UDP that has traversed the other gateway.
         subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "insert", "rule", "ip",
                         "fixture", "forward", "iifname", "wan0", "ip", "saddr", GATEWAYS[other],
                         "ip", "protocol", "udp", "ct", "state", "established", "counter"], check=True)
+
+
+def simultaneous_tcp():
+    """Strict random UDP on both gateways, TCP preserves outbound ports."""
+    for name, other in (("host", "client"), ("client", "host")):
+        cmd = ["ip", "netns", "exec", "gw-" + name]
+        # Delay both initial SYNs so they cross in flight, never opening
+        # an unsolicited listener. No direct TCP path on the ID network.
+        subprocess.run(cmd + ["tc", "qdisc", "add", "dev", "wan0", "root", "netem", "delay", "25ms"],
+                       check=True)
+        subprocess.run(cmd + ["nft", "-f", "-"], check=True, text=True, input=f"""
+insert rule ip fixture translate oifname "wan0" ip protocol udp snat to {GATEWAYS[name]}:2048-65534 fully-random
+insert rule ip fixture forward iifname "wan0" ip saddr {GATEWAYS[other]} ip protocol tcp ct state established counter
+""")
 
 
 def stride_gateways(mode):
@@ -253,6 +272,31 @@ def reciprocal_gateways(variable):
                      f'udp sport 2048-15872 snat to {wan}:{base}')
     subprocess.run(["ip", "netns", "exec", "gw-" + variable, "nft", "-f", "-"],
                    check=True, text=True, input="\n".join(rules) + "\n")
+
+
+def dual_pool_gateways():
+    """Keep one deterministic match in each irregular pool for CI.
+
+    Ordinary ICE, predictions and single-sided aliases cannot pass. The
+    ninth outbound trial socket on each side reuses its STUN mapping.
+    """
+    for name, other in (("host", "client"), ("client", "host")):
+        wan, peer = GATEWAYS[name], GATEWAYS[other]
+        rules = [
+            "add set ip fixture offered { type inet_service; flags dynamic; size 1024; }",
+            "add set ip fixture winner { type inet_service; flags dynamic; size 1; }",
+            f'insert rule ip fixture forward iifname "lan0" ip daddr {peer} udp sport != @winner drop',
+            f'insert rule ip fixture forward iifname "lan0" ip daddr {peer} udp dport 22000 '
+            'udp length 28 @th,64,32 0x00110000 @th,96,32 0x2112a442 '
+            'add @offered { udp sport } numgen inc mod 1024 8 add @winner { udp sport }',
+            f'insert rule ip fixture translate oifname "wan0" ip daddr {peer} '
+            f'udp sport @winner snat to {wan}:22000',
+        ]
+        for address, port in zip((WAN, OTHER, LOSSY_STUN), (22000, 22031, 22014)):
+            rules.append(f'insert rule ip fixture translate oifname "wan0" ip daddr {address} '
+                         f'udp sport 2048-15872 snat to {wan}:{port}')
+        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"],
+                       check=True, text=True, input="\n".join(rules) + "\n")
 
 
 def narrow_window():
@@ -328,6 +372,21 @@ def competing_desktop_paths(*, ipv6=False, fast_ipv6=False, stun_only=None):
         for ns, dev, delay in ((name, "path0", host_delay), ("gw-" + name, "wan0", nat_delay)):
             subprocess.run(["ip", "netns", "exec", ns, "tc", "qdisc", "add",
                             "dev", dev, "root", "netem", "delay", delay], check=True)
+
+
+def competing_ipv6_prefixes():
+    """The default IPv6 source and its privacy addresses have no peer route."""
+    for name, suffix in (("host", 1), ("client", 2)):
+        ip = ["ip", "-n", name, "-6"]
+        for seq in range(8):
+            subprocess.run(ip + ["addr", "add", f"2001:db8:2::{seq + 1}:{suffix}/64",
+                                 "dev", "path0", "nodad"], check=True)
+        subprocess.run(ip + ["route", "add", "default", "dev", "path0",
+                             "src", f"2001:db8:2::1:{suffix}"], check=True)
+        for field in ("saddr", "daddr"):
+            subprocess.run(["ip", "netns", "exec", name, "nft", "insert", "rule",
+                            "inet", "lab", "input", "iifname", "path0", "ip6", field,
+                            "2001:db8:2::/64", "drop"], check=True)
 
 
 def crowded_interfaces():
@@ -443,7 +502,44 @@ flush chain ip fixture mapped
         self.active = None
         self.event("delete")
 
+    def pmp(self, server, request, addr):
+        assert addr[0] == self.owner
+        if request == bytes(2):
+            server.sendto(struct.pack("!BBHI4s", 0, 128, 0, 1234, socket.inet_aton(self.wan)), addr)
+            return
+        if request[:2] == bytes([2, 1]):
+            assert len(request) == 60 and request[4:8] == struct.pack("!I", 180)
+            self.event("unsupported")
+            server.sendto(struct.pack("!BBHI", 0, 0, 1, 1234), addr)
+            return
+        version, op, reserved, internal, suggested, seconds = struct.unpack("!BBHHHI", request)
+        assert (version, op, reserved) == (0, 1, 0) and internal >= 2048
+        external = 55621
+        mapping = external, internal, addr
+        if seconds == 0:
+            assert suggested == 0 and self.active == mapping
+            self.remove()
+            return
+        assert seconds == 180
+        if self.lost_request is None:
+            self.lost_request = (request, addr)
+            self.event("lost")
+            return
+        if self.active:
+            assert suggested == external
+            self.event("renew")
+        else:
+            assert suggested == 0 and self.lost_request == (request, addr)
+            self.event("add")
+        self.install(mapping)
+        for port in (internal ^ 1, internal):
+            server.sendto(struct.pack("!BBHIHHI", 0, 129, 0, 1234, port, external, 30), addr)
+
     def pcp(self, server, request, addr):
+        if self.kind == "denied" and self.lost_request:
+            if request[:2] == bytes([0, 1]) or request == bytes(2):
+                self.event("unwanted-fallback")
+                return
         # The CPE reports a private WAN via address-only NAT-PMP. Its PCP
         # proxy can grant a mapping on the upstream public NAT.
         if request == bytes(2):
@@ -458,13 +554,19 @@ flush chain ip fixture mapped
         external = 55620
         mapping = external, internal, nonce
         if seconds == 0:
-            if self.kind == "stale":
+            if self.kind in ("stale", "denied"):
                 self.event("cleanup")
             else:
                 assert self.active == mapping
                 self.remove()
             return
         assert seconds == 180 and internal >= 2048
+        if self.kind == "denied":
+            self.event("denied")
+            self.lost_request = (request, addr)
+            server.sendto(struct.pack("!BBHII", 2, 129, 2, 0, 1234) + bytes(12) + request[24:], addr)
+            server.sendto(struct.pack("!BBHI", 0, 0, 1, 1234), addr)
+            return
         if self.kind == "pcp" and self.lost_request is None:
             self.lost_request = (request, addr)
             self.event("lost")
@@ -535,12 +637,13 @@ def mock_router(lan, wan, kind="igd"):
             or str(os.stat("/proc/self/ns/net").st_ino) == os.environ["DIRECTDESK_LAB_PARENT_NET"]
             or {name for _, name in socket.if_nameindex()} != {"lo", "lan0", "wan0"}):
         raise RuntimeError("isolated router required")
-    if kind in ("pcp", "stale"):
+    if kind in ("pcp", "stale", "pmp-lease", "denied"):
         lease = GatewayLease(lan, wan, kind)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
             server.bind((lan, 5351))
             while True:
-                lease.pcp(server, *server.recvfrom(1024))
+                handler = lease.pmp if kind == "pmp-lease" else lease.pcp
+                handler(server, *server.recvfrom(1024))
     if kind == "pmp":
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
             server.bind((lan, 5351))
@@ -712,17 +815,22 @@ insert rule ip fixture translate oifname "wan0" ip daddr {{ {WAN}, {OTHER} }} ud
 """)
 
 
-def peer_udp_packets(*, ipv6=False, campus=False):
+def peer_packets(*, ipv6=False, campus=False, tcp=False, outbound=False):
     counts = []
     for name in GATEWAYS:
-        ns, chain = (name, ["inet", "lab", "input"]) if ipv6 else ("gw-" + name, ["ip", "fixture", "forward"])
+        chain_name = "direct" if outbound else "forward"
+        ns, chain = (name, ["inet", "lab", "input"]) if ipv6 else ("gw-" + name, ["ip", "fixture", chain_name])
         raw = subprocess.check_output(["ip", "netns", "exec", ns, "nft", "-j", "list", "chain", *chain])
         rules = [item["rule"] for item in json.loads(raw)["nftables"] if "rule" in item]
         count, = [expr["counter"]["packets"] for rule in rules
-                  if ("10.77." in json.dumps(rule)) == campus
+                  if ("10.77." in json.dumps(rule)) == campus and ('"tcp"' in json.dumps(rule)) == tcp
                   for expr in rule["expr"] if "counter" in expr]
         counts.append(count)
     return counts
+
+
+def peer_udp_packets(*, ipv6=False, campus=False):
+    return peer_packets(ipv6=ipv6, campus=campus)
 
 
 def punched(node, other, bins):

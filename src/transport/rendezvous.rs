@@ -34,24 +34,24 @@ static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 #[derive(Default)]
 pub struct Rendezvous {
     // Exactly one advertised, profiled server-reflexive address per side.
-    peer: OnceLock<(SocketAddr, bool, Salt)>,
+    peer: OnceLock<(SocketAddr, bool, Salt, bool)>,
     peer_ready: Notify,
     bound: OnceLock<[u8; MASK]>,
     bound_ready: Notify,
     accepted: OnceLock<[u8; MASK]>,
     accepted_ready: Notify,
-    winner: OnceLock<(SocketAddr, SocketAddr)>,
+    winner: OnceLock<(SocketAddr, u16, SocketAddr)>,
 }
 
 impl Rendezvous {
-    pub fn offer(&self, addr: SocketAddr, variable: bool, salt: Salt) {
-        if self.peer.set((addr, variable, salt)).is_ok() {
+    pub fn offer(&self, addr: SocketAddr, variable: bool, salt: Salt, dual: bool) {
+        if self.peer.set((addr, variable, salt, dual)).is_ok() {
             self.peer_ready.notify_one();
         }
     }
 
     pub fn accept(&self, bits: &[u8]) {
-        if !matches!(self.peer.get(), Some((_, true, _))) || bits.iter().all(|&byte| byte == 0) {
+        if !matches!(self.peer.get(), Some((_, true, _, _))) || bits.iter().all(|&byte| byte == 0) {
             return;
         }
         if let Ok(mask) = bits.try_into() {
@@ -66,8 +66,8 @@ impl Rendezvous {
         self.bound.get().expect("published before notification")
     }
 
-    pub fn matched(&self, local: SocketAddr, remote: SocketAddr) -> bool {
-        self.winner.get() == Some(&(local, remote))
+    pub fn matched(&self, local: SocketAddr, base: u16, remote: SocketAddr) -> bool {
+        self.winner.get() == Some(&(local, base, remote))
     }
 }
 
@@ -81,8 +81,11 @@ impl DirectSchedule {
         let (variable, salt) = self.mapping_offer(mapped, sampled.local_addr().ok()?.port())?;
         let race = &self.rendezvous;
         race.peer_ready.notified().await;
-        let &(peer, other_variable, other_salt) = race.peer.get()?;
-        if variable == other_variable || peer.ip() == mapped.ip() || peer.port() < 2048 {
+        let &(peer, other_variable, other_salt, dual) = race.peer.get()?;
+        if variable == other_variable && !(dual && variable && salt != other_salt) {
+            return None;
+        }
+        if peer.ip() == mapped.ip() || peer.port() < 2048 {
             return None;
         }
         // Give regular ICE, IPv6, leases and coordinated pairs first use.
@@ -90,6 +93,21 @@ impl DirectSchedule {
         let consistent = || same_egress(&self.local, mapped) && same_egress(&self.remote, peer);
         if !consistent() || !claim() {
             return None;
+        }
+        if variable && other_variable {
+            let (pool, budget) = self.mapping_pool();
+            log::info!("DirectDesk reciprocal UDP trial pool={pool}");
+            let socket = reciprocal(net, peer, salt, other_salt, budget).await?;
+            if !consistent() {
+                return None;
+            }
+            // Another ICE candidate already advertises the same mapping.
+            // Only prioritize the socket that received the matching token.
+            race.winner
+                .set((mapped, socket.local_addr().ok()?.port(), peer))
+                .ok()?;
+            log::info!("DirectDesk reciprocal UDP socket reached its peer");
+            return Some((mapped, socket));
         }
         let (fixed, changing) = if variable {
             (other_salt, salt)
@@ -103,7 +121,9 @@ impl DirectSchedule {
                 return None;
             }
             let local = SocketAddr::new(mapped.ip(), port);
-            race.winner.set((local, peer)).ok()?;
+            race.winner
+                .set((local, conn.local_addr().ok()?.port(), peer))
+                .ok()?;
             log::info!("DirectDesk verified a reciprocal UDP base alias");
             return Some((local, conn));
         }
@@ -194,7 +214,7 @@ fn descriptor_limit() -> usize {
 }
 
 fn capacity(limit: usize) -> usize {
-    SLOTS.min(limit / 2).min(limit.saturating_sub(128))
+    (limit / 2).min(limit.saturating_sub(128))
 }
 
 #[cfg(unix)]
@@ -204,6 +224,85 @@ fn headroom(socket: &Socket, limit: usize) -> bool {
         .as_any()
         .downcast_ref::<tokio::net::UdpSocket>()
         .is_some_and(|udp| udp.as_raw_fd() as usize + 96 < limit)
+}
+
+// Both endpoints aim only at the other endpoint's *one* announced
+// mapping. Multiple local sockets can obtain that mapping for this peer on
+// NATs that recycle a small pool across destinations. A wide pool is a
+// poor bet, so give it just a short attempt. Never expand the destination.
+async fn reciprocal(
+    net: &Net,
+    peer: SocketAddr,
+    local: Salt,
+    remote: Salt,
+    budget: usize,
+) -> Option<Socket> {
+    let token = |first: Salt, second: Salt| {
+        let mut seed = [0u8; 32];
+        seed[..16].copy_from_slice(&first);
+        seed[16..].copy_from_slice(&second);
+        indication(StdRng::from_seed(seed).gen())
+    };
+    let send = token(local, remote);
+    let expected = token(remote, local);
+    let limit = descriptor_limit();
+    // Leave one packet for confirmation. A larger pass spends its time
+    // on more local sockets at the same rate, never another destination.
+    let count = capacity(limit).min(budget.saturating_sub(1));
+    let window = if count > SLOTS {
+        Duration::from_millis(5000)
+    } else {
+        BIND_WINDOW
+    };
+    let mut timer = pacer();
+    let mut readers: JoinSet<Option<Socket>> = JoinSet::new();
+    let start = Instant::now();
+    let mut remaining = count;
+    loop {
+        tokio::select! {
+            biased;
+            Some(result) = readers.join_next(), if !readers.is_empty() => {
+                if let Ok(Some(socket)) = result {
+                    // The earlier datagram can have arrived before the remote
+                    // filter opened. Confirm on the verified socket only.
+                    socket.send_to(&send, peer).await.ok()?;
+                    return Some(socket);
+                }
+            }
+            _ = timer.tick(), if remaining > 0 => {
+                remaining -= 1;
+                if start.elapsed() >= window {
+                    remaining = 0;
+                    continue;
+                }
+                let Ok(socket) = net.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await else {
+                    continue;
+                };
+                #[cfg(unix)]
+                if !headroom(&socket, limit) {
+                    remaining = 0;
+                    continue;
+                }
+                if socket.send_to(&send, peer).await.is_err() {
+                    continue;
+                }
+                readers.spawn(read_indication(socket, peer, expected));
+            }
+            else => return None,
+        }
+    }
+}
+
+async fn read_indication(socket: Socket, peer: SocketAddr, expected: Packet) -> Option<Socket> {
+    let mut buf = [0u8; 21];
+    for _ in 0..4 {
+        if let Ok((20, source)) = socket.recv_from(&mut buf).await {
+            if source == peer && buf[..20] == expected {
+                return Some(socket);
+            }
+        }
+    }
+    None
 }
 
 async fn listen(

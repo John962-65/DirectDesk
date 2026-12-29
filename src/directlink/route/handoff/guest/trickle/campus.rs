@@ -271,6 +271,10 @@ impl Routes {
         self.host_ports.push(endpoint.port());
     }
 
+    pub(super) fn has_host_port(&self, port: u16) -> bool {
+        self.host_ports.contains(&port)
+    }
+
     pub(super) fn hint(&mut self, json: &str) {
         match serde_json::from_str(json) {
             Ok(Hint::Prefix(scope)) if self.scope.is_none() => {

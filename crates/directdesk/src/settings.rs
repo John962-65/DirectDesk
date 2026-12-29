@@ -253,11 +253,12 @@ impl Settings {
             theme::label(ui, "ID 直连");
             for (key, title, default) in [
                 ("enable-webrtc", "WebRTC 打洞", true),
+                ("enable-tcp-punch", "TCP 打洞", true),
                 ("enable-directdesk-id-campus", "局域网和上级私网直连", true),
                 ("allow-directdesk-id-uplink", "直连优先使用出口网卡", false),
                 (
                     "allow-directdesk-id-mapping",
-                    "允许 ID 会话临时映射 UDP 端口（UPnP / PCP）",
+                    "允许 ID 会话临时映射 UDP 端口（UPnP / PCP / NAT-PMP）",
                     false,
                 ),
             ] {

@@ -1,0 +1,130 @@
+diff --git a/src/stream.rs b/src/stream.rs
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -12,7 +12,54 @@
+     WebSocket(websocket::WsFramedStream),
+     Tcp(tcp::FramedStream),
++    /// A verified direct TCP stream owned by the desktop recovery worker.
++    Desktop(Desktop),
++}
++
++pub struct Desktop {
++    outgoing: Option<tokio::sync::mpsc::Sender<bytes::Bytes>>,
++    incoming: tokio::sync::mpsc::Receiver<bytes::BytesMut>,
++    addr: SocketAddr,
++    timeout: u64,
++}
++
++impl Desktop {
++    pub fn detach(&mut self) {
++        self.outgoing = None;
++        self.incoming.close();
++    }
++
++    async fn send(&self, bytes: bytes::Bytes) -> ResultType<()> {
++        let Some(outgoing) = &self.outgoing else { bail!("desktop closed") };
++        let send = outgoing.send(bytes);
++        if self.timeout == 0 {
++            send.await?;
++        } else {
++            crate::timeout(self.timeout, send).await??;
++        }
++        Ok(())
++    }
+ }
+ 
+ impl Stream {
++    // Only an already authenticated connection may become a desktop queue.
++    // Its keys, counters and any buffered bytes move with it to the worker.
++    pub fn take_desktop_tcp(
++        &mut self,
++        outgoing: tokio::sync::mpsc::Sender<bytes::Bytes>,
++        incoming: tokio::sync::mpsc::Receiver<bytes::BytesMut>,
++    ) -> Option<Self> {
++        let Self::Tcp(stream) = self else { return None };
++        if !stream.is_secured() {
++            return None;
++        }
++        let queue = Desktop {
++            outgoing: Some(outgoing),
++            incoming,
++            addr: stream.local_addr(),
++            timeout: stream.3,
++        };
++        Some(std::mem::replace(self, Self::Desktop(queue)))
++    }
++
+     #[inline]
+     pub fn set_send_timeout(&mut self, ms: u64) {
+@@ -22,4 +69,5 @@
+             Stream::WebSocket(s) => s.set_send_timeout(ms),
+             Stream::Tcp(s) => s.set_send_timeout(ms),
++            Self::Desktop(s) => s.timeout = ms,
+         }
+     }
+@@ -32,4 +80,5 @@
+             Stream::WebSocket(s) => s.set_raw(),
+             Stream::Tcp(s) => s.set_raw(),
++            Self::Desktop(s) => s.detach(),
+         }
+     }
+@@ -48,4 +97,5 @@
+             Stream::WebSocket(s) => s.set_max_packet_length(n),
+             Stream::Tcp(s) => s.codec_mut().set_max_packet_length(n),
++            Self::Desktop(_) => {},
+         }
+     }
+@@ -58,4 +108,5 @@
+             Stream::WebSocket(s) => s.send_bytes(bytes).await,
+             Stream::Tcp(s) => s.send_bytes(bytes).await,
++            Self::Desktop(s) => s.send(bytes).await,
+         }
+     }
+@@ -68,4 +119,5 @@
+             Stream::WebSocket(s) => s.send_raw(bytes).await,
+             Stream::Tcp(s) => s.send_raw(bytes).await,
++            Self::Desktop(s) => s.send(bytes.into()).await,
+         }
+     }
+@@ -78,4 +130,5 @@
+             Stream::WebSocket(s) => s.set_key(key),
+             Stream::Tcp(s) => s.set_key(key),
++            Self::Desktop(s) => s.detach(),
+         }
+     }
+@@ -101,4 +154,5 @@
+                 Stream::WebSocket(s) => s.set_key_split(key, is_initiator, t),
+                 Stream::Tcp(s) => s.set_key_split(key, is_initiator, t),
++                Self::Desktop(_) => bail!("desktop session already authenticated"),
+             },
+             v => bail!("unsupported key exchange version {}", v),
+@@ -149,4 +203,5 @@
+             Stream::WebSocket(s) => s.is_secured(),
+             Stream::Tcp(s) => s.is_secured(),
++            Self::Desktop(_) => true,
+         }
+     }
+@@ -243,4 +298,5 @@
+             Stream::WebSocket(s) => s.next_timeout(timeout).await,
+             Stream::Tcp(s) => s.next_timeout(timeout).await,
++            Self::Desktop(s) => crate::timeout(timeout, s.incoming.recv()).await.ok().flatten().map(Ok),
+         }
+     }
+@@ -254,4 +310,5 @@
+             Self::WebSocket(ws) => ws.send(msg).await,
+             Self::Tcp(tcp) => tcp.send(msg).await,
++            Self::Desktop(s) => s.send(msg.write_to_bytes()?.into()).await,
+         }
+     }
+@@ -265,4 +322,5 @@
+             Self::WebSocket(ws) => ws.next().await,
+             Self::Tcp(tcp) => tcp.next().await,
++            Self::Desktop(s) => s.incoming.recv().await.map(Ok),
+         }
+     }
+@@ -275,4 +333,5 @@
+             Self::WebSocket(ws) => ws.local_addr(),
+             Self::Tcp(tcp) => tcp.local_addr(),
++            Self::Desktop(s) => s.addr,
+         }
+     }

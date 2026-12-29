@@ -1,6 +1,6 @@
 //! Incremental candidates travel over the already authorized desktop.
 //! An older endpoint still gets the original complete SDP exchange.
-use super::{session, signal, Message, ResultType, Uuid, WebRTCStream};
+use super::{session, signal, tcp, Message, ResultType, Uuid, WebRTCStream};
 use hbb_common::{tokio::sync::mpsc, webrtc::DirectClock};
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
@@ -16,7 +16,7 @@ const LIMIT: usize = 24;
 // socket. Reserve room for the primary IPv4 and global IPv6 interfaces.
 const RESERVED: usize = 4 + 2 * 4 + 5;
 const MIN_HOSTS: usize = 4;
-const ENTRY_SIZE: usize = 1024;
+pub(super) const ENTRY_SIZE: usize = 1024;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +32,10 @@ fn announce_mapping(json: &str, entry: &Candidate, timing: Option<&DirectClock>)
         timing?.mapping_offer(SocketAddr::new(entry.ip, entry.port), entry.base_port?)?;
     let mut message = serde_json::from_str::<serde_json::Value>(json).ok()?;
     message["dd_mapping1"] = serde_json::to_value(Mapping { variable, salt }).ok()?;
+    if variable {
+        // Outside the v1 object so strict older decoders retain one-sided trials.
+        message["dd_dual1"] = serde_json::Value::Bool(true);
+    }
     let data = message.to_string();
     (data.len() <= ENTRY_SIZE).then_some(data)
 }
@@ -56,6 +60,9 @@ struct Candidate {
     mapped: bool,
     base_port: Option<u16>,
     mapping: Option<Mapping>,
+    dual: bool,
+    tcp: bool,
+    gateway: bool,
 }
 
 impl Candidate {
@@ -77,6 +84,21 @@ impl Candidate {
             .take(slots)
             .map(|&port| campus::router_candidate("ddnext", ip, port))
             .collect()
+    }
+
+    fn tcp_endpoint(&self) -> Option<SocketAddrV4> {
+        let IpAddr::V4(ip) = self.ip else { return None };
+        // No STUN is required on a port-preserving router when the
+        // existing opt-in permits sharing the public gateway address.
+        let port = if self.gateway {
+            self.port
+        } else {
+            self.base_port?
+        };
+        if port < 32768 {
+            return None;
+        }
+        Some(SocketAddrV4::new(ip, port))
     }
 
     fn local_v4(&self) -> Option<SocketAddrV4> {
@@ -129,7 +151,7 @@ fn parse_candidate(json: &str) -> Option<Candidate> {
             }
         }
     }
-    let mapping = if base_port.is_some() && port >= 2048 {
+    let mapping: Option<Mapping> = if base_port.is_some() && port >= 2048 {
         envelope
             .get("dd_mapping1")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -142,6 +164,11 @@ fn parse_candidate(json: &str) -> Option<Candidate> {
         host: kind == "host",
         mapped,
         base_port,
+        tcp: envelope["dd_tcp1"] == true,
+        gateway: foundation == "ddwan"
+            && kind == "srflx"
+            && matches!(address, IpAddr::V4(ip) if directlink_platform::network::public_v4(ip)),
+        dual: mapping.as_ref().is_some_and(|m| m.variable) && envelope["dd_dual1"] == true,
         mapping,
     })
 }
@@ -167,6 +194,7 @@ pub(super) struct Local {
     predictions: VecDeque<String>,
     base: Option<String>,
     base_sent: bool,
+    tcp: Option<tcp::Local>,
 }
 
 impl Local {
@@ -186,7 +214,19 @@ impl Local {
             predictions: VecDeque::new(),
             base: None,
             base_sent: false,
+            tcp: if rtc.recovery {
+                remote.local_tcp.take()
+            } else {
+                None
+            },
         }
+    }
+
+    fn with_tcp(&mut self, json: String, entry: &Candidate) -> String {
+        self.tcp
+            .as_mut()
+            .and_then(|local| local.annotate(&json, entry.tcp_endpoint()?))
+            .unwrap_or(json)
     }
 
     pub async fn next(&mut self) -> Message {
@@ -215,6 +255,10 @@ impl Local {
                 .and_then(|hint| hint.encode(&self.sent_hosts))
             {
                 self.waiting = None;
+                let json = match parse_candidate(&json) {
+                    Some(entry) if entry.gateway => self.with_tcp(json, &entry),
+                    _ => json,
+                };
                 if let Ok(message) = signal(self.id, &json) {
                     self.remaining -= 1;
                     return message;
@@ -248,6 +292,7 @@ impl Local {
             }
             self.host_slots_used += usize::from(entry.host);
             let json = announce_mapping(&json, &entry, self.timing.as_ref()).unwrap_or(json);
+            let json = self.with_tcp(json, &entry);
             if let Ok(message) = signal(self.id, &json) {
                 if let Some(host) = entry.local_v4() {
                     self.sent_hosts.push(host);
@@ -286,10 +331,14 @@ pub(super) struct Remote {
     pub ipv6: bool,
     campus: campus::Routes,
     hints: Option<mpsc::Receiver<campus::Announcement>>,
+    local_tcp: Option<tcp::Local>,
+    peer_tcp: tcp::Peer,
+    pub dial: Option<tcp::Dial>,
 }
 
 pub(super) fn channel(id: Uuid, initiator: bool) -> (Inbox, Remote) {
     let (timing, clock) = clock::channel(initiator);
+    let (local_tcp, peer_tcp, dial) = tcp::channel();
     let (tx, rx) = mpsc::channel(LIMIT);
     let (sender, hints) = mpsc::channel(3);
     (
@@ -306,6 +355,9 @@ pub(super) fn channel(id: Uuid, initiator: bool) -> (Inbox, Remote) {
             ipv6: false,
             campus: campus::Routes::new(sender),
             hints: Some(hints),
+            local_tcp: Some(local_tcp),
+            peer_tcp,
+            dial: Some(dial),
         },
     )
 }
@@ -339,7 +391,15 @@ impl Remote {
                             SocketAddr::new(entry.ip, entry.port),
                             profile.variable,
                             profile.salt,
+                            entry.dual,
                         );
+                    }
+                    if entry.tcp && rtc.recovery
+                        && (!entry.gateway || self.campus.has_host_port(entry.port))
+                    {
+                        if let Some(peer) = entry.tcp_endpoint() {
+                            self.peer_tcp.offer(peer);
+                        }
                     }
                     self.ipv6 |= entry.ip.is_ipv6();
                     if entry.mapped {
@@ -389,6 +449,7 @@ mod tests {
             predictions: VecDeque::new(),
             base: None,
             base_sent: false,
+            tcp: None,
         };
         for i in 0..LIMIT + RESERVED {
             let kind = if i < LIMIT { "host" } else { "srflx" };
@@ -430,6 +491,7 @@ mod tests {
             predictions: VecDeque::new(),
             base: None,
             base_sent: false,
+            tcp: None,
         };
         for port in [42000, 42001] {
             tx.send(format!(r#"{{"candidate":"candidate:1 1 udp 123 192.0.2.1 45000 typ srflx raddr 0.0.0.0 rport {port}"}}"#)).unwrap();
@@ -467,6 +529,7 @@ mod tests {
             predictions: VecDeque::new(),
             base: None,
             base_sent: false,
+            tcp: None,
         };
         hints
             .try_send(campus::Announcement::Router {
@@ -663,6 +726,90 @@ mod tests {
                 .base_port
                 .is_none());
         }
+    }
+
+    #[test]
+    fn only_observed_public_mappings_can_negotiate_dual_and_tcp_trials() {
+        let mut offer = serde_json::json!({
+            "candidate": "candidate:1 1 udp 10 192.0.2.1 4000 typ srflx raddr 0.0.0.0 rport 42000",
+            "dd_mapping1": {"variable": true, "salt": vec![3; 16]},
+            "dd_dual1": true, "dd_tcp1": true
+        });
+        let json = offer.to_string();
+        let entry = parse_candidate(&json).unwrap();
+        assert!(entry.dual && entry.tcp);
+        assert_eq!(entry.tcp_endpoint().unwrap().port(), 42000);
+        for ineligible in [
+            json.replace("192.0.2.1", "10.0.0.1"),
+            json.replace("srflx", "host"),
+            json.replace("candidate:1", "candidate:ddlease"),
+            json.replace("42000", "22"),
+        ] {
+            let entry = parse_candidate(&ineligible).unwrap();
+            assert!(entry.tcp_endpoint().is_none());
+            assert!(!entry.dual);
+        }
+        assert!(parse_candidate(&json.replace("42000", "20000"))
+            .unwrap()
+            .tcp_endpoint()
+            .is_none());
+        let gateway = parse_candidate(&json.replace("candidate:1", "candidate:ddwan")).unwrap();
+        assert_eq!(gateway.tcp_endpoint(), None);
+        let gateway = parse_candidate(
+            &json
+                .replace("candidate:1", "candidate:ddwan")
+                .replace("4000 typ", "42000 typ"),
+        )
+        .unwrap();
+        assert!(gateway.gateway && !gateway.mapped && !gateway.dual);
+        assert_eq!(gateway.tcp_endpoint().unwrap().port(), 42000);
+        offer.as_object_mut().unwrap().remove("dd_dual1");
+        assert!(!parse_candidate(&offer.to_string()).unwrap().dual);
+    }
+
+    #[test]
+    fn variable_ports_require_evidence_before_increasing_the_budget() {
+        let public = |port| SocketAddr::from(([192, 0, 2, 1], port));
+        for (ports, expected) in [
+            ([39012, 39039, 39017, 39033, 39080], ("compact", 448)),
+            ([39012, 39039, 39017, 39782, 39801], ("compact", 960)),
+            ([39012, 39039, 39017, 52033, 52080], ("segmented", 448)),
+            ([39012, 39039, 39017, 39033, 52080], ("wide", 48)),
+            ([44599, 5700, 61234, 20004, 42018], ("wide", 48)),
+        ] {
+            let clock = DirectClock::default();
+            clock.observe_mappings(5400, [ports[0], ports[1], ports[2]].map(public));
+            clock.record(false, public(ports[3]));
+            clock.record(false, public(ports[4]));
+            clock.record(true, SocketAddr::from(([192, 0, 2, 2], ports[3])));
+            clock.record(true, public(ports[4]));
+            assert_eq!(clock.mapping_pool(), ("unknown", 128));
+            clock.record(true, public(ports[3]));
+            assert_eq!(clock.mapping_pool(), expected);
+        }
+    }
+
+    #[test]
+    fn preferred_source_and_independent_ipv6_routes_survive_crowded_host_budget() {
+        let clock = DirectClock::default();
+        let mut ips = [
+            "10.0.0.2",
+            "2001:db8:3::1",
+            "2001:db8:3::2",
+            "2001:db8:3::3",
+            "2001:db8:4::1",
+            "192.0.2.2",
+            "2001:db8:5::1",
+        ]
+        .map(|a| a.parse::<IpAddr>().unwrap());
+        let original = ips;
+        clock.order_interfaces(&mut ips, Some(original[5]), Some(original[3]));
+        assert_eq!(
+            &ips[..4],
+            &[original[5], original[3], original[4], original[6]]
+        );
+        clock.order_interfaces(&mut ips, None, Some("2001:db8:6::1".parse().unwrap()));
+        assert!(ips.iter().all(|a| original.contains(a)));
     }
 
     #[test]

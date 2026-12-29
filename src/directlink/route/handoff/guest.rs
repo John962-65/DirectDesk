@@ -17,6 +17,7 @@ use hbb_common::{
 use std::time::Duration;
 use uuid::Uuid;
 
+mod tcp;
 mod trickle;
 
 const RECOVERY_PREFIX: &str = "recover1:";
@@ -304,12 +305,23 @@ impl Offer {
             .map_err(|_| Failure::Signaling)?;
         if let Some(mut remote) = remote {
             let receiver = rtc.clone();
-            let wait = connected(&mut self.stream);
-            tokio::pin!(wait);
-            loop {
-                tokio::select! {
-                    result = &mut wait => {
-                        if result.is_err() {
+            let dial = remote.dial.take().ok_or(Failure::Setup)?;
+            let replacement = {
+                let wait = dial.race(
+                    receiver.direct_clock.clone(),
+                    session,
+                    self.id,
+                    true,
+                    connected(&mut self.stream),
+                );
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut wait => {
+                            if let Ok(path) = result {
+                                break path;
+                            }
                             if let Some(v6) = receiver.is_remote_ipv6().await {
                                 if !v6 && remote.ipv6 && receiver.has_local_ipv6_candidate().await {
                                     return Err(Failure::Ipv4Handshake);
@@ -318,10 +330,12 @@ impl Offer {
                             }
                             return Err(Failure::connectivity(receiver.has_stun_mapping().await, remote.mapped));
                         }
-                        break;
+                        result = remote.add(&receiver) => result.map_err(|_| Failure::Signaling)?,
                     }
-                    result = remote.add(&receiver) => result.map_err(|_| Failure::Signaling)?,
                 }
+            };
+            if let Some(path) = replacement {
+                self.stream = path;
             }
         } else {
             connected(&mut self.stream)
@@ -440,6 +454,10 @@ async fn respond(
         reply(signal(trial, receiver.local_endpoint())?);
         // Keep ingestion pinned while sending local candidates. Adding a
         // remote candidate can yield after the inbox has already consumed it.
+        let dial = remote
+            .dial
+            .take()
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("missing TCP trial"))?;
         let receive = async {
             loop {
                 if let Err(error) = remote.add(&receiver).await {
@@ -447,14 +465,26 @@ async fn respond(
                 }
             }
         };
-        let wait = connected(&mut stream);
-        tokio::pin!(wait, receive);
-        loop {
-            tokio::select! {
-                result = &mut wait => break result?,
-                error = &mut receive => return Err(error),
-                candidate = local.next() => reply(candidate),
+        let replacement = {
+            let wait = dial.race(
+                receiver.direct_clock.clone(),
+                session,
+                trial,
+                false,
+                connected(&mut stream),
+            );
+            tokio::pin!(wait, receive);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut wait => break result?,
+                    error = &mut receive => return Err(error),
+                    candidate = local.next() => reply(candidate),
+                }
             }
+        };
+        if let Some(path) = replacement {
+            stream = path;
         }
     } else {
         let answer = gather(rtc(&mut stream)?).await?;

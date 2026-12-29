@@ -2,13 +2,14 @@
 //! property, so every candidate still has to pass ICE and session checks.
 use super::DirectSchedule;
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
 pub(super) struct MappingProfile {
     first: SocketAddr,
     local_port: u16,
+    observations: Vec<u16>,
     predictions: Vec<u16>,
     offer: Option<(bool, [u8; 16])>,
     started: Instant,
@@ -44,6 +45,40 @@ fn predictions(last: u16, base: u16, stride: i32, missed: bool) -> Vec<u16> {
 }
 
 impl DirectSchedule {
+    /// Reorder only candidates already allowed by the ICE filters. Keep
+    /// one address from each of up to three public IPv6 /64s near the front.
+    pub fn order_interfaces(&self, ips: &mut [IpAddr], v4: Option<IpAddr>, v6: Option<IpAddr>) {
+        let mut next = 0;
+        if let Some(index) = ips.iter().position(|ip| ip.is_ipv4() && Some(*ip) == v4) {
+            ips.swap(0, index);
+            next += 1;
+        }
+        let mut prefixes = Vec::new();
+        let mut preferred = v6;
+        while prefixes.len() < 3 {
+            let index = ips[next..]
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &ip)| {
+                    let IpAddr::V6(addr) = ip else { return None };
+                    let prefix = u128::from(addr) >> 64;
+                    (prefix >> 61 == 1 && !prefixes.contains(&prefix)).then_some((
+                        Some(ip) != preferred,
+                        index,
+                        prefix,
+                    ))
+                })
+                .min();
+            let Some((_, index, prefix)) = index else {
+                break;
+            };
+            ips.swap(next, next + index);
+            next += 1;
+            prefixes.push(prefix);
+            preferred = None;
+        }
+    }
+
     pub fn needs_profile(&self) -> bool {
         self.profile.get().is_none()
     }
@@ -53,14 +88,7 @@ impl DirectSchedule {
         if !a.is_ipv4() || a.ip() != b.ip() || b.ip() != c.ip() {
             return "multi-egress";
         }
-        self.classify(
-            base,
-            a,
-            c,
-            [step(a, b), step(b, c)],
-            b.port() >= 2048 && a != c,
-            false,
-        )
+        self.classify(base, a, c, &[a, b, c], b.port() >= 2048 && a != c, false)
     }
 
     // Repeat the same ordered observation on the next low-block socket.
@@ -104,7 +132,7 @@ impl DirectSchedule {
         }
         let [x, y] = prior.observed;
         let distinct = x != a && x != b && y != a && y != b;
-        self.classify(base, a, b, [step(x, y), step(a, b)], distinct, missed)
+        self.classify(base, a, b, &[x, y, a, b], distinct, missed)
     }
 
     fn classify(
@@ -112,11 +140,12 @@ impl DirectSchedule {
         base: u16,
         first: SocketAddr,
         last: SocketAddr,
-        steps: [i32; 2],
+        samples: &[SocketAddr],
         independent: bool,
         missed: bool,
     ) -> &'static str {
-        let [a, b] = steps;
+        let a = step(samples[0], samples[1]);
+        let b = step(samples[samples.len() - 2], last);
         let eligible = first.port() >= 2048 && last.port() >= 2048;
         let mut ports = Vec::new();
         let mut offer = None;
@@ -137,7 +166,10 @@ impl DirectSchedule {
                 "descending"
             }
         } else {
-            if eligible && independent && a.abs() > 64 && b.abs() > 64 {
+            // A tiny pool can move less than 64 ports. Exclude a duplicated
+            // observation or nearly sequential allocations in the same direction.
+            let variable = a != 0 && b != 0 && (a.signum() != b.signum() || (a - b).abs() > 3);
+            if eligible && independent && (variable || a.abs() > 64 && b.abs() > 64) {
                 offer = Some((true, rand::random()));
             }
             "irregular"
@@ -145,6 +177,7 @@ impl DirectSchedule {
         let _ = self.profile.set(MappingProfile {
             first,
             local_port: base,
+            observations: samples.iter().map(SocketAddr::port).collect(),
             predictions: ports,
             offer,
             started: Instant::now(),
@@ -160,6 +193,51 @@ impl DirectSchedule {
 
     pub fn mapping_offer(&self, mapped: SocketAddr, base: u16) -> Option<(bool, [u8; 16])> {
         self.for_socket(mapped, base)?.offer
+    }
+
+    // Use the local observations alone to budget any extra sockets.
+    // Both the gateway and the port allocation can change on the next trial.
+    pub fn mapping_pool(&self) -> (&'static str, usize) {
+        let Some(profile) = self.profile.get() else {
+            return ("unknown", 128);
+        };
+        if !matches!(profile.offer, Some((true, _))) {
+            return ("unknown", 128);
+        }
+        let mut ports = profile.observations.clone();
+        if let Ok(local) = self.local.lock() {
+            ports.extend(
+                local
+                    .iter()
+                    .filter(|addr| addr.ip() == profile.first.ip())
+                    .map(SocketAddr::port),
+            );
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        if ports.len() < 5 {
+            return ("unknown", 128);
+        }
+        // Only local observations justify a longer pass. A compact pool
+        // with a large observed span needs more than one 448-slot bitmap.
+        // Both endpoints still target a single agreed UDP destination.
+        const SPAN: u16 = 1024;
+        let budget = |width: u16| if width >= 320 { 960 } else { 448 };
+        let last = ports.len() - 1;
+        if ports[last] - ports[0] < SPAN {
+            return ("compact", budget(ports[last] - ports[0]));
+        }
+        // Require two populated clusters, not a single distant outlier.
+        for split in 2..last {
+            if ports[split] - ports[split - 1] >= SPAN
+                && ports[split - 1] - ports[0] < SPAN
+                && ports[last] - ports[split] < SPAN
+            {
+                let width = ports[split - 1] - ports[0] + (ports[last] - ports[split]);
+                return ("segmented", budget(width));
+            }
+        }
+        ("wide", 48)
     }
 
     pub fn predictions(&self, mapped: SocketAddr, base: u16) -> &[u16] {

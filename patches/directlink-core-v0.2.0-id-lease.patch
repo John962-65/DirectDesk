@@ -230,7 +230,7 @@ diff --git a/crates/directlink-core/src/discovery/pcp.rs b/crates/directlink-cor
 new file mode 100644
 --- /dev/null
 +++ b/crates/directlink-core/src/discovery/pcp.rs
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,201 @@
 +//! RFC 6887 MAP, one IPv4 UDP socket owned by a live ID trial.
 +use anyhow::{bail, ensure, Result};
 +use directlink_platform::network::public_v4;
@@ -240,6 +240,8 @@ new file mode 100644
 +    time::{Duration, Instant},
 +};
 +
++mod nat_pmp;
++
 +const MAP: u8 = 1;
 +const UDP: u8 = 17;
 +const LENGTH: usize = 60;
@@ -248,6 +250,7 @@ new file mode 100644
 +    socket: UdpSocket,
 +    request: [u8; LENGTH],
 +    sent: bool,
++    pmp: Option<nat_pmp::Lease>,
 +}
 +
 +fn request(local: SocketAddrV4, nonce: [u8; 12]) -> [u8; LENGTH] {
@@ -301,6 +304,7 @@ new file mode 100644
 +            socket,
 +            request: request(local, rand::random()),
 +            sent: false,
++            pmp: None,
 +        })
 +    }
 +
@@ -309,6 +313,10 @@ new file mode 100644
 +        seconds: u32,
 +        active: impl Fn() -> bool,
 +    ) -> Result<(SocketAddrV4, Duration)> {
++        if let Some(lease) = self.pmp.as_mut() {
++            return lease.renew(&self.socket, seconds, active);
++        }
++        let initial = !self.sent;
 +        self.request[4..8].copy_from_slice(&seconds.to_be_bytes());
 +        // One retry after the jittered initial timeout (RFC 6887 section
 +        // 8.1.1). Keep the socket, nonce and payload identical. Check for
@@ -340,6 +348,19 @@ new file mode 100644
 +                    }
 +                    Err(err) => return Err(err.into()),
 +                };
++                if size >= 24 && bytes[0] == 2 && bytes[1] == (0x80 | MAP) && bytes[3] != 0 {
++                    // A policy refusal is final, even if a stale version
++                    // error subsequently arrives on this gateway socket.
++                    bail!("gateway refused PCP mapping");
++                }
++                if initial && invalid == 0 && nat_pmp::unsupported(&bytes[..size]) {
++                    // A version-zero gateway rejected MAP. Keep this same
++                    // connected gateway socket and the ICE owner's port.
++                    self.sent = false;
++                    let port = u16::from_be_bytes([self.request[40], self.request[41]]);
++                    let lease = self.pmp.insert(nat_pmp::Lease::new(port)?);
++                    return lease.renew(&self.socket, seconds, active);
++                }
 +                let Some((addr, lifetime)) = response(&self.request, &bytes[..size]) else {
 +                    invalid += 1;
 +                    ensure!(invalid < 8, "too many unrelated PCP responses");
@@ -357,7 +378,9 @@ new file mode 100644
 +
 +impl Drop for Mapping {
 +    fn drop(&mut self) {
-+        if self.sent {
++        if let Some(lease) = &self.pmp {
++            lease.release(&self.socket);
++        } else if self.sent {
 +            // Only our nonce, internal UDP port and address. The server
 +            // may have applied MAP even if its reply got lost.
 +            self.request[4..8].fill(0);
