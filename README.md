@@ -55,7 +55,9 @@ STUN 丢包后会用同一个本地端口重试。主控端按实测往返时间
 
 当一侧端口稳定、另一侧随机变化时，两端升级后可在已授权的 ID 会话内协商短时 UDP 候选。常规直连优先。选中可用通道或试连结束时自动释放多余套接字。双方端口都在变化时，应用会依据本次观测区分集中、分段和大范围分配，协同尝试复用各自通告的一个公网映射。
 
-双方在「代理与加速 → ID 直连」允许 TCP 打洞和 WebRTC 时，若常规路径迟迟未通，双方还会约定时间各自发起一次 TCP 连接。它适用于路由器保留 TCP 源端口且允许双方同时发起连接的场景。TCP 与 UDP 都要通过身份、延迟和新画面校验。全范围随机分配、频繁切换出口或双端严格过滤时，仍可能需要中继。
+双方在「代理与加速 → ID 直连」允许 TCP 打洞和 WebRTC 时，应用会协调两台电脑同时向对方发起 TCP 连接。如果有公网 IPv6 地址，即使 UDP 受限也可以尝试 IPv6 TCP。IPv4 先尝试保留源端口的路径。两端升级后，若至少一端的 TCP 端口被改写，应用还能用各自 ID 服务器观测到的高位端口再试一次。这条路径适用于路由器对不同目标复用同一映射的网络。自建 ID 服务需要允许客户端访问其 TCP NAT 测试端口，通常是 ID 端口减一。
+
+TCP 和 UDP 都要通过身份、延迟和新画面校验。若两端对每个目标分别随机分配端口、严格过滤回包，且没有可用的 IPv6 或路由器映射，通常仍需中继。
 
 双方都升级后，「代理与加速 → ID 直连 → 局域网和上级私网直连」默认开启。当两台路由器位于同一上级私网且支持查询 WAN 地址时，DirectDesk 可用原有 UDP 端口尝试校内直连。即使公网 STUN 没有回应，也能尝试复用通往路由器的本机 UDP 端口。双方须允许局域网发现。任一端关闭该选项即可停用这条路径。
 
@@ -187,7 +189,9 @@ With three distinct responding STUN addresses, DirectDesk checks port allocation
 
 If one side has a stable mapping and the other side has a variable mapping, two upgraded peers can negotiate short-lived UDP candidates within an authorized ID session. Ordinary direct paths get the first opportunity. Selection or trial expiry releases unused sockets. If both mappings vary, each end classifies the observed ports as clustered, split, widely dispersed or unknown. Both try to reuse one advertised public mapping apiece.
 
-With TCP punching and WebRTC allowed on both desktops, the peers can also attempt one simultaneous TCP open. This works best when routers preserve the TCP source port and allow crossing connection requests. TCP and UDP must both pass identity, latency and fresh-frame checks. Wide random allocation, changing exits and strict filtering can still require a relay.
+With TCP punching and WebRTC enabled on both desktops, the peers coordinate outbound TCP connections. A global IPv6 pair can work even when UDP is blocked. IPv4 first tries the original source port. If a router rewrites the TCP port and reuses its mapping across destinations, updated desktops can retry using the high ports observed by their configured ID servers. Self-hosted servers need to accept connections on the TCP NAT test port, normally one below the ID port.
+
+Both TCP and UDP must pass identity, latency and fresh-frame checks. If both networks assign independent random ports per destination, enforce strict return filtering and offer no reachable IPv6 or router mapping, expect to use a relay.
 
 With both desktops updated, **代理与加速 → ID 直连 → 局域网和上级私网直连** is enabled by default. When the routers share an upstream private network, the application queries their WAN addresses through UPnP and tries the existing UDP sockets over that network. Both sides must allow LAN discovery. If public STUN is unavailable, the gateway-facing host socket may still work. Either participant can disable this option. [Privacy and authentication](SECURITY.md)
 

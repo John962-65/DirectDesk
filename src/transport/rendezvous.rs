@@ -6,7 +6,7 @@ use super::{DirectSchedule, Net};
 use crate::Conn;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -95,9 +95,22 @@ impl DirectSchedule {
             return None;
         }
         if variable && other_variable {
-            let (pool, budget) = self.mapping_pool();
+            let mut plan = self.mapping_pool();
+            // The later block samples can turn one remote-looking outlier
+            // into a confirmed second cluster. Reuse those local results
+            // without adding observers or extending the trial deadline.
+            if matches!(plan.0, "unknown" | "wide") {
+                sleep(Duration::from_millis(950)).await;
+                if !consistent() {
+                    return None;
+                }
+                plan = self.mapping_pool();
+            }
+            let (pool, budget) = plan;
             log::info!("DirectDesk reciprocal UDP trial pool={pool}");
-            let socket = reciprocal(net, peer, salt, other_salt, budget).await?;
+            let base = sampled.local_addr().ok()?.port();
+            let parity = (pool == "segmented").then_some(base & 1);
+            let socket = reciprocal(net, peer, salt, other_salt, budget, parity).await?;
             if !consistent() {
                 return None;
             }
@@ -236,6 +249,7 @@ async fn reciprocal(
     local: Salt,
     remote: Salt,
     budget: usize,
+    parity: Option<u16>,
 ) -> Option<Socket> {
     let token = |first: Salt, second: Salt| {
         let mut seed = [0u8; 32];
@@ -248,9 +262,17 @@ async fn reciprocal(
     let limit = descriptor_limit();
     // Leave one packet for confirmation. A larger pass spends its time
     // on more local sockets at the same rate, never another destination.
-    let count = capacity(limit).min(budget.saturating_sub(1));
+    let max_live = capacity(limit);
+    let mut count = budget.saturating_sub(1);
+    // A sufficiently large pool may need more attempts than there are
+    // safe concurrent descriptors. Rotate only old, unconfirmed sockets.
+    // Small desktop limits keep the original single batch.
+    if max_live < 256 {
+        count = count.min(max_live);
+    }
+    let mut oldest = VecDeque::<tokio::task::AbortHandle>::new();
     let window = if count > SLOTS {
-        Duration::from_millis(5000)
+        Duration::from_millis(5300)
     } else {
         BIND_WINDOW
     };
@@ -258,6 +280,7 @@ async fn reciprocal(
     let mut readers: JoinSet<Option<Socket>> = JoinSet::new();
     let start = Instant::now();
     let mut remaining = count;
+    let mut used = HashSet::new();
     loop {
         tokio::select! {
             biased;
@@ -269,15 +292,24 @@ async fn reciprocal(
                     return Some(socket);
                 }
             }
-            _ = timer.tick(), if remaining > 0 => {
+            _ = timer.tick(), if remaining > 0 && readers.len() < max_live => {
                 remaining -= 1;
                 if start.elapsed() >= window {
                     remaining = 0;
                     continue;
                 }
-                let Ok(socket) = net.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await else {
+                // Dual pools can follow the local port's parity. Bias a
+                // majority of binds toward the profiled socket's parity.
+                let port = match parity {
+                    Some(bit) if remaining % 4 != 0 => rand::thread_rng().gen_range(16384u16..32767) * 2 + bit,
+                    _ => 0,
+                };
+                let Ok(socket) = net.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await else {
                     continue;
                 };
+                if !used.insert(socket.local_addr().ok()?.port()) {
+                    continue;
+                }
                 #[cfg(unix)]
                 if !headroom(&socket, limit) {
                     remaining = 0;
@@ -286,7 +318,15 @@ async fn reciprocal(
                 if socket.send_to(&send, peer).await.is_err() {
                     continue;
                 }
-                readers.spawn(read_indication(socket, peer, expected));
+                let reader = readers.spawn(read_indication(socket, peer, expected));
+                if count > max_live {
+                    oldest.push_back(reader);
+                    if oldest.len() == max_live && remaining > 0 {
+                        // JoinSet observes cancellation before a replacement
+                        // is bound. The last batch stays alive for replies.
+                        oldest.pop_front()?.abort();
+                    }
+                }
             }
             else => return None,
         }

@@ -751,7 +751,15 @@ mod isolated {
                     } else {
                         LocalConfig::set_option("enable-webrtc".into(), "N".into());
                     }
-                    id_service(q["race"] == true, nat)
+                    let directory = id_service(q["race"] == true, nat)?;
+                    if nat && q["tcp_observer"] == true {
+                        let port = directory["port"].as_u64().context("directory port")?;
+                        Config::set_option(
+                            "custom-rendezvous-server".into(),
+                            format!("192.0.2.1:{port}"),
+                        );
+                    }
+                    Ok(directory)
                 }
                 Some("fixture_hold_preview") => {
                     HOLD_PREVIEW.store(q["enabled"] == true, std::sync::atomic::Ordering::Relaxed);

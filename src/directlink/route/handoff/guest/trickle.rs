@@ -3,7 +3,7 @@
 use super::{session, signal, tcp, Message, ResultType, Uuid, WebRTCStream};
 use hbb_common::{tokio::sync::mpsc, webrtc::DirectClock};
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 mod campus;
 mod clock;
@@ -11,10 +11,11 @@ mod clock;
 pub(super) const PREFIX: &str = "trickle:";
 const LIMIT: usize = 24;
 // Four normal mappings, two passes over four blocks, a campus prefix
-// and address, a lease, a STUN base-port alternative and a prediction.
+// and address, a lease, a STUN base-port alternative, a prediction and
+// one TCP observation.
 // Share spare host slots with up to three alternatives on the sampled
 // socket. Reserve room for the primary IPv4 and global IPv6 interfaces.
-const RESERVED: usize = 4 + 2 * 4 + 5;
+const RESERVED: usize = 4 + 2 * 4 + 6;
 const MIN_HOSTS: usize = 4;
 pub(super) const ENTRY_SIZE: usize = 1024;
 
@@ -62,6 +63,8 @@ struct Candidate {
     mapping: Option<Mapping>,
     dual: bool,
     tcp: bool,
+    tcp_observed: bool,
+    tcp_ipv6: bool,
     gateway: bool,
 }
 
@@ -84,6 +87,22 @@ impl Candidate {
             .take(slots)
             .map(|&port| campus::router_candidate("ddnext", ip, port))
             .collect()
+    }
+
+    fn tcp_host_v6(&self) -> Option<SocketAddrV6> {
+        let IpAddr::V6(ip) = self.ip else { return None };
+        // Native global unicast only. Exclude transition mechanisms
+        // (6to4 and Teredo), embedded IPv4, ULA and scoped addresses.
+        let [first, second, ..] = ip.segments();
+        if !self.host
+            || self.port < 32768
+            || first >> 13 != 1
+            || first == 0x2002
+            || (first == 0x2001 && second == 0)
+        {
+            return None;
+        }
+        Some(SocketAddrV6::new(ip, self.port, 0, 0))
     }
 
     fn tcp_endpoint(&self) -> Option<SocketAddrV4> {
@@ -165,6 +184,8 @@ fn parse_candidate(json: &str) -> Option<Candidate> {
         mapped,
         base_port,
         tcp: envelope["dd_tcp1"] == true,
+        tcp_ipv6: envelope["dd_tcp6"] == true,
+        tcp_observed: envelope["dd_tcp1"] == true && envelope["dd_tcp2"] == true,
         gateway: foundation == "ddwan"
             && kind == "srflx"
             && matches!(address, IpAddr::V4(ip) if directlink_platform::network::public_v4(ip)),
@@ -225,7 +246,10 @@ impl Local {
     fn with_tcp(&mut self, json: String, entry: &Candidate) -> String {
         self.tcp
             .as_mut()
-            .and_then(|local| local.annotate(&json, entry.tcp_endpoint()?))
+            .and_then(|local| match entry.tcp_host_v6() {
+                Some(addr) => local.annotate_ipv6(&json, addr),
+                None => local.annotate(&json, entry.tcp_endpoint()?),
+            })
             .unwrap_or(json)
     }
 
@@ -272,6 +296,13 @@ impl Local {
                     continue;
                 }
                 json = bound_slots(self.timing.as_ref()), if self.remaining > 0 => {
+                    if let Ok(message) = signal(self.id, &json) {
+                        self.remaining -= 1;
+                        return message;
+                    }
+                    continue;
+                }
+                Some(json) = tcp::Local::notice(&mut self.tcp), if self.remaining > 0 => {
                     if let Ok(message) = signal(self.id, &json) {
                         self.remaining -= 1;
                         return message;
@@ -394,11 +425,16 @@ impl Remote {
                             entry.dual,
                         );
                     }
+                    if entry.tcp_ipv6 && rtc.recovery {
+                        if let Some(peer) = entry.tcp_host_v6() {
+                            self.peer_tcp.offer_ipv6(peer);
+                        }
+                    }
                     if entry.tcp && rtc.recovery
                         && (!entry.gateway || self.campus.has_host_port(entry.port))
                     {
                         if let Some(peer) = entry.tcp_endpoint() {
-                            self.peer_tcp.offer(peer);
+                            self.peer_tcp.offer(peer, entry.tcp_observed);
                         }
                     }
                     self.ipv6 |= entry.ip.is_ipv6();
@@ -408,6 +444,8 @@ impl Remote {
                     } else if let Some(host) = entry.local_v4() {
                         self.campus.advertised_host(host);
                     }
+                } else if json.starts_with(r#"{"dd_tcp_observed":"#) {
+                    self.peer_tcp.observe(&json);
                 } else if json.starts_with(r#"{"dd_bound1":"#) {
                     if let (Some(clock), Ok(bound)) = (&rtc.direct_clock, serde_json::from_str::<BoundSlots>(&json)) {
                         clock.rendezvous.accept(&bound.dd_bound1);
@@ -729,6 +767,30 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_tcp_reuses_one_signaled_global_host_and_high_port() {
+        let json =
+            r#"{"candidate":"candidate:1 1 udp 10 2001:db8::2 41000 typ host","dd_tcp6":true}"#;
+        let entry = parse_candidate(json).unwrap();
+        assert!(entry.tcp_ipv6);
+        assert_eq!(
+            entry.tcp_host_v6(),
+            Some("[2001:db8::2]:41000".parse().unwrap())
+        );
+        assert!(entry.tcp_endpoint().is_none());
+        for invalid in [
+            json.replace("41000", "20001"),
+            json.replace("host", "srflx"),
+            json.replace("2001:db8::2", "fd00::2"),
+            json.replace("2001:db8::2", "2001::2"),
+            json.replace("2001:db8::2", "2002:c000:0201::2"),
+            json.replace("2001:db8::2", "64:ff9b::c000:201"),
+            json.replace("2001:db8::2", "192.0.2.2"),
+        ] {
+            assert!(parse_candidate(&invalid).unwrap().tcp_host_v6().is_none());
+        }
+    }
+
+    #[test]
     fn only_observed_public_mappings_can_negotiate_dual_and_tcp_trials() {
         let mut offer = serde_json::json!({
             "candidate": "candidate:1 1 udp 10 192.0.2.1 4000 typ srflx raddr 0.0.0.0 rport 42000",
@@ -737,7 +799,12 @@ mod tests {
         });
         let json = offer.to_string();
         let entry = parse_candidate(&json).unwrap();
-        assert!(entry.dual && entry.tcp);
+        assert!(entry.dual && entry.tcp && !entry.tcp_observed);
+        let mut updated = offer.clone();
+        updated["dd_tcp2"] = true.into();
+        assert!(parse_candidate(&updated.to_string()).unwrap().tcp_observed);
+        updated["dd_tcp1"] = false.into();
+        assert!(!parse_candidate(&updated.to_string()).unwrap().tcp_observed);
         assert_eq!(entry.tcp_endpoint().unwrap().port(), 42000);
         for ineligible in [
             json.replace("192.0.2.1", "10.0.0.1"),

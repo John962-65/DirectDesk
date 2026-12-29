@@ -229,6 +229,77 @@ insert rule ip fixture forward iifname "wan0" ip saddr {GATEWAYS[other]} ip prot
 """)
 
 
+def tcp_observer(stack, port, *, translated=("host", "client")):
+    """The local test ID service observes a high TCP port over the WAN.
+    Its login path stays on id0. Both gateways keep their strict filters.
+    """
+    # Only the directory lookup (never the adjacent NAT test) uses id0.
+    subprocess.run(["ip", "netns", "exec", "client", "nft", "-f", "-"], check=True, text=True, input=f"""
+table ip testid {{
+    chain to_directory {{
+        type nat hook output priority -100;
+        ip daddr {WAN} tcp dport {port} dnat to 198.18.0.1
+    }}
+    chain login {{
+        type nat hook postrouting priority srcnat;
+        oifname "id0" ip daddr 198.18.0.1 tcp dport {port} masquerade
+    }}
+}}
+""")
+    for name in translated:
+        # A different randomized table on each gateway. Keep the same
+        # translation for connections from the same local source port.
+        import random
+        sample = random.SystemRandom().sample(range(61001, 65535), 4096)
+        entries = ", ".join(f"{k} : {v}" for k, v in enumerate(sample))
+        subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "-f", "-"],
+                       input=f'insert rule ip fixture translate oifname "wan0" ip protocol tcp '
+                             f'snat to {GATEWAYS[name]}:(tcp sport & 0xfff) map {{ {entries} }}\n',
+                       text=True, check=True)
+    listener = stack.enter_context(socket.socket())
+    listener.bind((WAN, port - 1))
+    listener.listen()
+    listener.settimeout(0.2)
+    stop = threading.Event()
+    observations = set()
+
+    def response(port):
+        # Encode the peer port as a protobuf varint, including low ports
+        # that the desktop will reject for an outbound trial.
+        value = bytearray()
+        while port >= 128:
+            value.append((port & 127) | 128)
+            port >>= 7
+        value.append(port)
+        field = b"\x08" + value
+        message = b"\xaa\x01" + bytes([len(field)]) + field
+        return bytes([len(message) << 2]) + message
+
+    def serve():
+        while not stop.is_set():
+            try:
+                connection, (ip, external) = listener.accept()
+            except socket.timeout:
+                continue
+            with connection:
+                connection.settimeout(1)
+                try:
+                    # A framed, empty TestNatRequest followed by TestNatResponse.
+                    if ip not in GATEWAYS.values() or connection.recv(4, socket.MSG_WAITALL) != b"\x0c\xa2\x01\x00":
+                        continue
+                    observations.add(ip)
+                    connection.sendall(response(external))
+                except (ConnectionError, socket.timeout):
+                    # A winning ICE path can cancel an observation.
+                    continue
+
+    worker = threading.Thread(target=serve)
+    worker.start()
+    stack.callback(worker.join)
+    stack.callback(stop.set)
+    return observations
+
+
 def stride_gateways(mode):
     """Opposite allocation strides. None of the observed STUN ports can receive peer data."""
     scale = 10 if mode == "ice-nat-wide" else 1
@@ -274,12 +345,13 @@ def reciprocal_gateways(variable):
                    check=True, text=True, input="\n".join(rules) + "\n")
 
 
-def dual_pool_gateways():
-    """Keep one deterministic match in each irregular pool for CI.
+def dual_pool_gateways(*, rotate=False):
+    """Only the selected outbound trial socket reuses its STUN mapping.
 
-    Ordinary ICE, predictions and single-sided aliases cannot pass. The
-    ninth outbound trial socket on each side reuses its STUN mapping.
+    The later match requires retiring unconfirmed sockets under a low
+    per-process descriptor limit. Ordinary ICE and predictions cannot pass.
     """
+    winner = 360 if rotate else 8
     for name, other in (("host", "client"), ("client", "host")):
         wan, peer = GATEWAYS[name], GATEWAYS[other]
         rules = [
@@ -288,10 +360,13 @@ def dual_pool_gateways():
             f'insert rule ip fixture forward iifname "lan0" ip daddr {peer} udp sport != @winner drop',
             f'insert rule ip fixture forward iifname "lan0" ip daddr {peer} udp dport 22000 '
             'udp length 28 @th,64,32 0x00110000 @th,96,32 0x2112a442 '
-            'add @offered { udp sport } numgen inc mod 1024 8 add @winner { udp sport }',
+            f'add @offered {{ udp sport }} numgen inc mod 1024 {winner} add @winner {{ udp sport }}',
             f'insert rule ip fixture translate oifname "wan0" ip daddr {peer} '
             f'udp sport @winner snat to {wan}:22000',
         ]
+        if rotate:
+            rules.append(f'insert rule ip fixture translate oifname "wan0" udp dport 3478 '
+                         f'snat to {wan}:22032-22255 fully-random')
         for address, port in zip((WAN, OTHER, LOSSY_STUN), (22000, 22031, 22014)):
             rules.append(f'insert rule ip fixture translate oifname "wan0" ip daddr {address} '
                          f'udp sport 2048-15872 snat to {wan}:{port}')
@@ -337,12 +412,14 @@ def simultaneous_pairs():
                for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
 
 
-def competing_desktop_paths(*, ipv6=False, fast_ipv6=False, stun_only=None):
+def competing_desktop_paths(*, ipv6=False, fast_ipv6=False, stun_only=None, tcp=False):
     """Expose one extra host route and independently shape the IPv4 mappings."""
     subprocess.run(["ip", "link", "add", "path0", "netns", "host", "type", "veth",
                     "peer", "name", "path0", "netns", "client"], check=True)
     host_delay, nat_delay = ("8ms", "175ms") if fast_ipv6 else ("175ms", "15ms")
-    if stun_only == "v6":
+    if tcp:
+        host_delay = "30ms"
+    elif stun_only == "v6":
         host_delay = "3ms"
     elif stun_only == "v4":
         host_delay = "30ms"
@@ -359,6 +436,17 @@ def competing_desktop_paths(*, ipv6=False, fast_ipv6=False, stun_only=None):
                     subprocess.run(ip + ["addr", "add", f"198.18.1.{suffix}/30", "dev", "path0"], check=True)
                     subprocess.run(ip + ["rule", "add", "pref", "80", "to", "198.18.1.0/30",
                                          "lookup", "main"], check=True)
+            # Keep UDP-only trials independent of IPv6 TCP. In the TCP
+            # fixture block UDP, including STUN, and all IPv4 peer traffic.
+            rule = ["ip", "netns", "exec", name, "nft", "insert", "rule", "inet", "lab",
+                    "input", "iifname", "path0", "ip6", "nexthdr"]
+            if tcp:
+                subprocess.run(rule + ["udp", "drop"], check=True)
+                subprocess.run(rule + ["tcp", "ct", "state", "established", "counter"], check=True)
+                subprocess.run(["ip", "netns", "exec", "gw-" + name, "nft", "insert", "rule",
+                                "ip", "fixture", "forward", "iifname", "lan0", "drop"], check=True)
+            else:
+                subprocess.run(rule + ["tcp", "drop"], check=True)
             subprocess.run(ip + ["addr", "add", f"2001:db8:1::{suffix}/64",
                                  "dev", "path0", "nodad"], check=True)
             subprocess.run(["ip", "netns", "exec", name, "nft", "insert", "rule", "inet",

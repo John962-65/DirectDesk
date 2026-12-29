@@ -42,8 +42,10 @@ LIVE_NAT_MODES = (*LOSS_MODES, "ice-nat-recovery", "ice-nat-quality", "ice-nat-n
 STRIDE_MODES = ("ice-nat-stride", "ice-nat-wide", "ice-nat-shift", "ice-nat-skip")
 ALIAS_MODES = {"ice-nat-alias": "client", "ice-nat-host-alias": "host", "ice-nat-two": "client",
                "ice-nat-two-only": "host"}
-TCP_MODES = ("ice-nat-tcp", "ice-nat-tcp-only")
-PROFILE_MODES = (*STRIDE_MODES, *ALIAS_MODES, *TCP_MODES, "ice-nat-pool")
+TCP_OBSERVED = ("ice-nat-tcp-observed", "ice-nat-tcp-mixed")
+TCP_MODES = ("ice-nat-tcp", "ice-nat-tcp-only", "ice-nat-tcp6", *TCP_OBSERVED)
+POOL_MODES = ("ice-nat-pool", "ice-nat-rotate")
+PROFILE_MODES = (*STRIDE_MODES, *ALIAS_MODES, *TCP_MODES, *POOL_MODES)
 MULTI_V6_MODES = ("ice-nat-multi", "ice-nat-v6-backup")
 RACING_NAT_MODES = (*LIVE_NAT_MODES, *PROFILE_MODES, *MULTI_V6_MODES, "ice-nat-sync",
                     "ice-nat-dual", "ice-nat-v6", *HANDSHAKE_MODES, *BLOCK_MODES, *CAMPUS_MODES,
@@ -690,10 +692,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         if not nat and id_mode != "ice-blocked":
             enable_direct()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    if id_mode == "ice-nat-host-alias":
-        # Exercise the reduced budget without modifying the user's limits.
+    if id_mode in ("ice-nat-host-alias", "ice-nat-rotate"):
+        # Apply limits only to the isolated fixture and its children.
+        limit = 640 if id_mode == "ice-nat-rotate" else 256
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (min(256, soft) if soft != resource.RLIM_INFINITY else 256, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(limit, soft) if soft != resource.RLIM_INFINITY else limit, hard))
     os.umask(0o077)
     with tempfile.TemporaryDirectory(
         dir="/tmp"
@@ -746,6 +749,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 if id_mode in LIVE_NAT_MODES:
                     # Only ordinary IPv4 paths are available on this link.
                     pass
+                elif id_mode == "ice-nat-tcp6":
+                    nat_lab.competing_desktop_paths(ipv6=True, tcp=True)
                 elif id_mode in TCP_MODES:
                     nat_lab.simultaneous_tcp()
                     if id_mode == "ice-nat-tcp-only":
@@ -753,8 +758,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                         for side in nat_lab.GATEWAYS:
                             run(["ip", "netns", "exec", "gw-" + side, "nft", "insert", "rule",
                                  "ip", "fixture", "forward", "ip", "protocol", "udp", "drop"])
-                elif id_mode == "ice-nat-pool":
-                    nat_lab.dual_pool_gateways()
+                elif id_mode in POOL_MODES:
+                    nat_lab.dual_pool_gateways(rotate=id_mode == "ice-nat-rotate")
                 elif id_mode in STRIDE_MODES:
                     nat_lab.stride_gateways(id_mode)
                 elif id_mode in ALIAS_MODES:
@@ -907,8 +912,13 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             (defaults.parent / "DirectDesk.toml").write_text('id = "321654987"\n')
         if id_mode:
             authority = display.call("fixture_id_service", race=id_mode == "native", ice=ice, nat=nat,
-                                     lease=id_mode in HOST_LEASES, profile=id_mode in PROFILE_MODES)
+                                     lease=id_mode in HOST_LEASES, profile=id_mode in PROFILE_MODES,
+                                     tcp_observer=id_mode in TCP_OBSERVED)
             directory = "198.18.0.1" if nat else "127.0.0.1"
+            if id_mode in TCP_OBSERVED:
+                directory = nat_lab.WAN
+                sides = ["client"] if id_mode == "ice-nat-tcp-mixed" else list(nat_lab.GATEWAYS)
+                observations = nat_lab.tcp_observer(stack, authority["port"], translated=sides)
             stun = nat_lab.LOSSY_STUN if nat else "127.0.0.1"
             servers = f"stun:{stun}:3478"
             if id_mode == "ice-nat-blocks":
@@ -1254,10 +1264,10 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     time.sleep(5)
                     assert relay_active() and not screen.find("正在尝试 ID 直连")
                 if nat:
-                    over_v6 = id_mode in ("ice-nat-v6", "ice-nat-dtls4", *MULTI_V6_MODES)
+                    over_v6 = id_mode in ("ice-nat-v6", "ice-nat-dtls4", "ice-nat-tcp6", *MULTI_V6_MODES)
                     def packets():
                         if id_mode in TCP_MODES:
-                            return nat_lab.peer_packets(tcp=True)
+                            return nat_lab.peer_packets(tcp=True, ipv6=over_v6)
                         return nat_lab.peer_udp_packets(ipv6=over_v6,
                                                         campus=id_mode in CAMPUS_MODES)
                     def check_retained_aliases(node, minimum, limit):
@@ -1266,7 +1276,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                                                 "list", "set", "ip", "fixture", "offered"]))
                         ports, = [item["set"].get("elem", []) for item in rules["nftables"] if "set" in item]
                         assert minimum <= len(ports) <= limit, "unexpected number of reciprocal aliases"
-                        assert all(isinstance(port, int) and (2048 if id_mode == "ice-nat-pool" else 32768) <= port <= 65535 for port in ports)
+                        assert all(isinstance(port, int) and (2048 if id_mode in POOL_MODES else 32768) <= port <= 65535 for port in ports)
                         # Only sockets in this fixture's private network namespace.
                         # On nomination, exactly the winning alias should survive.
                         def retained_aliases():
@@ -1280,9 +1290,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                         print("PASS bounded UDP aliases and release of all except the active socket", flush=True)
                     if id_mode in ALIAS_MODES:
                         check_retained_aliases(ALIAS_MODES[id_mode], 1, 128 if id_mode == "ice-nat-host-alias" else 448)
-                    if id_mode == "ice-nat-pool":
+                    if id_mode in POOL_MODES:
                         for node in nat_lab.GATEWAYS:
-                            check_retained_aliases(node, 9, 959)
+                            if id_mode == "ice-nat-rotate":
+                                check_retained_aliases(node, 361, 447)
+                            else:
+                                check_retained_aliases(node, 9, 959)
                     if id_mode == "ice-nat-sync":
                         assert nat_lab.simultaneous_pairs() > 0, "direct traffic missed the first-packet gate"
                         print("PASS opposing first UDP checks crossed within the NAT window", flush=True)
@@ -1301,7 +1314,10 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     path = "IPv6" if over_v6 else "both NAT gateways"
                     if id_mode in TCP_MODES:
                         assert nat_lab.peer_udp_packets() == [0, 0], "unexpected UDP direct path"
-                        path = "simultaneous TCP"
+                        if id_mode in TCP_OBSERVED:
+                            assert observations == set(nat_lab.GATEWAYS.values())
+                            print("PASS both peers observed TCP mappings over their own gateway", flush=True)
+                        path = "simultaneous IPv6 TCP" if over_v6 else "simultaneous IPv4 TCP"
                     print(f"PASS post-switch traffic over {path} in both directions", flush=True)
                 assert not screen.find("在这台设备上记住密码", exact=True)
                 assert windows() == [win] and not (root / "client.pid").exists()
@@ -1326,8 +1342,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     print("PASS desktop remained direct after losing standby", flush=True)
                 if id_mode in TCP_MODES:
                     for side in ("client", "host"):
-                        run(["ip", "netns", "exec", "gw-" + side, "nft", "insert", "rule",
-                             "ip", "fixture", "direct", "ip", "protocol", "tcp", "drop"])
+                        if over_v6:
+                            run(["ip", "netns", "exec", side, "nft", "insert", "rule",
+                                 "inet", "lab", "input", "iifname", "path0", "ip6", "nexthdr", "tcp", "drop"])
+                        else:
+                            run(["ip", "netns", "exec", "gw-" + side, "nft", "insert", "rule",
+                                 "ip", "fixture", "direct", "ip", "protocol", "tcp", "drop"])
                     screen.wait("recover after direct TCP loss", lambda: screen.find("中继", exact=True), timeout=8)
                     check_pointer("TCP recovery")
                     assert windows() == [win] and relay_active()
