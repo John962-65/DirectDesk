@@ -24,6 +24,28 @@ import test_guest_msi
 import transport_probe
 
 
+@unittest.skipUnless(os.name == "posix", "X11 desktop fixture")
+class WindowSearchTests(unittest.TestCase):
+    def test_only_stale_x11_snapshots_retry(self):
+        import desktop_e2e
+
+        stale = Mock(returncode=1, stderr=b"BadWindow", stdout=b"33\n")
+        both = Mock(returncode=0, stderr=b"", stdout=b"33\n77\n")
+        empty = Mock(returncode=1, stderr=b"", stdout=b"")
+        with patch.object(desktop_e2e.subprocess, "run", side_effect=[stale, both, empty]) as search:
+            self.assertEqual(desktop_e2e.visible_windows(42), ["33", "77"])
+            self.assertEqual(desktop_e2e.visible_windows(42), [])
+            self.assertEqual(search.call_count, 3)
+        with patch.object(desktop_e2e.subprocess, "run", return_value=stale) as search:
+            with self.assertRaisesRegex(RuntimeError, "window tree"):
+                desktop_e2e.visible_windows(42)
+            self.assertEqual(search.call_count, 3)
+        with patch.object(desktop_e2e.subprocess, "run", return_value=Mock(returncode=1, stderr=b"BadAccess")) as search:
+            with self.assertRaisesRegex(RuntimeError, "window search"):
+                desktop_e2e.visible_windows(42)
+            search.assert_called_once()
+
+
 class TransportProbeTests(unittest.TestCase):
     def test_forward_port_matches_backend_protocol_including_reselection(self):
         class StopAfterSelection(Exception):

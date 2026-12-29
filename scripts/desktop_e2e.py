@@ -167,6 +167,21 @@ def frame_hits(colors, target):
     return sum(count for count, (x, y, z) in colors if abs(x - r) + abs(y - g) + abs(z - b) <= 72)
 
 
+def visible_windows(pid):
+    # A transient X11 window may disappear between xdotool listing the tree
+    # and querying its attributes. Only a BadWindow invalidates that snapshot.
+    args = ["xdotool", "search", "--onlyvisible", "--pid", str(pid), "--name", ".+"]
+    for _ in range(3):
+        result = subprocess.run(args, capture_output=True)
+        if result.returncode == 0:
+            return result.stdout.decode().splitlines()
+        if b"BadWindow" not in result.stderr:
+            if result.returncode == 1 and not result.stderr:
+                return []
+            raise RuntimeError("X11 window search failed")
+    raise RuntimeError("X11 window tree changed during three searches")
+
+
 class Screen:
     def __init__(self, client, *, display=None):
         import pyatspi
@@ -953,19 +968,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         screen = Screen(client)
 
         def windows():
-            p = subprocess.run(
-                [
-                    "xdotool",
-                    "search",
-                    "--onlyvisible",
-                    "--pid",
-                    str(client.pid),
-                    "--name",
-                    ".+",
-                ],
-                capture_output=True,
-            )
-            return p.stdout.decode().splitlines()
+            return visible_windows(client.pid)
 
         win = screen.wait("main window", lambda: next(iter(windows()), None))
         run(
