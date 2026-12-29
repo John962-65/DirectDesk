@@ -29,6 +29,13 @@ def check_linux_codecs():
         raise RuntimeError("Incomplete FFmpeg hardware support: " + ", ".join(sorted(missing)))
 
 
+def check_linux_dbus(binary):
+    # GTK can load AT-SPI after startup when the file chooser opens.
+    table = subprocess.check_output(["nm", "-D", "--defined-only", binary], text=True)
+    if any(line.split()[-1].startswith(("dbus_", "_dbus_")) for line in table.splitlines() if line.strip()):
+        raise RuntimeError("Private D-Bus symbols exported to system GTK modules")
+
+
 FEATURES = "native,hwcodec"
 BUNDLE = ROOT / "build/native"
 
@@ -92,6 +99,8 @@ def build_bundle():
             shutil.copy2(release / "dylib_virtual_display.dll", bundle)
             shutil.copy2(DESKTOP / "src/version.rs", BUNDLE.parent / "windows-version.rs")
         else:
+            if sys.platform == "linux":
+                check_linux_dbus(release / "directdesk")
             shutil.copy2(release / "directdesk", bundle)
         stage(resources / "sidecar", work_dir=work, cache_dir=BUNDLE.parent / "sidecar-cache")
         if sys.platform == "darwin":

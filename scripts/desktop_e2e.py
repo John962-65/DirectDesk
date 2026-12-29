@@ -681,6 +681,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
     with tempfile.TemporaryDirectory(
         dir="/tmp"
     ) as tmp, contextlib.ExitStack() as stack:
+        if id_mode in ("paired", "trusted"):
+            # The host and viewer share one test loopback. Keep the core's
+            # metadata listener port out of the ephemeral client pool until
+            # the receiving owner enables trusted access.
+            metadata_port = stack.enter_context(socket.socket())
+            metadata_port.bind(("127.0.0.1", 41110))
         if nat:
             import nat_lab
             nat_lab.desktop_network(stack, client_tun=id_mode in ("ice-nat-tun", "ice-nat-pmp"),
@@ -1520,7 +1526,19 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             screen.click("远程控制", exact=True)
             key = clipboard().strip().decode()
             assert re.fullmatch(r"[A-Za-z0-9_-]{43}", key)
+            if managed and id_mode == "paired":
+                # A busy endpoint must fail closed, including on the service path.
+                try:
+                    host.call("set_trust_mode", enabled=True)
+                except ValueError as error:
+                    assert str(error) == "set_trust_mode"
+                    assert not host.call("trust_status")["enabled"]
+                else:
+                    raise AssertionError("accepted trust mode with an occupied metadata port")
+                print("PASS occupied metadata port kept trusted access disabled", flush=True)
+            metadata_port.close()
             host.call("set_trust_mode", enabled=True)
+            assert host.call("trust_status")["enabled"]
             host.call("trust_device", peer=node_id, public_key=key)
             if id_mode == "paired":
                 host.call("revoke_trust", peer=node_id)
@@ -1696,7 +1714,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             for reopen in (connect_id, lambda: screen.click("远程桌面 · FixtureReceiver", exact=True)):
                 reopen()
                 screen.wait("same desktop from ID or card", lambda: frame(FRAME_COLORS[1]), timeout=15)
-                assert not screen.find("连接身份未验证") and windows() == [win]
+                assert not screen.find("连接身份未验证"), "reopening a verified session asked for approval"
+                assert windows() == [win], "reopening a session changed the set of visible windows"
                 assert not relay_active() and desktop_ports() == ports
                 screen.click("首页", exact=True)
             print("PASS repeated ID and card share one private desktop and stable forward", flush=True)

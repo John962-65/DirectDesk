@@ -306,6 +306,19 @@ class StageSidecarTests(unittest.TestCase):
         self.assert_installed(self.old)
 
 
+class LinuxLinkTests(unittest.TestCase):
+    def test_vendored_dbus_must_be_private(self):
+        binary = Path("directdesk")
+        with patch("subprocess.check_output") as nm:
+            for name in ("dbus_message_unref", "_dbus_mutex_lock"):
+                nm.return_value = f"01234567 T {name}\n"
+                with self.assertRaisesRegex(RuntimeError, "D-Bus"):
+                    build_backend.check_linux_dbus(binary)
+            nm.return_value = "01234567 T other_symbol\n"
+            build_backend.check_linux_dbus(binary)
+            nm.assert_called_with(["nm", "-D", "--defined-only", binary], text=True)
+
+
 class CodecGateTests(unittest.TestCase):
     def test_missing_vaapi_stops_build(self):
         required = build_backend.REQUIRED_LINUX_CODEC_SYMBOLS
