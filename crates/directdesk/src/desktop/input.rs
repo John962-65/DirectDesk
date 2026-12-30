@@ -7,7 +7,50 @@ use uuid::Uuid;
 pub(super) struct Input {
     buttons: Vec<PointerButton>,
     keys: Vec<String>,
+    pub mac: bool,
+    paste: PasteGesture,
     last: Option<(i32, i32)>,
+}
+
+/// winit consumes the paste key-down even for a file-only selection.
+/// Remember the shortcut until key-up, which can arrive after Ctrl/Cmd-up.
+#[derive(Default)]
+struct PasteGesture {
+    command: Option<std::time::Instant>,
+    handled: bool,
+    pending: Option<std::time::Instant>,
+}
+
+impl PasteGesture {
+    fn observe(&mut self, command: bool) {
+        if command {
+            self.command = Some(std::time::Instant::now());
+        }
+    }
+
+    fn release(&mut self, command: bool) -> bool {
+        let recent = self
+            .command
+            .take()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(350));
+        !std::mem::take(&mut self.handled) && (command || recent)
+    }
+
+    fn send(&mut self, clipboard: &engine::native::FileClipboard, id: Uuid) -> bool {
+        if clipboard.paste(id) {
+            if self.pending.is_none()
+                && matches!(
+                    clipboard.state(),
+                    engine::native::ClipboardState::Sending(_)
+                )
+            {
+                self.pending = Some(std::time::Instant::now());
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
@@ -157,7 +200,27 @@ impl Input {
         self.last = None;
     }
 
-    pub fn send(&mut self, id: Uuid, response: &egui::Response, display: Display) {
+    fn shortcut(&self, id: Uuid, name: &str) {
+        let modifier = if self.mac {
+            Modifiers {
+                mac_cmd: true,
+                command: true,
+                ..Default::default()
+            }
+        } else {
+            Modifiers::CTRL
+        };
+        key(id, name, true, modifier);
+        key(id, name, false, Modifiers::NONE);
+    }
+
+    pub fn send(
+        &mut self,
+        id: Uuid,
+        response: &egui::Response,
+        display: Display,
+        clipboard: &engine::native::FileClipboard,
+    ) {
         let ctx = &response.ctx;
         let (focus, hover, events, modifiers) = ctx.input(|i| {
             (
@@ -167,6 +230,34 @@ impl Input {
                 i.modifiers,
             )
         });
+        if !focus || !response.has_focus() {
+            self.paste = Default::default();
+        } else {
+            self.paste.observe(modifiers.command);
+        }
+        // A slow transfer or a focus change should only publish the files.
+        // Never inject a late paste into a different application.
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                Event::PointerButton { pressed: true, .. } | Event::Key { pressed: true, .. }
+            )
+        }) {
+            self.paste.pending = None;
+        }
+        if clipboard.state() == engine::native::ClipboardState::Pasted
+            && self
+                .paste
+                .pending
+                .take()
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(8))
+            && clipboard.take_paste()
+        {
+            self.shortcut(id, "VK_V");
+        }
+        if !clipboard.state().busy() {
+            self.paste.pending = None;
+        }
         if !focus {
             self.release(id);
             return;
@@ -248,12 +339,27 @@ impl Input {
                         mouse(id, kind, None, offset, modifiers);
                     }
                 }
+                // egui-winit consumes the paste key-down even when a native
+                // file list has no text. Its key-up is still delivered.
+                Event::Key {
+                    key: Key::V,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } if response.has_focus() && !self.keys.iter().any(|k| k == "VK_V") => {
+                    if self.paste.release(modifiers.command) {
+                        self.paste.send(clipboard, id);
+                    }
+                }
                 Event::Key {
                     key: k,
                     pressed,
                     modifiers,
                     ..
                 } => {
+                    if k == Key::V {
+                        self.paste.handled = pressed;
+                    }
                     let released = self
                         .keys
                         .iter()
@@ -286,12 +392,18 @@ impl Input {
                     } else {
                         "VK_X"
                     };
-                    key(id, name, true, Modifiers::CTRL);
-                    key(id, name, false, Modifiers::NONE);
+                    if matches!(event, Event::Copy) {
+                        clipboard.copy(id);
+                    }
+                    self.shortcut(id, name);
                 }
-                Event::Text(value)
-                | Event::Paste(value)
-                | Event::Ime(egui::ImeEvent::Commit(value))
+                Event::Paste(value) if response.has_focus() => {
+                    self.paste.handled = true;
+                    if !self.paste.send(clipboard, id) && !value.is_empty() {
+                        api::session_input_string(id, value);
+                    }
+                }
+                Event::Text(value) | Event::Ime(egui::ImeEvent::Commit(value))
                     if response.has_focus() && !value.is_empty() =>
                 {
                     api::session_input_string(id, value)
@@ -305,6 +417,22 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_paste_accepts_either_release_order_and_suppresses_duplicates() {
+        let mut gesture = PasteGesture::default();
+        assert!(!gesture.release(false));
+        assert!(gesture.release(true));
+        gesture.observe(true);
+        gesture.observe(false);
+        assert!(gesture.release(false));
+        assert!(!gesture.release(false));
+        gesture.observe(true);
+        gesture.handled = true;
+        assert!(!gesture.release(true));
+        gesture.command = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!gesture.release(false));
+    }
+
     #[test]
     fn hover_bursts_preserve_action_boundaries_and_drag_paths() {
         let first = Event::PointerMoved(Pos2::ZERO);

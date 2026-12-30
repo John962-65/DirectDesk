@@ -356,6 +356,57 @@ impl Files {
         Ok(())
     }
 
+    #[cfg(feature = "native")]
+    pub(super) fn send_copy(&mut self, paths: Vec<String>, max_bytes: u64) -> ResultType<()> {
+        self.review_copy(paths)?;
+        let result = (|| {
+            let size = self.copied.as_ref().and_then(|items| {
+                items
+                    .iter()
+                    .try_fold(0u64, |total, item| total.checked_add(item.size))
+            });
+            ensure!(
+                size.is_some_and(|n| n <= max_bytes),
+                "clipboard payload too large"
+            );
+            let (ticket, _) = self.selection.ok_or_else(|| anyhow!("no selection"))?;
+            let session = self.session.ok_or_else(|| anyhow!("offline"))?;
+            self.send(session, ticket, Vec::new())
+        })();
+        self.discard_copy();
+        result
+    }
+
+    #[cfg(feature = "native")]
+    pub(super) fn receive_copy(&mut self, message: Message, max_bytes: u64) -> ResultType<()> {
+        if let Message::Offer { id, items } = &message {
+            let id = *id;
+            ensure!(validate(items)? <= max_bytes, "clipboard payload too large");
+            self.inbound(message)?;
+            let session = self.session.ok_or_else(|| anyhow!("offline"))?;
+            self.accept_to_clipboard(session, id)
+        } else {
+            self.inbound(message)
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(super) fn copy_progress(&self) -> Option<(bool, u8)> {
+        let transfer = self.transfer.as_ref()?;
+        let receiving = matches!(transfer.stage, Stage::Receiving(_));
+        let bytes = match &transfer.stage {
+            Stage::Sending { acknowledged, .. } => *acknowledged,
+            _ => transfer.done,
+        };
+        let percent = bytes.saturating_mul(100) / transfer.total.max(1);
+        Some((receiving, percent.min(100) as u8))
+    }
+
+    #[cfg(feature = "native")]
+    pub(super) fn copy_active(&self) -> bool {
+        self.transfer.is_some()
+    }
+
     pub fn accept_to_clipboard(&mut self, session: Uuid, id: Uuid) -> ResultType<()> {
         let transfer = self
             .transfer

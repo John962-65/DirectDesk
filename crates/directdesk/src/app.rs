@@ -286,6 +286,7 @@ impl App {
                     "ssh" => Some("SSH 启动失败，请检查客户端和对端服务"),
                     "export_diagnostics" => Some("导出失败，请选择可写目录"),
                     "set_password" => Some("无法保存密码，请检查后台服务"),
+                    "save_directory" => Some("保存 ID 与中继设置失败，请检查后台服务"),
                     "lan_enable" => {
                         Some("无法更新跨屏设置，请检查配置目录权限及其他 DirectDesk 窗口")
                     }
@@ -346,6 +347,11 @@ impl App {
                     self.notify("访问设置已保存");
                 }
                 "access" => self.settings.update_access(data),
+                "directory" => self.settings.update_directory(data),
+                "save_directory" => {
+                    self.settings.directory_saved();
+                    self.notify("设置已保存，重启 DirectDesk 后台服务和客户端后生效");
+                }
                 key if key.starts_with("lan_") => {
                     self.lan.receive(key, data, ctx, &mut self.backend)
                 }
@@ -527,7 +533,11 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.sessions.clear();
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.events(ctx);
         if !ctx.input(|i| i.focused) {
             self.home.hide_password();
@@ -536,7 +546,7 @@ impl eframe::App for App {
         self.tabs(ctx);
         let mut open = None;
         for (index, session) in self.sessions.iter_mut().enumerate() {
-            session.update(ctx, self.active == Some(index));
+            session.update(ctx, self.active == Some(index), frame.gl());
         }
         let owner = self.input_owner();
         let desktop = owner.and_then(|index| self.sessions[index].drop_target());

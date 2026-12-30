@@ -7,6 +7,8 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct Tools {
     pub show_chat: bool,
+    pub clipboard: engine::native::FileClipboard,
+    pub playback: super::video::Playback,
     messages: Vec<String>,
     draft: String,
     terminal: String,
@@ -54,37 +56,74 @@ impl Tools {
         self.messages.push(value);
     }
 
-    pub fn toolbar(&mut self, ui: &mut Ui, id: Uuid, current: usize, remote_cursor: &mut bool) {
-        ui.menu_button("画质", |ui| {
-            for (label, mode) in [("流畅", "low"), ("均衡", "balanced"), ("高画质", "best")]
-            {
-                if ui.button(label).clicked() {
-                    api::session_set_image_quality(id, mode.into());
-                    ui.close();
+    fn quality(&self, ui: &mut Ui, id: Uuid, decoded: &str) {
+        let button = ui.button("画质");
+        egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(300.)
+            .show(|ui| {
+                ui.spacing_mut().item_spacing.y = 7.;
+                let quality = api::session_get_image_quality(id).unwrap_or_default();
+                let quality = if quality.is_empty() {
+                    "balanced"
+                } else {
+                    &quality
+                };
+                let mut selected_quality = quality;
+                ui.horizontal(|ui| {
+                    for (label, mode) in [("流畅", "low"), ("均衡", "balanced"), ("高画质", "best")]
+                    {
+                        ui.radio_value(&mut selected_quality, mode, label);
+                    }
+                });
+                if selected_quality != quality {
+                    api::session_set_image_quality(id, selected_quality.into());
                 }
+                ui.separator();
+                ui.strong("目标帧率");
+                let option =
+                    |name: &str| api::session_get_option(id, name.into()).unwrap_or_default();
+                let fps = engine::native::fps_preference(
+                    &option("directdesk-fps"),
+                    &option("custom-fps"),
+                );
+                let mut selected_fps = fps;
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut selected_fps, None, "自动");
+                    for rate in [15, 30, 60] {
+                        ui.radio_value(&mut selected_fps, Some(rate), format!("{rate} FPS"));
+                    }
+                });
+                if selected_fps != fps {
+                    api::session_set_custom_fps(id, selected_fps.unwrap_or(0));
+                }
+                ui.separator();
+                self.playback.show(ui, decoded);
+                theme::note(ui, "静止画面按需更新，拥塞时自动降帧。");
+            });
+    }
+
+    pub fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        id: Uuid,
+        current: usize,
+        cursor: &mut super::cursor::Cursor,
+        decoded: &str,
+    ) {
+        self.quality(ui, id, decoded);
+        ui.menu_button("工具", |ui| {
+            let mut share = self.clipboard.state().active();
+            if ui.checkbox(&mut share, "双向文件剪贴板")
+                .on_hover_text("仅在当前会话生效。在文件管理器中复制，到另一端粘贴。每次最多 128 个普通文件、256 MiB。")
+                .changed() {
+                self.clipboard.enable(id, share);
             }
-            ui.separator();
-            let option = |name: &str| api::session_get_option(id, name.into()).unwrap_or_default();
-            let selected =
-                engine::native::fps_preference(&option("directdesk-fps"), &option("custom-fps"));
-            if ui
-                .selectable_label(selected.is_none(), "自动帧率")
-                .clicked()
-            {
-                api::session_set_custom_fps(id, 0);
+            if share && ui.button("发送剪贴板文件").clicked() {
+                self.clipboard.paste(id);
                 ui.close();
             }
-            for fps in [15, 30, 60] {
-                if ui
-                    .selectable_label(selected == Some(fps), format!("{fps} FPS"))
-                    .clicked()
-                {
-                    api::session_set_custom_fps(id, fps);
-                    ui.close();
-                }
-            }
-        });
-        ui.menu_button("工具", |ui| {
+            ui.separator();
             if ui.button("刷新画面").clicked() {
                 api::session_refresh(id, current);
                 ui.close();
@@ -106,14 +145,45 @@ impl Tools {
                     api::session_toggle_option(id, key.into());
                 }
             }
-            if ui.checkbox(remote_cursor, "显示远端光标").changed() {
+            if ui.checkbox(&mut cursor.remote, "显示远端光标").changed() {
                 api::session_toggle_option(id, "show-remote-cursor".into());
+            }
+            if !cursor.remote && !cursor.embedded {
+                ui.checkbox(&mut cursor.use_shape, "使用远端光标样式")
+                    .on_hover_text("关闭后使用本机系统指针，移动不必等待下一帧。");
             }
             let mut recording = api::session_get_is_recording(id).0;
             if ui.checkbox(&mut recording, "录制会话").changed() {
                 api::session_record_screen(id, recording);
             }
         });
+        use engine::native::ClipboardState;
+        let state = self.clipboard.state();
+        if state.active() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let progress;
+        let status: &str = match state {
+            ClipboardState::Off => "",
+            ClipboardState::Opening => "正在连接文件剪贴板",
+            ClipboardState::Ready => "文件剪贴板已连接",
+            ClipboardState::Sending(p) => {
+                progress = format!("正在发送文件 {p}%");
+                &progress
+            }
+            ClipboardState::Receiving(p) => {
+                progress = format!("正在接收文件 {p}%");
+                &progress
+            }
+            ClipboardState::Copied => "已复制到本机，可粘贴",
+            ClipboardState::Pasted => "已到远端，可右键粘贴",
+            ClipboardState::Failed => "文件复制失败，请使用传输文件",
+            ClipboardState::Unavailable => "文件剪贴板不可用，请检查双方版本和权限",
+        };
+        if !status.is_empty() {
+            theme::note(ui, status);
+        }
         if ui.selectable_label(self.show_chat, "聊天").clicked() {
             self.show_chat = !self.show_chat;
         }

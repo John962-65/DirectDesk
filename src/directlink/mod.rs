@@ -3,6 +3,8 @@ mod attached;
 pub(crate) mod channel;
 mod clipboard;
 pub(crate) mod cross_screen;
+#[cfg(feature = "native")]
+pub(crate) use cross_screen::lan::file_clipboard;
 mod desktop;
 pub(crate) mod directory;
 pub(crate) mod listener;

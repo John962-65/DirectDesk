@@ -1,5 +1,7 @@
 //! Clipboard consent belongs to a single pinned pair. All data and capability
 //! messages go through the same authenticated Noise channel as the pointer.
+#[cfg(feature = "native")]
+pub(crate) mod desktop;
 #[cfg(target_os = "linux")]
 mod incr;
 mod transport;

@@ -1,6 +1,8 @@
 //! Local, consent-based input sharing. Only the interactive desktop
 //! can configure this actor. Its commands are never forwarded to the service.
 mod clipboard;
+#[cfg(feature = "native")]
+pub(crate) use clipboard::desktop as file_clipboard;
 mod discovery;
 mod files;
 mod input;

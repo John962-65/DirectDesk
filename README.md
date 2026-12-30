@@ -30,6 +30,12 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 从使用 21118 的旧版升级时，请同时更新主控端和被控端。首次启动会自动迁移默认端口，保留配对关系、受控开关和已分配的本地转发端口。使用自定义端口的设备需保持两端配置一致。
 
+### 自配 ID 服务器与中继
+
+两端打开 **代理与加速 → ID 服务器与中继 → 自定义 ID 与中继**。输入同一套 RustDesk 兼容的 ID 服务器（hbbs）、中继（hbbr）和服务端的签名公钥（id_ed25519.pub）。地址使用域名或 IP 加端口，例如 `id.example.org:21116` 和 `relay.example.org:21117`。IPv6 地址需加方括号。中继留空时，被控端默认使用 ID 端口加一，主控端采用会话协商的中继地址。只更换中继时保留原 ID 地址和公钥。
+
+保存后请在两端重启 DirectDesk 客户端和后台服务，或重启设备。重新核对本机 ID。应用继续优先尝试直连。可点 **恢复默认配置** 后再次重启。切换签名公钥会切换已保存的设备和登录信息。私网配对使用单独的信令设置。
+
 ### 通过设备 ID 连接
 
 1. 在被控电脑的「远程控制」首页复制「本机 ID」，把它发给对方。两端需使用同一套 RustDesk ID 服务。
@@ -118,14 +124,18 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 - 把鼠标移到指定的本机屏幕外边缘，停留约 180 毫秒。沿相邻边移回本机。四角各留出 24 像素，拖动远端窗口时先松开鼠标再跨回。切换到同一设备的文件标签可继续投放。切回首页、切换设备、断线或撤销控制权限会停止跨屏。远端连续约 3 秒没有响应时，鼠标自动返回本机。重连后请重新开启跨屏。
 - Windows、macOS 和 Linux X11 上，把文件拖到所选屏幕边缘，停留约半秒，看到 DirectDesk 投放区后松开。远控窗口最小化时也能用。所有桌面端均可把文件拖到远控画面。文件窗口通过身份验证后，选择远端目录并点 **发送拖入的文件**，核对接收设备、目标目录和文件清单后确认。切换设备、重新连接或重新开启跨屏后，请重新拖入并确认。待选文件列表仅保存在本机内存，限同一台设备领取一次，90 秒后过期。
-- 也可点 工具栏的 **传输文件**，把本机文件拖入远端目录，或在本机文件管理器中复制后点 **粘贴文件**。每次最多 128 个普通文件。反向传输时选中远端文件，使用下载按钮。
+- 两端升级后，在已加密的远控窗口开启 **工具 → 双向文件剪贴板**。等待「文件剪贴板已连接」。在本机文件管理器复制文件，再在远端文件夹内按粘贴快捷键。反向操作时，在远控画面内选中文件并按复制快捷键，等「已复制到本机，可粘贴」后切回本机文件夹粘贴。Windows 和 Linux 使用 Ctrl+C / Ctrl+V，macOS 使用 ⌘C / ⌘V。
+- 每次最多 128 个普通文件，合计 256 MiB。传输期间保持目标窗口聚焦。大文件若等待较久，请在文件到达后使用目标文件夹的右键粘贴。该功能需要键鼠、剪贴板和文件传输权限，限当前会话。切换标签、关闭共享或断线会清除临时副本，请先完成粘贴。
+- 也可点工具栏的 **传输文件**，把本机文件拖入远端目录，或在本机文件管理器中复制后点 **粘贴文件**。每次最多 128 个普通文件。反向传输时选中远端文件，使用下载按钮。
 - Windows、macOS 和 Linux X11 支持 **Esc** 返回与 **Shift** 加边缘打开文件传输。macOS 需要辅助功能权限。Linux Wayland 需要桌面支持并授权 InputCapture 和 EIS，仅申请鼠标权限。沿原边移回或静止 30 秒即可返回。缺少该接口时可用文件窗口传输，或登录 X11 桌面。相对鼠标模式与跨屏互斥。
 
 ### 弱网和画面流畅度
 
 两端都使用新版 Linux x64、选择自建中继，且中继已经连通双方时，活跃的 UDP 直连连续三次探测超时会让会话暂时走中继。直连连续两次应答后，流量可回到原线路。隔离测试要求从模拟中断到解出新画面在 2 秒内。公网时延、丢包、拥塞和中继负载都会影响恢复速度。
 
-在远控工具栏打开“画质”，选择“自动帧率”。均衡或高画质下，直连可协商最高 60 FPS，切回中继时上限为 30 FPS，恢复直连后重新评估。流畅模式自动限制到 30 FPS。也可按设备选择 15、30 或 60 FPS 上限，切换画质和重连会保留选择。实际帧率仍受中继策略、网络与解码速度限制。发送阻塞时，可调编码器先降码率，持续拥塞时再降帧率。直播预览会丢弃过期的预测帧组并请求新关键帧。原生桌面单窗口纹理渲染会复用解码缓冲区，待显示区只保留最新画面。可在远控工具栏核对帧率、码率和编码格式。高分辨率流畅度还取决于两端硬件、驱动和显示刷新率。
+在远控工具栏打开 **画质**，分别选择 **流畅、均衡、高画质** 和 **自动、15、30、60 FPS**。三种画质都支持直连自动协商至 60 FPS。自动模式在中继线路上以 30 FPS 为上限，恢复直连后重新评估。手动设置按设备保存。网络拥塞、公共服务限制、显示刷新率、采集、编解码和绘制速度都会影响实际帧率。静止画面按需更新。
+
+菜单内可查看实际解码与提交绘制帧率，以及排队、解码和等待绘制耗时。提交绘制统计应用交给渲染器的最新帧。支持的硬件解码路径可直接上传 NV12，渲染不可用时转为 RGBA。工具菜单可切换本机指针和远端光标样式。
 
 ### 远程开机
 
@@ -163,7 +173,7 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Recovery.** Updated Linux x64 peers in self-hosted mode can switch an active UDP session to an already connected gateway after three missed probes. Two successful probes let the original link resume. The isolated test allows two seconds to decode a fresh frame. Internet performance depends on both routes, loss and relay load.
 
-**Video.** The toolbar’s **画质 → 自动帧率** option allows up to 60 FPS on balanced and high-quality direct sessions, including live upgrades from relay. Relay and low-bandwidth modes use a 30 FPS automatic cap. Selecting 15, 30 or 60 FPS saves a per-device ceiling across quality changes and reconnects. Relay policy, link quality and decoder throughput can impose lower limits. A blocked writer first cuts bitrate on an adjustable encoder, then limits FPS if necessary. Live preview discards stale prediction chains and requests a keyframe. Linux sessions with a single texture consumer recycle decoded pixel buffers and keep only the newest frame waiting for display. Use **Show quality monitor** to check the negotiated format and delivered frame rate.
+**Video.** In **画质**, choose smooth, balanced or high quality independently of automatic, 15, 30 or 60 FPS. All presets support automatic 60 FPS on direct paths. Automatic mode limits relayed sessions to 30 FPS and re-evaluates on a live upgrade. Manual targets persist per peer. Check actual decoded and submitted frames, queue, decode and render wait times in the same menu. Static screens use on-demand frames. Congestion, public relay policy, capture rate, codecs and display speed affect the delivered rate. Supported hardware paths upload NV12 directly with RGBA fallback.
 
 **Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **设备设置**. Verify the device public key shown in **安全与访问**, register one fixed target MAC and select **允许此设备请求代发**. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
 
@@ -178,6 +188,8 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 Sessions open as tabs in the same window. Select **最近连接** (Recent connections) to reconnect, checking the device ID. The menu beside **连接** (Connect) offers file transfer, camera, terminal, TCP tunneling and approval requests.
 
 When both updated devices share a private network and the host allows incoming control, DirectDesk can switch to a direct LAN or P2P route before login. It checks the same ID and signing key on both connections. Previously pinned controllers may then use trusted access. Entering the same ID or selecting its matched card returns to the open session.
+
+**Custom directory and relay.** On both computers open **代理与加速 → ID 服务器与中继 → 自定义 ID 与中继**. Enter the same RustDesk-compatible hbbs and hbbr endpoints and the signing public key from id_ed25519.pub. Use a hostname or IP with a port, for example `id.example.org:21116` and `relay.example.org:21117`. Enclose IPv6 literals in brackets. Leaving the relay empty lets the host default to the next port and the viewer follow the advertised relay. Keep the ID server and public key to change just the relay. Restart the background service and app on both devices or reboot, then recheck the ID. Direct connections still take priority. Choose **恢复默认配置** and restart to revert.
 
 **Guest connections.** When native UDP and TCP attempts run together, an encrypted relay that finishes first allows up to 400 ms for the other attempt to establish a direct connection to the same verified host. If it fails or takes longer, login proceeds on the ready relay. Forced relay takes precedence.
 
@@ -220,6 +232,8 @@ Drag files to the chosen edge on the controlling desktop and release over the dr
 **Mouse sharing in a remote session.** Authenticate by ID or a private device card. Choose **鼠标跨屏** (Mouse sharing) in the remote toolbar, select where the remote display sits and enable sharing. Pause at that physical edge for 180 ms. Move back across the seam to return. The corners have a 24 px dead zone. One remote display is active per session. The file tab of the same desktop keeps the drop target active. Returning home, changing devices, disconnecting or losing control permission ends sharing. If the remote desktop goes silent for about three seconds, the pointer returns locally. Enable sharing again after reconnection.
 
 **Platform controls.** Windows, macOS and Linux X11 support **Esc** to return and **Shift** at the edge to open the file window. Grant Accessibility permission on macOS. On Wayland, allow pointer capture through a desktop with InputCapture and EIS. Move back through the seam or let the pointer rest for 30 seconds. The file window also works without the portal.
+
+**Two-way file clipboard.** Update both desktops. In an encrypted remote session select **工具 → 双向文件剪贴板** and wait for the connected indicator. Copy files locally and paste in a focused remote folder, or copy inside the remote view and paste locally after the confirmation. Use Ctrl+C / Ctrl+V (⌘C / ⌘V on macOS). For a slow transfer use the target folder’s Paste menu after delivery. Each selection supports up to 128 regular files totaling 256 MiB. Complete the paste before changing tabs, disabling sharing or disconnecting. The feature needs keyboard, file and clipboard permissions.
 
 **Move files between computers.** On Windows, macOS and Linux X11, drag files to the selected edge and pause for half a second. Release them over the DirectDesk drop target. This also works with the remote window minimized. On all desktops, you can drop files directly onto the remote view with sharing enabled. Choose a destination in the authenticated file window, select **发送拖入的文件** (Send dropped files), review the device, folder and file list, then confirm. After switching devices, reconnecting or restarting sharing, drop the files again. The list is kept in local memory for one use by the matching peer and expires in 90 seconds. You can also select **传输文件** (Transfer files), drop files into the remote folder or copy them locally and select **粘贴文件** (Paste files). Send up to 128 regular files per operation. Use the download action for the reverse direction.
 

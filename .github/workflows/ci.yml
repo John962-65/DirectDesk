@@ -187,7 +187,7 @@ jobs:
             cargo test --locked --release --lib --features "$features" -- --ignored --exact directlink::cross_screen::lan::clipboard::worker::tests::hosted_windows_clipboard_round_trip
           fi
           if [[ "$RUNNER_OS" == Linux ]]; then
-            cargo test --locked --release -p scrap --features hwcodec --lib -- video_locality:: x11::capturer::changes::
+            cargo test --locked --release -p scrap --features hwcodec --lib -- video_locality:: x11::capturer::changes:: nv12::
           fi
       - name: Check installed Windows sidecars and PE imports
         if: runner.os == 'Windows'

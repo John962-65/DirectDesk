@@ -31,7 +31,7 @@ pub(super) enum Enqueue {
 }
 
 pub(super) enum Dequeue {
-    Frame(VideoFrame),
+    Frame(VideoFrame, Instant),
     Refresh,
     Done,
 }
@@ -111,11 +111,11 @@ impl DecodeQueue {
             self.invalidate(now);
             return Dequeue::Refresh;
         }
-        let frame = self.pending.pop_front().unwrap().frame;
+        let pending = self.pending.pop_front().unwrap();
         if self.pending.is_empty() {
             self.seal();
         }
-        Dequeue::Frame(frame)
+        Dequeue::Frame(pending.frame, pending.arrived)
     }
 }
 
@@ -137,13 +137,15 @@ mod tests {
             assert_eq!(queue.push(frame, true, false, now), Enqueue::Quiet);
         }
         assert_eq!(queue.len(), 1);
-        assert!(matches!(queue.take(0, now), Dequeue::Frame(f) if f.display == 500));
+        assert!(
+            matches!(queue.take(0, now), Dequeue::Frame(f, at) if f.display == 500 && at == now)
+        );
         assert_eq!(
             queue.push(VideoFrame::new(), false, false, now),
             Enqueue::Notify(1)
         );
         assert!(matches!(queue.take(0, now), Dequeue::Done));
-        assert!(matches!(queue.take(1, now), Dequeue::Frame(_)));
+        assert!(matches!(queue.take(1, now), Dequeue::Frame(_, _)));
     }
 
     #[test]
@@ -156,7 +158,7 @@ mod tests {
             queue.push(VideoFrame::new(), false, true, now),
             Enqueue::Notify(1)
         );
-        assert!(matches!(queue.take(0, now), Dequeue::Frame(_)));
+        assert!(matches!(queue.take(0, now), Dequeue::Frame(_, _)));
         assert!(matches!(queue.take(0, now), Dequeue::Done));
         queue.invalidate(now);
         assert_eq!(
@@ -168,7 +170,7 @@ mod tests {
             Enqueue::Notify(2)
         );
         assert!(matches!(queue.take(1, now), Dequeue::Done));
-        assert!(matches!(queue.take(2, now), Dequeue::Frame(_)));
+        assert!(matches!(queue.take(2, now), Dequeue::Frame(_, _)));
     }
 
     #[test]
@@ -200,7 +202,7 @@ mod tests {
             Enqueue::Quiet
         );
         for _ in 0..2 {
-            assert!(matches!(queue.take(1, now + RETRY), Dequeue::Frame(_)));
+            assert!(matches!(queue.take(1, now + RETRY), Dequeue::Frame(_, _)));
         }
         assert!(matches!(queue.take(1, now + RETRY), Dequeue::Done));
     }
@@ -220,7 +222,7 @@ mod tests {
                 for _ in 0..2 {
                     assert!(matches!(
                         queue.take(0, now + LIVE_BUDGET),
-                        Dequeue::Frame(_)
+                        Dequeue::Frame(_, _)
                     ));
                 }
             } else {

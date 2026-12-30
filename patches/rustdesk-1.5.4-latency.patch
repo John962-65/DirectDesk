@@ -1,0 +1,647 @@
+diff --git a/libs/scrap/src/x11/capturer.rs b/libs/scrap/src/x11/capturer.rs
+--- a/libs/scrap/src/x11/capturer.rs
++++ b/libs/scrap/src/x11/capturer.rs
+@@ -67,7 +67,7 @@
+ 
+         let c = Capturer {
+             #[cfg(target_os = "linux")]
+-            changes: if pixel_width == 4 && size >= 2560 * 1440 * 4 {
++            changes: if pixel_width == 4 && size >= 1280 * 720 * 4 {
+                 changes::Changes::new(display.root())
+             } else {
+                 None
+@@ -183,8 +183,11 @@
+             return Err(io::ErrorKind::InvalidData.into());
+         }
+ 
++        // On interactive desktops prefetching at the start of the frame
++        // period gives the encoder last tick's mouse position. Only overlap
++        // the grab with encoding at 4K, where the work can exceed one tick.
+         if self.have_previous
+-            && self.size >= 2560 * 1440 * 4
++            && self.size >= 3840 * 2160 * 4
+             && interval <= Duration::from_millis(21)
+         {
+             if let Some(next) = self.next_region() {
+diff --git a/libs/scrap/src/lib.rs b/libs/scrap/src/lib.rs
+--- a/libs/scrap/src/lib.rs
++++ b/libs/scrap/src/lib.rs
+@@ -5,6 +5,7 @@
+ pub use hbb_common::libc;
+ #[cfg(target_os = "linux")]
+ pub mod video_locality;
++pub mod nv12;
+ #[cfg(dxgi)]
+ extern crate winapi;
+ 
+diff --git a/libs/scrap/src/common/codec.rs b/libs/scrap/src/common/codec.rs
+--- a/libs/scrap/src/common/codec.rs
++++ b/libs/scrap/src/common/codec.rs
+@@ -101,6 +101,8 @@
+ }
+ 
+ pub struct Decoder {
++    /// Opt in only for a native viewer. An empty buffer indicates RGB output.
++    pub native_nv12: Option<Vec<u8>>,
+     vp8: Option<VpxDecoder>,
+     vp9: Option<VpxDecoder>,
+     av1: Option<AomDecoder>,
+@@ -602,6 +604,7 @@
+             log::info!("create {format:?} decoder success");
+         }
+         Decoder {
++            native_nv12: None,
+             vp8,
+             vp9,
+             av1,
+@@ -641,6 +644,9 @@
+         _pixelbuffer: &mut bool,
+         chroma: &mut Option<Chroma>,
+     ) -> ResultType<bool> {
++        if let Some(packed) = self.native_nv12.as_mut() {
++            packed.clear();
++        }
+         match frame {
+             video_frame::Union::Vp8s(vp8s) => {
+                 if let Some(vp8) = &mut self.vp8 {
+@@ -673,7 +679,9 @@
+                 }
+                 #[cfg(feature = "hwcodec")]
+                 if let Some(decoder) = &mut self.h264_ram {
+-                    return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420);
++                    return Decoder::handle_hwram_video_frame(
++                        decoder, h264s, rgb, &mut self.i420, self.native_nv12.as_mut(),
++                    );
+                 }
+                 Err(anyhow!("don't support h264!"))
+             }
+@@ -687,7 +695,9 @@
+                 }
+                 #[cfg(feature = "hwcodec")]
+                 if let Some(decoder) = &mut self.h265_ram {
+-                    return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420);
++                    return Decoder::handle_hwram_video_frame(
++                        decoder, h265s, rgb, &mut self.i420, self.native_nv12.as_mut(),
++                    );
+                 }
+                 Err(anyhow!("don't support h265!"))
+             }
+@@ -774,12 +784,13 @@
+         frames: &EncodedVideoFrames,
+         rgb: &mut ImageRgb,
+         i420: &mut Vec<u8>,
++        mut _packed: Option<&mut Vec<u8>>,
+     ) -> ResultType<bool> {
+         let mut ret = false;
+         for h264 in frames.frames.iter() {
+             #[cfg(any(target_os = "linux", windows))]
+             {
+-                ret |= decoder.decode_rgb(&h264.data, rgb, i420)?;
++                ret |= decoder.decode_rgb(&h264.data, rgb, i420, _packed.as_deref_mut())?;
+             }
+             #[cfg(not(any(target_os = "linux", windows)))]
+             for image in decoder.decode(&h264.data)? {
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -80,7 +80,16 @@
+                     pixfmt: DEFAULT_PIXFMT,
+                     align: HW_STRIDE_ALIGN as _,
+                     kbs: bitrate as i32,
+-                    fps: DEFAULT_FPS,
++                    // VAAPI rate control uses this as its nominal cadence.
++                    // Screen QoS still decides when a frame is captured.
++                    fps: if cfg!(target_os = "linux")
++                        && config.name.ends_with("_vaapi")
++                        && config.keyframe_interval.is_none()
++                    {
++                        60
++                    } else {
++                        DEFAULT_FPS
++                    },
+                     gop,
+                     // On large Linux desktops NVENC p1 reduces the time spent
+                     // holding the capture thread. Keep explicit high quality
+@@ -387,6 +396,7 @@
+         data: &[u8],
+         rgb: &mut ImageRgb,
+         i420: &mut Vec<u8>,
++        mut packed: Option<&mut Vec<u8>>,
+     ) -> ResultType<bool> {
+         #[cfg(target_os = "linux")]
+         let _locality =
+@@ -405,6 +415,18 @@
+                 || suv < ((width + 1) & !1)
+             {
+                 return;
++            }
++            if let Some(buffer) = packed.as_deref_mut() {
++                buffer.clear();
++                if crate::nv12::pack(
++                    buffer, width as usize, height as usize,
++                    y, sy as usize, uv, suv as usize,
++                ) {
++                    rgb.w = width as usize;
++                    rgb.h = height as usize;
++                    converted = true;
++                    return;
++                }
+             }
+             let f = match rgb.fmt() {
+                 ImageFormat::ARGB => NV12ToARGB,
+@@ -475,6 +497,9 @@
+             .map_err(|e| anyhow!("decode failed: {e}"))?;
+         for frame in owned.iter() {
+             HwRamDecoderImage { frame }.to_fmt(rgb, i420)?;
++            if let Some(buffer) = packed.as_deref_mut() {
++                buffer.clear();
++            }
+             converted = true;
+         }
+         Ok(converted)
+diff --git a/src/client.rs b/src/client.rs
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -16,7 +16,6 @@
+ use serde::{Deserialize, Serialize};
+ use std::{
+     collections::HashMap,
+-    ffi::c_void,
+     net::SocketAddr,
+     ops::Deref,
+     str::FromStr,
+@@ -1052,6 +1051,10 @@
+                             is_local = ph.is_local();
+                             signed_id_pk = ph.pk.into();
+                             relay_server = ph.relay_server;
++                            #[cfg(feature = "native")]
++                            {
++                                relay_server = crate::directlink::directory::select_relay(&rendezvous_server, relay_server);
++                            }
+                             peer_addr = AddrMangle::decode(&ph.socket_addr);
+                             feedback = ph.feedback;
+                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
+@@ -1077,6 +1080,12 @@
+                         }
+                     }
+                     Some(rendezvous_message::Union::RelayResponse(rr)) => {
++                        #[cfg(feature = "native")]
++                        let rr = {
++                            let mut rr = rr;
++                            rr.relay_server = crate::directlink::directory::select_relay(&rendezvous_server, rr.relay_server);
++                            rr
++                        };
+                         log::info!(
+                             "relay requested from peer, time used: {:?}, relay_server: {}",
+                             start.elapsed(),
+@@ -4120,7 +4129,7 @@
+     chroma: Arc<RwLock<Option<Chroma>>>,
+     video_callback: F,
+ ) where
+-    F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
++    F: 'static + FnMut(usize, &mut VideoHandler, bool, std::time::Instant, std::time::Instant) + Send,
+     T: InvokeUiSession,
+ {
+     let mut video_callback = video_callback;
+@@ -4140,8 +4149,8 @@
+                 match data {
+                     MediaData::VideoQueue(batch) => loop {
+                         let outcome = video_queue.write().unwrap().take(batch, std::time::Instant::now());
+-                        let vf = match outcome {
+-                            Dequeue::Frame(frame) => frame,
++                        let (vf, received) = match outcome {
++                            Dequeue::Frame(frame, received) => (frame, received),
+                             Dequeue::Done => break,
+                             Dequeue::Refresh => {
+                                 session.refresh_video(display as _);
+@@ -4165,14 +4174,11 @@
+                             let mut pixelbuffer = true;
+                             let mut tmp_chroma = None;
+                             let format_changed = handler.decoder.format() != format;
++                            #[cfg(feature = "native")]
++                            handler.decoder.native_nv12.get_or_insert_with(Vec::new);
+                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                                 Ok(true) => {
+-                                    video_callback(
+-                                        display,
+-                                        &mut handler.rgb,
+-                                        handler.texture.texture,
+-                                        pixelbuffer,
+-                                    );
++                                    video_callback(display, handler, pixelbuffer, received, start);
+ 
+                                     // chroma
+                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
+@@ -5169,6 +5175,8 @@
+ pub enum Data {
+     #[cfg(feature = "native")]
+     DirectDeskAutomaticRoute,
++    #[cfg(feature = "native")]
++    DesktopFiles(crate::directlink::file_clipboard::Command),
+     Close,
+     RejectInsecureConnection,
+     Login((String, String, String, bool)),
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -62,7 +62,6 @@
+ use scrap::CodecFormat;
+ use std::{
+     collections::{HashMap, HashSet},
+-    ffi::c_void,
+     num::NonZeroI64,
+     path::PathBuf,
+     sync::{
+@@ -91,6 +90,8 @@
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     initial_clipboard_pending: bool,
+     first_frame: bool,
++    #[cfg(feature = "native")]
++    desktop_files: crate::directlink::file_clipboard::Bridge,
+     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+     client_conn_id: i32, // used for file clipboard
+     data_count: Arc<AtomicUsize>,
+@@ -143,6 +144,8 @@
+             #[cfg(not(any(target_os = "android", target_os = "ios")))]
+             initial_clipboard_pending: false,
+             first_frame: false,
++            #[cfg(feature = "native")]
++            desktop_files: Default::default(),
+             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+             client_conn_id: 0,
+             data_count: Arc::new(AtomicUsize::new(0)),
+@@ -359,12 +362,30 @@
+                                 break;
+                             }
+                         }
++                        _ = async {
++                            #[cfg(feature = "native")]
++                            self.desktop_files.wait().await;
++                            #[cfg(not(feature = "native"))]
++                            std::future::pending::<()>().await;
++                        } => {
++                            #[cfg(feature = "native")]
++                            if let Some(msg) = self.desktop_files.tick(self.desktop_files_allowed(&peer)) {
++                                if peer.send(&msg).await.is_err() { break; }
++                            }
++                        }
+                         d = self.receiver.recv() => {
+                             if let Some(d) = d {
+                                 #[cfg(feature = "native")]
+                                 if matches!(d, Data::DirectDeskAutomaticRoute) {
+                                     if self.first_frame && !direct && peer.is_secured() {
+                                         handoff.restore_automatic_route(&self.handler);
++                                    }
++                                    continue;
++                                }
++                                #[cfg(feature = "native")]
++                                if let Data::DesktopFiles(command) = d {
++                                    if let Some(msg) = self.desktop_files.command(command, self.desktop_files_allowed(&peer)) {
++                                        if peer.is_secured() && peer.send(&msg).await.is_err() { break; }
+                                     }
+                                     continue;
+                                 }
+@@ -481,11 +502,9 @@
+ 
+                             let fps = self.video_threads.iter().map(|(k, v)| {
+                                 // Correcting the inaccuracy of status_timer
+-                                (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
++                                let decoded = std::mem::take(&mut *v.frame_count.write().unwrap());
++                                (*k, (decoded as i32 * 1000 + elapsed as i32 / 2) / elapsed as i32)
+                             }).collect::<HashMap<usize, i32>>();
+-                            self.video_threads.iter().for_each(|(_, v)| {
+-                                *v.frame_count.write().unwrap() = 0;
+-                            });
+                             self.fps_control(direct, fps.clone(), &mut peer).await;
+                             let chroma = self.chroma.read().unwrap().clone();
+                             let chroma = match chroma {
+@@ -1695,6 +1714,10 @@
+             .min()
+             .flatten();
+         let limited_fps = match min_decode_fps {
++            // A decoder keeping pace with an empty queue does not need
++            // a second 10% throttle. Back off if work actually accumulates.
++            #[cfg(feature = "native")]
++            Some(fps) if direct && max_queue_len <= 1 && fps >= custom_fps => custom_fps,
+             Some(fps) if direct => (fps * 9 / 10).min(custom_fps),
+             Some(fps) => (fps * 4 / 5).min(custom_fps),
+             None if route_changed => custom_fps,
+@@ -1717,7 +1740,11 @@
+             }
+             if len <= 1 {
+                 ctl.idle_counter += 1;
+-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
++                let recovered = cfg!(feature = "native") && direct
++                    && limited_fps == custom_fps && last_auto_fps < custom_fps;
++                if (recovered && ctl.idle_counter >= 2)
++                    || (ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps)
++                {
+                     return Some(true);
+                 }
+             }
+@@ -1791,9 +1818,28 @@
+         return false;
+     }
+ 
++    #[cfg(feature = "native")]
++    fn desktop_files_allowed(&self, peer: &Stream) -> bool {
++        let session = &self.handler;
++        self.first_frame && session.is_default() && peer.is_secured()
++            && *session.server_keyboard_enabled.read().unwrap()
++            && *session.server_file_transfer_enabled.read().unwrap()
++            && *session.server_clipboard_enabled.read().unwrap()
++            && !session.get_toggle_option("disable-clipboard".into())
++            && !session.get_toggle_option("view-only".into())
++    }
++
+     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+             match msg_in.union {
++                #[cfg(feature = "native")]
++                Some(message::Union::DirectdeskFiles(data)) => {
++                    if self.first_frame && peer.is_secured() {
++                        if let Some(msg) = self.desktop_files.receive(&data, self.desktop_files_allowed(peer), false) {
++                            return peer.send(&msg).await.is_ok();
++                        }
++                    }
++                }
+                 Some(message::Union::VideoFrame(vf)) => {
+                     if !self.first_frame {
+                         self.first_frame = true;
+@@ -3007,16 +3053,22 @@
+             video_queue,
+             decode_fps,
+             self.chroma.clone(),
+-            move |display: usize,
+-                  data: &mut scrap::ImageRgb,
+-                  _texture: *mut c_void,
+-                  pixelbuffer: bool| {
++            move |display, video, pixelbuffer, _received, _started| {
+                 *frame_count.write().unwrap() += 1;
+                 if pixelbuffer {
+-                    handler.on_rgba(display, data);
++                    #[cfg(feature = "native")]
++                    handler.on_native_frame(crate::native::Decoded {
++                        display,
++                        rgb: &mut video.rgb,
++                        nv12: video.decoder.native_nv12.as_mut(),
++                        received: _received,
++                        started: _started,
++                    });
++                    #[cfg(not(feature = "native"))]
++                    handler.on_rgba(display, &mut video.rgb);
+                 } else {
+                     #[cfg(all(feature = "vram", feature = "flutter"))]
+-                    handler.on_texture(display, _texture);
++                    handler.on_texture(display, video.texture.texture);
+                 }
+             },
+         );
+@@ -3354,6 +3406,31 @@
+         }
+     }
+ 
++    #[cfg(feature = "native")]
++    #[tokio::test]
++    async fn healthy_decoder_and_near_cap_recovery_reach_sixty() {
++        let (mut remote, mut peer, mut far) = remote_and_peer().await;
++        let (video_sender, _receiver) = std::sync::mpsc::channel();
++        remote.video_threads.insert(0, VideoThread {
++            video_queue: Default::default(),
++            video_sender,
++            decode_fps: Arc::new(RwLock::new(Some(60))),
++            frame_count: Default::default(),
++            fps_control: Default::default(),
++        });
++        *remote.handler.lc.read().unwrap().custom_fps.lock().unwrap() = Some(60);
++        for previous in [None, Some(58)] {
++            remote.last_auto_fps = previous;
++            remote.video_threads.get_mut(&0).unwrap().fps_control.idle_counter = 0;
++            for _ in 0..2 {
++                remote.fps_control(true, HashMap::from([(0, 59)]), &mut peer).await;
++            }
++            let packet = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
++            let msg = Message::parse_from_bytes(&packet).unwrap();
++            assert_eq!(msg.misc().option().custom_fps, 60);
++        }
++    }
++
+     #[tokio::test]
+     async fn manual_fps_update_allows_the_same_automatic_limit_again() {
+         let (mut remote, mut peer, mut far) = remote_and_peer().await;
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -1783,6 +1783,9 @@
+     fn update_block_input_state(&self, on: bool);
+     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
+     fn adapt_size(&self);
++    #[cfg(feature = "native")]
++    fn on_native_frame(&self, frame: crate::native::Decoded<'_>);
++    #[cfg(not(feature = "native"))]
+     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
+     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
+     #[cfg(any(target_os = "android", target_os = "ios"))]
+diff --git a/src/flutter.rs b/src/flutter.rs
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -882,14 +882,15 @@
+ 
+     #[inline]
+     #[cfg(feature = "native")]
+-    fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
++    fn on_native_frame(&self, frame: crate::native::Decoded<'_>) {
++        let display = frame.display;
+         let handlers = self.session_handlers.read().unwrap();
+         for handler in handlers.values() {
+             if handlers.len() > 1 && !handler.displays.contains(&display) {
+                 continue;
+             }
+             if let Some(stream) = &handler.event_stream {
+-                stream.frame(display, rgba);
++                stream.frame(frame);
+                 break;
+             }
+         }
+diff --git a/libs/base/protos/message.proto b/libs/base/protos/message.proto
+--- a/libs/base/protos/message.proto
++++ b/libs/base/protos/message.proto
+@@ -1054,5 +1054,7 @@
+     // A 16-byte trial ID followed by a bounded endpoint or trickled candidate.
+     bytes directdesk_ice = 40;
+     bytes directdesk_guest_prepare = 41;
+-  }
+-}
++    // Authenticated desktop file clipboard. Old clients ignore this extension.
++    bytes directdesk_files = 42;
++  }
++}
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -776,6 +776,8 @@
+ 
+         #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+         let mut handoff = crate::directlink::route::handoff::Host::default();
++        #[cfg(feature = "native")]
++        let mut desktop_files = crate::directlink::file_clipboard::Bridge::default();
+         let mut manual_disconnect = false;
+         loop {
+             tokio::select! {
+@@ -784,6 +786,17 @@
+                 // Both end an unauthorized connection at once, not on the next timer tick:
+                 // told to go to make room, or past the grace for its authorization. Neither
+                 // fires once the connection has authorized.
++                _ = async {
++                    #[cfg(feature = "native")]
++                    desktop_files.wait().await;
++                    #[cfg(not(feature = "native"))]
++                    std::future::pending::<()>().await;
++                } => {
++                    #[cfg(feature = "native")]
++                    if let Some(msg) = desktop_files.tick(conn.desktop_files_allowed()) {
++                        if conn.stream.send(&msg).await.is_err() { break; }
++                    }
++                }
+                 _ = unauthorized_evicted(&conn.unauthorized_id) => {
+                     conn.on_close("Timeout", true).await;
+                     break;
+@@ -1100,6 +1113,15 @@
+                                 last_recv_time = Instant::now();
+                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
+                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
++                                    #[cfg(feature = "native")]
++                                    if let Some(message::Union::DirectdeskFiles(data)) = &msg_in.union {
++                                        if conn.authorized && conn.is_authed_remote_conn() && conn.stream.is_secured() {
++                                            if let Some(msg) = desktop_files.receive(data, conn.desktop_files_allowed(), true) {
++                                                if conn.stream.send(&msg).await.is_err() { break; }
++                                            }
++                                        }
++                                        continue;
++                                    }
+                                     #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+                                     if conn.authorized && conn.is_authed_remote_conn() && conn.hash.directdesk_handoff {
+                                         use crate::directlink::route::handoff::Outcome;
+@@ -2534,6 +2556,12 @@
+             let msg = MouseEvent { mask, ..Default::default() };
+             self.input_mouse(msg, self.inner.id(), String::new(), 0, true, false);
+         }
++    }
++
++    #[cfg(feature = "native")]
++    fn desktop_files_allowed(&self) -> bool {
++        self.authorized && self.is_authed_remote_conn() && self.stream.is_secured()
++            && self.file && self.clipboard_enabled() && self.peer_keyboard_enabled()
+     }
+ 
+     fn peer_keyboard_enabled(&self) -> bool {
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -65,6 +65,8 @@
+ pub const OPTION_REFRESH: &'static str = "refresh";
+ 
+ mod static_refresh;
++#[cfg(all(feature = "native", feature = "hwcodec", target_os = "linux"))]
++mod x11_pipeline;
+ 
+ #[cfg(windows)]
+ const DXGI_RECOVERY_LIMIT: usize = 3;
+@@ -772,6 +774,10 @@
+         capture_height,
+     );
+     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
++    #[cfg(all(feature = "native", feature = "hwcodec", target_os = "linux"))]
++    let mut pipeline = vs.source.is_monitor()
++        .then(|| x11_pipeline::Pipeline::open(&c, &encoder_cfg, encoder.yuvfmt()))
++        .flatten();
+     let mut deadline = Instant::now();
+     #[cfg(all(test, target_os = "linux", feature = "flutter", feature = "hwcodec"))]
+     if let EncoderCfg::HWRAM(hw) = &encoder_cfg {
+@@ -850,15 +856,35 @@
+ 
+         let time = now - start;
+         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+-        let res = match c.frame(spf) {
++        let prepared: Option<std::io::Result<()>> = None;
++        #[cfg(all(feature = "native", feature = "hwcodec", target_os = "linux"))]
++        let prepared = if let Some(worker) = pipeline.as_mut() {
++            if SCREENSHOTS.lock().unwrap().contains_key(&(vs.source, display_idx)) {
++                pipeline = None;
++                None
++            } else {
++                let result = worker.take(&mut yuv);
++                if result.is_none() {
++                    pipeline = None;
++                }
++                result
++            }
++        } else {
++            prepared
++        };
++        let captured_frame = match prepared {
++            Some(result) => result.map(|_| None),
++            None => c.frame(spf).map(Some),
++        };
++        let res = match captured_frame {
+             Ok(frame) => {
+                 repeat_encode_counter = 0;
+-                if frame.valid() {
++                if frame.as_ref().is_none_or(|f| f.valid()) {
+                     let screenshot_key = (vs.source, display_idx);
+-                    let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
+-                    if let Some(mut screenshot) = screenshot {
++                    let screenshot = frame.as_ref().and_then(|_| SCREENSHOTS.lock().unwrap().remove(&screenshot_key));
++                    if let (Some(frame), Some(mut screenshot)) = (&frame, screenshot) {
+                         let restore_vram = screenshot.restore_vram;
+-                        let (msg, w, h, data) = match &frame {
++                        let (msg, w, h, data) = match frame {
+                             scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
+                                 Ok(rgba) => ("".to_owned(), f.width(), f.height(), rgba),
+                                 Err(e) => {
+@@ -903,7 +929,14 @@
+ 
+                     #[cfg(all(test, target_os = "linux", feature = "flutter"))]
+                     let captured = now.elapsed();
+-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
++                    let frame = match frame.as_ref() {
++                        Some(frame) => frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?,
++                        None => EncodeInput::YUV(&yuv),
++                    };
++                    #[cfg(all(feature = "native", feature = "hwcodec", target_os = "linux"))]
++                    if let Some(worker) = pipeline.as_mut() {
++                        worker.overlap(deadline, spf);
++                    }
+                     static_refresh.on_frame(&frame);
+                     #[cfg(all(test, target_os = "linux", feature = "flutter"))]
+                     let converted = now.elapsed();
+@@ -927,9 +960,12 @@
+                         if sample.1.len() >= 1200 {
+                             sample.1.pop_front();
+                         }
++                        let stages = (captured, converted - captured);
++                        #[cfg(all(feature = "native", feature = "hwcodec"))]
++                        let stages = pipeline.as_ref().map(|p| p.stages).unwrap_or(stages);
+                         sample.1.push_back([
+-                            captured.as_micros() as u64,
+-                            (converted - captured).as_micros() as u64,
++                            stages.0.as_micros() as u64,
++                            stages.1.as_micros() as u64,
+                             (encoded - converted).as_micros() as u64,
+                         ]);
+                     }
+@@ -1086,7 +1122,13 @@
+             #[cfg(target_os = "linux")]
+             if would_block_count > 0
+                 && frame_controller.send_conn_ids.is_empty()
+-                && c.wait_for_damage(deadline - finished)
++                && {
++                    #[cfg(all(feature = "native", feature = "hwcodec"))]
++                    let woken = pipeline.as_mut().map(|worker| worker.wait(deadline));
++                    #[cfg(not(all(feature = "native", feature = "hwcodec")))]
++                    let woken: Option<bool> = None;
++                    woken.unwrap_or_else(|| c.wait_for_damage(deadline - finished))
++                }
+             {
+                 deadline = Instant::now();
+                 continue;

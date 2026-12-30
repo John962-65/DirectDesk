@@ -87,6 +87,12 @@ Sharing starts with an explicit action in an authenticated desktop that grants m
 
 A drop on the screen edge or remote view keeps up to 128 local file references in memory for up to 90 seconds. Only a file window authenticated to the same peer can claim them. The user reviews the device, directory and file list before sending. DirectDesk checks the selected file tab, destination, transfer permissions and connection round again at confirmation. Restarting screen sharing invalidates the previous activation’s pending confirmation. Pasting and dropping directly into a remote folder use the file window’s own permissions.
 
+The two-way file clipboard requires explicit viewer activation in an encrypted desktop session with keyboard, file and clipboard access. One-way policies take precedence. A paste sends a bounded list of local ordinary files. A copy requests the next file selection on the controlled desktop for up to three seconds. Other local copies during this interval can be shared, so enable this only with a trusted operator. The receiver creates temporary files under a private directory using validated base names. It loads at most 128 files and 256 MiB per selection. Finish pasting before leaving the tab or disconnecting. Revocation removes the staged files. Copies already saved elsewhere persist.
+
+## Custom ID directory and relay
+
+Trust the operator of the selected hbbs and hbbr and verify the signing public key out of band. Keep the signing private key on the server. Changing the directory replaces the identity authority for ID sessions after a service and client restart. Saved peer credentials are scoped by signing public key. The explicit relay override applies only to that directory, and private network pairing is separate. Restoring the deployment defaults also requires a restart.
+
 ## Wake authorization
 
 A local wake request broadcasts a standard 102-byte Wake-on-LAN packet to UDP port 9 on active, directly connected private IPv4 networks with broadcast support and a prefix length of 16 through 30. DirectDesk excludes its overlay. The MAC address is visible to other hosts on these LANs. A Magic Packet carries no secret and provides no proof that a machine powered on.

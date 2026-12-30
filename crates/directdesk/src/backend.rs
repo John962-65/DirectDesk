@@ -15,6 +15,8 @@ pub enum Action {
     SetPassword(Zeroizing<String>),
     Options(Vec<(String, String)>),
     AccessSettings,
+    ReadDirectory,
+    SaveDirectory(Option<engine::native::Directory>),
     Refresh,
 }
 
@@ -34,6 +36,11 @@ impl Action {
                 for (key, value) in options {
                     api::main_set_option(key, value)?;
                 }
+                return Ok(Value::Null);
+            }
+            Self::ReadDirectory => return Ok(json!(engine::native::Directory::editor())),
+            Self::SaveDirectory(profile) => {
+                engine::native::Directory::save(profile)?;
                 return Ok(Value::Null);
             }
             Self::AccessSettings => {

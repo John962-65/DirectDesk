@@ -1,0 +1,204 @@
+"""Desktop input-to-visible measurements on the two isolated X11 displays."""
+import ctypes as ct
+import json
+import math
+import os
+import statistics
+import time
+
+from video_bench import animation
+
+
+def report(label, samples):
+    samples = sorted(samples)
+    print("INTERACTION", label, json.dumps({
+        "samples": len(samples),
+        "median_ms": round(statistics.median(samples), 1),
+        "p95_ms": round(samples[math.ceil(len(samples) * .95) - 1], 1),
+    }), flush=True)
+
+
+
+def quality_controls(screen, host, remote, resolution, window, check_standby):
+    """Use actual pointer clicks and verify the sender, selection and measured FPS."""
+    import re
+    width, height = map(int, resolution.split("x"))
+
+    def press(name):
+        screen.focus_editor(window, name)
+
+    def checked(name):
+        item = screen.find(name, exact=True)
+        return item and item.getState().contains(screen.at.STATE_CHECKED)
+
+    def wait_selection(name):
+        screen.wait("checked " + name, lambda: checked(name), timeout=4)
+
+    def readings():
+        row = screen.find("实际解码")
+        found = row and re.search(r"实际解码 (\d+) FPS · 提交绘制 (\d+) FPS", row.name or "")
+        return tuple(map(int, found.groups())) if found else None
+
+    press("画质")
+    screen.see("目标帧率")
+    for fps in [15, 30, 60]:
+        label = f"{fps} FPS"
+        press(label)
+        wait_selection(label)
+        screen.wait("sender applied " + label, lambda: host.call("fixture_qos")["fps"] == fps,
+                    timeout=12)
+    check_standby()
+    with animation(width, height, display=remote):
+        for name, key in [("流畅", "Low"), ("均衡", "Balanced"), ("高画质", "Best")]:
+            press(name)
+            wait_selection(name)
+            wait_selection("60 FPS")
+            screen.wait("sender applied " + key, lambda: host.call("fixture_qos")["quality"] == key,
+                        timeout=5)
+            screen.wait("moving desktop", lambda: (readings() or (0, 0))[0] > 5, timeout=10)
+            time.sleep(2)
+            decoded, painted = [], []
+            for _ in range(6):
+                time.sleep(1)
+                decoded_fps, paint_fps = screen.wait("current frame rates", readings, timeout=2)
+                decoded.append(decoded_fps)
+                painted.append(paint_fps)
+            path = "NV12" if screen.find("NV12") else "RGBA"
+            print("QUALITY", key, path, "decoder", decoded, "paint", painted,
+                  "encoder", host.call("fixture_encoder"), flush=True)
+            check_standby()
+            assert statistics.median(decoded) > 30, "motion stalled at 30 FPS"
+            assert statistics.median(painted) > 30, "rendering stalled at 30 FPS"
+        press("画质")
+        screen.wait("menu dismissed", lambda: not screen.find("目标帧率"), timeout=3)
+        press("画质")
+        wait_selection("高画质")
+        wait_selection("60 FPS")
+        press("均衡")
+        wait_selection("均衡")
+        press("画质")
+        screen.wait("menu dismissed", lambda: not screen.find("目标帧率"), timeout=3)
+    print("PASS quality selection and 15/30/60 FPS changes on the live desktop", flush=True)
+
+
+def interaction(screen, host, remote, resolution, window, check_standby):
+    """Change a patch only when the *receiver* sees the new input.
+
+    A single monotonic clock covers both ends. The final sample is taken
+    from the release client's visible X11 pixels, after decode and paint.
+    No screen data, keystrokes or connection details leave the sandbox.
+    """
+    assert os.environ.get("DIRECTDESK_LAB_PARENT_NET")
+    assert str(os.stat("/proc/self/ns/net").st_ino) != os.environ["DIRECTDESK_LAB_PARENT_NET"]
+    assert remote == ":70" and os.environ["DISPLAY"] != remote
+    width, height = map(int, resolution.split("x"))
+    lib = ct.CDLL("libX11.so.6")
+    ptr, number, xid = ct.c_void_p, ct.c_int, ct.c_ulong
+
+    def bind(name, result, *args):
+        method = getattr(lib, "X" + name)
+        method.restype, method.argtypes = result, list(args)
+        return method
+
+    connect = bind("OpenDisplay", ptr, ct.c_char_p)
+    close = bind("CloseDisplay", number, ptr)
+    root = bind("DefaultRootWindow", xid, ptr)
+    create = bind("CreateGC", ptr, ptr, xid, xid, ptr)
+    release = bind("FreeGC", number, ptr, ptr)
+    pen = bind("SetForeground", number, ptr, ptr, xid)
+    fill = bind("FillRectangle", number, ptr, xid, ptr, number, number, number, number)
+    flush = bind("Flush", number, ptr)
+    query = bind("QueryPointer", number, ptr, xid, ptr, ptr, ptr, ptr, ptr, ptr, ptr)
+    move = bind("WarpPointer", number, ptr, xid, xid, number, number, number, number, number, number)
+    grab = bind("GetImage", ptr, ptr, xid, number, number, number, number, xid, number)
+    pixel = bind("GetPixel", xid, ptr, number, number)
+    free = bind("DestroyImage", number, ptr)
+    button = ct.CDLL("libXtst.so.6").XTestFakeButtonEvent
+    button.restype, button.argtypes = number, [ptr, ct.c_uint, number, xid]
+    receiver, viewer = connect(remote.encode()), connect(None)
+    assert receiver and viewer
+    desktop = root(receiver)
+    brush = create(receiver, desktop, 0, None)
+    pointer = [ct.c_long() for _ in range(7)]
+
+    def state():
+        assert query(receiver, desktop, *(ct.byref(field) for field in pointer))
+        return pointer[2].value, bool(pointer[6].value & 256)
+
+    def set_pressed(pressed):
+        assert button(viewer, 1, int(pressed), 0)
+        flush(viewer)
+
+    def wait_for(check, label):
+        started = time.monotonic()
+        while not check():
+            if time.monotonic() - started > 4:
+                raise RuntimeError(label)
+            time.sleep(.001)
+        return time.monotonic()
+
+    def matches(red):
+        # Both the test window size and its 16:9 canvas are fixed in this fixture.
+        image = grab(viewer, int(window), 550, 430, 1, 1, -1, 2)
+        assert image
+        color = pixel(image, 0, 0)
+        free(image)
+        r, g = (color >> 16) & 255, (color >> 8) & 255
+        return (r > 150 and g < 100) if red else (g > 150 and r < 100)
+
+    def draw(red):
+        pen(receiver, brush, 0xD11B47 if red else 0x27E352)
+        fill(receiver, desktop, brush, width // 4, height // 3, width // 2, height // 3)
+        flush(receiver)
+
+    def samples(mode):
+        draw(False)
+        wait_for(lambda: matches(False), "initial color")
+        input_ms, visible_ms = [], []
+        for index in range(34):
+            red = index % 2 == 0
+            direction = -1 if state()[0] >= width // 2 else 1
+            started = time.monotonic()
+            if mode == "click":
+                set_pressed(red)
+                arrived = wait_for(lambda: state()[1] == red, "button state")
+            else:
+                move(viewer, 0, int(window), 0, 0, 0, 0, 550 + direction * 140, 430)
+                flush(viewer)
+                arrived = wait_for(lambda: direction * (state()[0] - width // 2) > 20, "motion")
+                assert state()[1] == (mode == "drag"), "lost mouse button state"
+            draw(red)
+            shown = wait_for(lambda: matches(red), "painted response")
+            if index >= 4:
+                input_ms.append((arrived - started) * 1000)
+                visible_ms.append((shown - started) * 1000)
+            time.sleep(.015 + index % 7 * .004)
+        report(mode + "_input", input_ms)
+        report(mode + "_visible", visible_ms)
+
+    try:
+        screen.see("FPS")
+        assert screen.hardware_codec() == "H264"
+        quality_controls(screen, host, remote, resolution, window, check_standby)
+        with animation(width, height, display=remote):
+            time.sleep(3)
+            print("INTERACTION capture_fps", host.call("fixture_qos")["fps"], flush=True)
+        samples("hover")
+        check_standby()
+        samples("click")
+        check_standby()
+        set_pressed(True)
+        wait_for(lambda: state()[1], "begin drag")
+        # Keep a moving background above the response patch so prefetch
+        # and queueing latency are exercised even between pointer samples.
+        with animation(width, height // 3, display=remote):
+            time.sleep(1)
+            samples("drag")
+        set_pressed(False)
+        wait_for(lambda: not state()[1], "end drag")
+        print("PASS visible hover, click, drag and remote release", flush=True)
+    finally:
+        set_pressed(False)
+        release(receiver, brush)
+        close(receiver)
+        close(viewer)

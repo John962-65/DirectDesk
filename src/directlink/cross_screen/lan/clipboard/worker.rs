@@ -45,6 +45,8 @@ pub(super) enum Update {
 }
 
 pub(super) enum Paste {
+    #[cfg(feature = "native")]
+    Arm(SyncSender<()>),
     Copy(Content),
     Files(super::super::files::ClipboardFiles),
 }
@@ -58,6 +60,23 @@ pub(super) struct Worker {
 
 impl Worker {
     pub fn start() -> Result<Self> {
+        Self::listen(false)
+    }
+
+    /// Order a new copy gesture after all earlier clipboard notifications.
+    /// Only the active desktop file channel uses this barrier.
+    #[cfg(feature = "native")]
+    pub(super) fn arm(&self) -> Result<()> {
+        let (ack, ready) = mpsc::sync_channel(1);
+        self.paste
+            .try_send(Paste::Arm(ack))
+            .map_err(|_| anyhow!("clipboard busy"))?;
+        ready.recv_timeout(Duration::from_millis(80))?;
+        while self.changes.try_recv().is_ok() {}
+        Ok(())
+    }
+
+    pub(super) fn listen(files_only: bool) -> Result<Self> {
         let (updates, changes) = mpsc::sync_channel(2);
         let (paste, requests) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -65,7 +84,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("lan-clipboard".into())
             .spawn(move || {
-                let _ = watch(updates, requests, stopped);
+                let _ = watch(updates, requests, stopped, files_only);
             })?;
         Ok(Self {
             changes,
@@ -79,6 +98,10 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // A producer waiting on a full notification channel must be able
+        // to exit even when no Tokio runtime is available.
+        let (_, replacement) = mpsc::sync_channel(0);
+        self.changes = replacement;
         if let Some(thread) = self.thread.take() {
             // A busy clipboard owner must never hold up revocation of the pointer.
             if let Ok(runtime) = hbb_common::tokio::runtime::Handle::try_current() {
@@ -161,11 +184,13 @@ fn watch(
     updates: SyncSender<Update>,
     requests: Receiver<Paste>,
     stop: Arc<AtomicBool>,
+    files_only: bool,
 ) -> Result<()> {
     let mut board = Clipboard::new()?;
     let mut listener = Listener::start(&stop)?;
     let mut files = None;
     let mut last = listener.generation()?;
+    let mut armed: Option<std::time::Instant> = None;
     updates.send(Update::Ready).map_err(|_| anyhow!("closed"))?;
     while !stop.load(Ordering::Acquire) {
         let delay = match &listener {
@@ -174,7 +199,15 @@ fn watch(
             _ => 18,
         };
         match requests.recv_timeout(Duration::from_millis(delay)) {
+            #[cfg(feature = "native")]
+            Ok(Paste::Arm(ack)) if files_only => {
+                last = listener.generation()?;
+                armed = Some(std::time::Instant::now());
+                let _ = ack.send(());
+                continue;
+            }
             Ok(request) => {
+                armed = None;
                 let result = write(
                     &mut board,
                     request,
@@ -188,7 +221,13 @@ fn watch(
                 } else {
                     Update::Failed
                 };
-                let _ = updates.try_send(update);
+                if files_only {
+                    if updates.send(update).is_err() {
+                        break;
+                    }
+                } else {
+                    let _ = updates.try_send(update);
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -200,12 +239,25 @@ fn watch(
             continue;
         }
         last = generation;
+        if files_only
+            && !armed
+                .take()
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+        {
+            if files
+                .as_ref()
+                .is_some_and(|f| !owns_files(&mut board, &f.paths()))
+            {
+                files = None;
+            }
+            continue;
+        }
         let mut update = Some(Update::Failed);
         for _ in 0..4 {
             if stop.load(Ordering::Acquire) || listener.generation().ok() != Some(generation) {
                 break;
             }
-            match read(&mut board) {
+            match read(&mut board, files_only) {
                 Ok(value) => {
                     update = value;
                     break;
@@ -240,7 +292,7 @@ fn text_allowed(text: &str) -> bool {
         || (text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----")))
 }
 
-fn read(board: &mut Clipboard) -> Result<Option<Update>> {
+pub(super) fn read(board: &mut Clipboard, files_only: bool) -> Result<Option<Update>> {
     #[cfg(target_os = "linux")]
     if native_x11() {
         use super::x11::{target, Target};
@@ -248,6 +300,7 @@ fn read(board: &mut Clipboard) -> Result<Option<Update>> {
             Target::Own => Ok(None),
             Target::Private => Ok(Some(Update::Private)),
             Target::Files => Ok(Some(Update::Files(super::super::super::files::copied()?))),
+            _ if files_only => Ok(Some(Update::Skipped)),
             Target::Text => read_text(board),
             Target::Png => match board.get_formats(&[ClipboardFormat::ImagePng])?.pop() {
                 Some(ClipboardData::Image(image)) => Ok(Some(
@@ -274,6 +327,9 @@ fn read(board: &mut Clipboard) -> Result<Option<Update>> {
     let paths = super::super::super::files::copied()?;
     if !paths.is_empty() {
         return Ok(Some(Update::Files(paths)));
+    }
+    if files_only {
+        return Ok(Some(Update::Skipped));
     }
     match board.get_image() {
         Ok(image) => {
@@ -365,6 +421,8 @@ fn write(
     #[cfg(target_os = "linux")] listener: &mut Listener,
 ) -> Result<()> {
     match value {
+        #[cfg(feature = "native")]
+        Paste::Arm(_) => return Err(anyhow!("unexpected clipboard barrier")),
         Paste::Copy(content) => {
             let data = unpack(content)?;
             ensure!(!stop.load(Ordering::Acquire), "closed");
@@ -440,16 +498,16 @@ mod tests {
         let stopped = AtomicBool::new(false);
         let mut files = None;
         board.set_text("跨屏 test".to_owned())?;
-        let Some(Update::Copy(text)) = read(&mut board)? else {
+        let Some(Update::Copy(text)) = read(&mut board, false)? else {
             panic!("expected plain text")
         };
         write(&mut board, Paste::Copy(text), &stopped, &mut files)?;
         assert_eq!(board.get_text()?, "跨屏 test");
-        assert!(read(&mut board)?.is_none(), "remote text echoed");
+        assert!(read(&mut board, false)?.is_none(), "remote text echoed");
 
         let pixels = [10, 20, 30, 255].repeat(64);
         board.set_image(ImageData::rgba(8, 8, pixels.clone().into()))?;
-        let Some(Update::Copy(image)) = read(&mut board)? else {
+        let Some(Update::Copy(image)) = read(&mut board, false)? else {
             panic!("expected image")
         };
         write(&mut board, Paste::Copy(image), &stopped, &mut files)?;
@@ -458,7 +516,7 @@ mod tests {
             panic!()
         };
         assert_eq!(data.bytes.as_ref(), pixels);
-        assert!(read(&mut board)?.is_none(), "remote image echoed");
+        assert!(read(&mut board, false)?.is_none(), "remote image echoed");
 
         let bundle = ClipboardFiles::new(vec!["测试 #1%.txt".into(), "empty.bin".into()])?;
         let local = bundle.paths();
@@ -467,7 +525,7 @@ mod tests {
         }
         write(&mut board, Paste::Files(bundle), &stopped, &mut files)?;
         assert!(copied()? == local && owns_files(&mut board, &local));
-        assert!(read(&mut board)?.is_none(), "remote files echoed");
+        assert!(read(&mut board, false)?.is_none(), "remote files echoed");
         {
             let _lock = clipboard_win::Clipboard::new_attempts(10)
                 .map_err(|_| anyhow!("clipboard lock"))?;
@@ -477,7 +535,7 @@ mod tests {
             clipboard_win::raw::set_file_list(&local)
                 .map_err(|_| anyhow!("CF_HDROP unavailable"))?;
         }
-        assert!(matches!(read(&mut board)?, Some(Update::Files(paths)) if paths == local));
+        assert!(matches!(read(&mut board, false)?, Some(Update::Files(paths)) if paths == local));
         board.clear()?;
         Ok(())
     }

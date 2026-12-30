@@ -79,6 +79,10 @@ impl Signaling {
 #[derive(Default)]
 pub struct Settings {
     acceleration: Value,
+    directory: Option<(engine::native::Directory, bool)>,
+    editing_directory: bool,
+    restart_directory: bool,
+    directory_error: Option<&'static str>,
     signaling: Signaling,
     transport: String,
     cidrs: String,
@@ -248,7 +252,114 @@ impl Settings {
         });
     }
 
+    pub fn update_directory(&mut self, data: Value) {
+        self.directory = serde_json::from_value(data).ok();
+    }
+
+    pub fn directory_saved(&mut self) {
+        self.restart_directory = true;
+        self.editing_directory = false;
+        self.directory = None;
+    }
+
+    fn directory_panel(&mut self, ui: &mut Ui, backend: &mut Backend) {
+        let Some((draft, custom)) = self.directory.as_mut() else {
+            backend.submit("directory", Action::ReadDirectory);
+            return;
+        };
+        let busy = backend.busy("save_directory");
+        theme::label(ui, "ID 服务器与中继");
+        if self.restart_directory {
+            theme::note(ui, "设置已保存。重启后台服务和客户端后生效，也可重启设备。");
+        }
+        if !self.editing_directory {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if *custom {
+                    "已选择自建服务"
+                } else {
+                    "使用默认配置"
+                });
+                if ui.button("自定义 ID 与中继").clicked() {
+                    self.editing_directory = true;
+                    self.directory_error = None;
+                }
+                if *custom
+                    && ui
+                        .add_enabled(!busy, egui::Button::new("恢复默认配置"))
+                        .clicked()
+                {
+                    backend.submit("save_directory", Action::SaveDirectory(None));
+                }
+            });
+            return;
+        }
+        theme::note(
+            ui,
+            "两端需使用同一组 hbbs、hbbr 和签名公钥。优先直连，失败时使用指定中继。",
+        );
+        for (caption, value, hint, public_key) in [
+            (
+                "ID 服务器",
+                &mut draft.server,
+                "id.example.org:21116",
+                false,
+            ),
+            (
+                "中继服务器",
+                &mut draft.relay,
+                "留空使用 ID 服务器端口 + 1",
+                false,
+            ),
+            (
+                "签名公钥",
+                &mut draft.key,
+                "粘贴服务器的签名公钥（id_ed25519.pub）",
+                true,
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                ui.add_sized([90., 28.], egui::Label::new(caption));
+                let response = ui.add(
+                    egui::TextEdit::singleline(value)
+                        .password(public_key)
+                        .hint_text(hint)
+                        .char_limit(if public_key { 48 } else { 260 })
+                        .desired_width(ui.available_width()),
+                );
+                theme::accessible_name(&response, caption);
+                if response.changed() {
+                    self.directory_error = None;
+                }
+            });
+        }
+        if let Some(problem) = self.directory_error {
+            ui.colored_label(egui::Color32::DARK_RED, problem);
+        }
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("保存 ID 与中继"))
+                .clicked()
+            {
+                draft.server = draft.server.trim().to_owned();
+                draft.relay = draft.relay.trim().to_owned();
+                draft.key = draft.key.trim().to_owned();
+                if let Err(error) = draft.validate() {
+                    self.directory_error = Some(error);
+                } else {
+                    backend.submit("save_directory", Action::SaveDirectory(Some(draft.clone())));
+                }
+            }
+            cancel = ui.add_enabled(!busy, egui::Button::new("取消")).clicked();
+        });
+        if cancel {
+            self.editing_directory = false;
+            self.directory = None;
+        }
+    }
+
     pub fn acceleration(&mut self, ui: &mut Ui, backend: &mut Backend, online: bool) {
+        theme::card(ui, |ui| self.directory_panel(ui, backend));
         theme::card(ui, |ui| {
             theme::label(ui, "ID 直连");
             for (key, title, default) in [

@@ -46,7 +46,7 @@ def prepare_codec():
     if git(codec / "externals", "rev-parse", "HEAD") != external:
         raise RuntimeError("Unexpected hwcodec externals")
     patch = ROOT / "patches/hwcodec-0.8.0-low-latency.patch"
-    git(codec, "restore", "--source=HEAD", "--", "src/ffmpeg_ram/decode.rs", "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp")
+    git(codec, "restore", "--source=HEAD", "--", "build.rs", "src/ffmpeg_ram/decode.rs", "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp")
     git(codec, "apply", "--whitespace=nowarn", str(patch))
 
 
@@ -66,6 +66,7 @@ def prepare_webrtc():
     git(source, "restore", "--source=HEAD", "--", "util/Cargo.toml", "util/src/vnet/net.rs",
         "ice/Cargo.toml", "ice/src/agent/agent_gather.rs", "ice/src/agent/agent_internal.rs",
         "ice/src/agent/agent_selector.rs", "ice/src/candidate/mod.rs", "ice/src/util/mod.rs",
+        "sctp/src/timer/rtx_timer.rs",
         "webrtc/Cargo.toml", "webrtc/src/api/setting_engine/mod.rs", "webrtc/src/sctp_transport/mod.rs")
     for patch in ("webrtc-util-udp-device.patch", "webrtc-ice-stun.patch", "webrtc-direct-repair.patch"):
         git(source, "apply", "--whitespace=nowarn", str(ROOT / "patches" / patch))
@@ -136,13 +137,13 @@ def main():
     if config.count(old) != 1:
         raise RuntimeError("Unexpected upstream application name")
     (DESKTOP / common / name_file).write_bytes(config.replace(old, b'RwLock::new("DirectDesk".to_owned())'))
-    git(DESKTOP / common, "restore", "--source=HEAD", "--", "src/webrtc.rs", "src/stream.rs")
+    git(DESKTOP / common, "restore", "--source=HEAD", "--", "src/webrtc.rs", "src/stream.rs", "src/lib.rs")
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-direct-ice.patch"))
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-id-directory.patch"))
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-desktop.patch"))
     # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
     desktop_patches = [ROOT / f"patches/rustdesk-1.5.4-{name}.patch"
-                       for name in ("directlink", "cross-screen", "lan-screen", "native", "recovery", "motion")]
+                       for name in ("directlink", "cross-screen", "lan-screen", "native", "recovery", "motion", "latency")]
     paths = sorted({line.split(" b/", 1)[1] for patch in desktop_patches
                     for line in patch.read_text(encoding="utf-8").splitlines()
                     if line.startswith("diff --git ")})
@@ -190,6 +191,8 @@ reis = { version = "=0.4.0", features = ["tokio"] }""")
         shutil.copyfile(ROOT / "src" / name, DESKTOP / "flutter/linux" / name)
     for name in ("video_pipeline.rs", "linux_texture.rs", "native.rs"):
         shutil.copyfile(ROOT / "src" / name, DESKTOP / "src" / name)
+    shutil.copyfile(ROOT / "src/x11_pipeline.rs", DESKTOP / "src/server/video_service/x11_pipeline.rs")
+    shutil.copyfile(ROOT / "src/nv12.rs", DESKTOP / "libs/scrap/src/nv12.rs")
     shutil.copyfile(ROOT / "src/video_locality.rs", DESKTOP / "libs/scrap/src/video_locality.rs")
     shutil.copyfile(ROOT / "src/x11_damage.rs", DESKTOP / "libs/scrap/src/x11/damage.rs")
     for layer in ("src/directlink", "flutter/lib/directlink") if args.mobile else ("src/directlink",):

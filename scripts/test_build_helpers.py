@@ -80,7 +80,11 @@ class WindowsInstallState(unittest.TestCase):
     def test_profile_only_accepts_an_id_server_and_its_public_key(self):
         profile = {"server": "id.example.org:22116", "key": base64.b64encode(bytes(range(32))).decode()}
         self.assertEqual(json.loads(configure_id_msi.profile_text(json.dumps(profile))), profile)
-        for extra in ({"password": "test"}, {"server": "name@example.org:22"}, {"server": "id.example.org:65535"},
+        for relay in ("relay.example.org:8443", "192.0.2.7:65535", "[2001:db8::4]:1234"):
+            payload = {**profile, "relay": relay}
+            self.assertEqual(json.loads(configure_id_msi.profile_text(json.dumps(payload))), payload)
+        for extra in ({"relay": None}, {"relay": "[INSTALLDIR]:80"}, {"relay": "bad.example:0"},
+                      {"relay": "https://relay.example:123"}, {"password": "test"}, {"server": "name@example.org:22"}, {"server": "id.example.org:65535"},
                       {"server": "x.example.org:99\\n"}, {"server": "[HOST]:1234"},
                       {"key": base64.b64encode(bytes(range(64))).decode()}, {"key": 11}):
             with self.subTest(fields=list(extra)), self.assertRaises(ValueError):

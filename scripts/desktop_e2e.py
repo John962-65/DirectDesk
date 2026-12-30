@@ -405,6 +405,108 @@ Gtk.main()
     print("PASS remote keyboard text, tab, escape, navigation and editing", flush=True)
 
 
+def check_file_clipboard(screen, win, remote_display, root):
+    """Two X11 clipboards, real native key events, bidirectional bytes and revocation."""
+    from urllib.parse import unquote, urlsplit
+
+    receiver = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+window = Gtk.Window(title="DirectDeskPaste")
+window.set_default_size(608, 440)
+def on_key(widget, event):
+    if event.keyval in (Gdk.KEY_Control_L, Gdk.KEY_Control_R):
+        return False
+    if event.state & Gdk.ModifierType.CONTROL_MASK:
+        if event.keyval in (Gdk.KEY_v, Gdk.KEY_c):
+            print("paste" if event.keyval == Gdk.KEY_v else "copy", flush=True)
+            return True
+    print("other", flush=True)
+    return False
+window.connect("key-press-event", on_key)
+window.show_all()
+Gtk.main()
+"""
+    remote = dict(os.environ, DISPLAY=remote_display)
+    clip = ["xclip", "-selection", "clipboard", "-t", "text/uri-list"]
+
+    def selection(env):
+        result = subprocess.run([*clip, "-o"], env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=3)
+        if result.returncode:
+            return []
+        return [Path(unquote(urlsplit(row).path)) for row in result.stdout.decode().splitlines()
+                if row.startswith("file:")]
+
+    def use_files(scope, env, items):
+        owner = subprocess.Popen([*clip, "-i", "-quiet"], env=env, stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        scope.callback(owner.wait, 4)
+        scope.callback(owner.terminate)
+        for item in items:
+            owner.stdin.write((item.as_uri() + "\r\n").encode())
+        owner.stdin.close()
+        screen.wait("native selection", lambda: selection(env) == items, timeout=5)
+
+    def verify(env, originals):
+        paths = selection(env)
+        if [p.name for p in paths] != [p.name for p in originals]:
+            return None
+        for saved, original in zip(paths, originals):
+            assert saved != original and saved.read_bytes() == original.read_bytes()
+        return paths
+
+    def focus():
+        run(["xdotool", "windowactivate", "--sync", win, "mousemove", "--window", win,
+             "524", "415", "click", "1", "sleep", "0.2"])
+
+    with contextlib.ExitStack() as scope:
+        def expect_key(name):
+            screen.wait("remote " + name, lambda: select.select([app.stdout], [], [], 0)[0], timeout=12)
+            assert app.stdout.readline().strip() == name.encode(), "unexpected remote keystroke"
+
+        app = subprocess.Popen(["/usr/bin/python3", "-c", receiver], env=remote, stdout=subprocess.PIPE)
+        scope.callback(app.wait, 5)
+        scope.callback(app.terminate)
+        window = run(["xdotool", "search", "--onlyvisible", "--sync", "--name",
+                      "^DirectDeskPaste$"], env=remote).splitlines()[0]
+        run(["xdotool", "windowfocus", "--sync", window.decode()], env=remote)
+        before, empty, reverse = root / "文件 #20%.bin", root / "empty.bin", root / "反向传输.bin"
+        before.write_bytes(secrets.token_bytes(180037))
+        empty.touch()
+        reverse.write_bytes(secrets.token_bytes(98431))
+        use_files(scope, os.environ, [before, empty])
+        screen.focus_editor(win, "工具")
+        screen.focus_editor(win, "双向文件剪贴板")
+        screen.wait("file clipboard consent", lambda: screen.find("文件剪贴板已连接"), timeout=10)
+        assert not selection(remote), "pre-existing selection disclosed"
+        focus()
+        run(["xdotool", "key", "--clearmodifiers", "--delay", "80", "ctrl+v"])
+        expect_key("paste")
+        received = verify(remote, [before, empty])
+        assert received, "paste fired before file publication"
+        print("PASS viewer to host paste, Unicode list and empty file", flush=True)
+
+        run(["xdotool", "key", "--clearmodifiers", "--delay", "80", "ctrl+c"])
+        expect_key("copy")
+        use_files(scope, remote, [reverse])
+        returned = screen.wait("host to viewer copy", lambda: verify(os.environ, [reverse]), timeout=12)
+        screen.see("已复制到本机，可粘贴")
+        screen.focus_editor(win, "工具")
+        screen.focus_editor(win, "关闭剪贴板同步")
+        screen.wait("temporary files cleared after revocation",
+                    lambda: not any(p.exists() for p in received + returned), timeout=6)
+        assert selection(remote) == [reverse], "overwrote a newer selection"
+        assert not selection(os.environ)
+        if not screen.find("关闭剪贴板同步"):
+            screen.focus_editor(win, "工具")
+        screen.focus_editor(win, "关闭剪贴板同步")
+        focus()
+        assert not screen.find("文件剪贴板已连接"), "silently reopened file clipboard"
+    print("PASS host to viewer copy, revoke, cleanup, no silent re-enable", flush=True)
+
+
 def check_view_drops(screen, win, root, host, enable_sharing):
     """Run a GTK file drag from outside the app into the authenticated desktop."""
     for index, length in enumerate((25073, 65539, 42613)):
@@ -715,6 +817,10 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             nat_lab.desktop_network(stack, client_tun=id_mode in ("ice-nat-tun", "ice-nat-pmp"),
                                     backup=id_mode in ("ice-nat-backup", *EGRESS_MODES),
                                     profile=id_mode in PROFILE_MODES, tcp=id_mode in (*TCP_MODES, "ice-nat-tcp-off"))
+            if (id_mode == "ice-nat-quality" and video) or id_mode == "ice-nat-recovery":
+                for side in ("host", "client"):
+                    run(["ip", "netns", "exec", "gw-" + side, "tc", "qdisc", "add", "dev",
+                         "wan0", "root", "netem", "delay", "20ms"])
             if id_mode in ("ice-nat-cgnat", "ice-nat-random"):
                 for side in nat_lab.GATEWAYS:
                     nat_lab.access_nat(side, randomize=id_mode == "ice-nat-random")
@@ -916,7 +1022,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
         if id_mode:
             authority = display.call("fixture_id_service", race=id_mode == "native", ice=ice, nat=nat,
                                      lease=id_mode in HOST_LEASES, profile=id_mode in PROFILE_MODES,
-                                     tcp_observer=id_mode in TCP_OBSERVED)
+                                     tcp_observer=id_mode in TCP_OBSERVED,
+                                     override_relay=id_mode == "ice-nat-quality" and not video)
             directory = "198.18.0.1" if nat else "127.0.0.1"
             if id_mode in TCP_OBSERVED:
                 directory = nat_lab.WAN
@@ -971,6 +1078,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             if ice:
                 options += f'ice-servers = "{servers}"\n'
             (client_config / "directdesk" / "DirectDesk2.toml").write_text(options)
+        if id_mode == "ice-nat-quality" and video:
+            # Same codec and nominal 40 ms RTT in every comparison.
+            test_peers = client_config / "directdesk/peers"
+            test_peers.mkdir(exist_ok=True)
+            (test_peers / "123456789.toml").write_text(
+                '[info]\nplatform = "Linux"\nusername = "fixture"\nhostname = "test"\n'
+                '[options]\ncodec-preference = "h264"\n'
+            )
         if id_mode in (*SAVED_RELAY_MODES, "native"):
             folder = "peers"
             if id_mode in CLICK_MODES:
@@ -1034,6 +1149,40 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             ["xdotool", "windowsize", win, "1100", "800", "windowmove", win, "10", "10"]
         )
         screen.see("远程控制")
+        if id_mode == "ice-nat-quality" and not video:
+            # Install a custom relay using only the GUI. The signed directory
+            # deliberately advertises an unused endpoint for this session.
+            screen.click("代理与加速")
+            screen.click("自定义 ID 与中继")
+
+            def edit_relay(value):
+                def relay_input():
+                    return next((node for node in screen.nodes()
+                                 if node.name == "中继服务器" and node.getState().contains(screen.at.STATE_EDITABLE)), None)
+
+                field = screen.wait("relay editor", relay_input, timeout=5)
+                x, y, w, h = field.queryComponent().getExtents(screen.at.WINDOW_COORDS)
+                run(["xdotool", "windowactivate", "--sync", win, "mousemove", "--window", win,
+                     str(x + w // 2), str(y + h // 2), "click", "1", "sleep", "0.15"])
+                run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
+                run(["xdotool", "type", "--clearmodifiers", "--delay", "20", "--file", "-"],
+                    input=value.encode())
+                screen.wait("relay address entered", lambda: relay_input().queryText().getText(0, -1) == value, timeout=6)
+
+            edit_relay("bad:0")
+            screen.click("保存 ID 与中继")
+            screen.see("请填写有效的中继地址")
+            edit_relay(f'{directory}:{authority["relay"]}')
+            screen.click("保存 ID 与中继")
+            screen.see("已选择自建服务")
+            run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
+            assert client.wait(timeout=20) == 0
+            client = background(stack, [*client_ns, app / "directdesk"], env)
+            screen = Screen(client)
+            win = screen.wait("reopened window", lambda: next(iter(windows()), None))
+            run(["xdotool", "windowsize", win, "1100", "800", "windowmove", win, "10", "10"])
+            screen.see("输入对方 ID")
+            print("PASS custom relay validation, save and restart", flush=True)
         check_activation_bus(client)
         screen.see("输入对方 ID")
         assert sum("输入对方 ID" in (node.name or "") for node in screen.nodes()) == 1
@@ -1103,6 +1252,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             print("PASS password prompt and submission",flush=True)
 
         def check_pointer(measure=None):
+            center = int(video.split("x")[0]) // 2 if video else 320
             # Only the fixture displays are visible in this network/mount namespace.
             # Verify two distinct mouse positions, even if the host initially happened
             # to have the cursor at one of them. Do not log window or pointer data.
@@ -1117,7 +1267,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             def move(direction):
                 run(["xdotool", "mousemove", "--window", win,
                      str(width // 2 + 100 * direction), str(height // 2 + 45)])
-                return direction * (remote_x() - 320) > 20
+                return direction * (remote_x() - center) > 20
 
             if not measure:
                 for direction in (-1, 1):
@@ -1126,7 +1276,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
 
             # Warm up once before timing. Alternate input and colors so the
             # previous frame or cursor position cannot satisfy the next check.
-            direction = -1 if remote_x() >= 320 else 1
+            direction = -1 if remote_x() >= center else 1
             screen.wait("initial pointer movement", lambda: move(direction), timeout=8)
             input_ms, total_ms = [], []
             for _ in range(4):
@@ -1136,7 +1286,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 assert frame_hits(colors, color) < 250
                 started = time.monotonic()
                 move(direction)
-                while direction * (remote_x() - 320) <= 20:
+                while direction * (remote_x() - center) <= 20:
                     if time.monotonic() - started > 8:
                         raise RuntimeError("pointer not received")
                     time.sleep(0.005)
@@ -1422,7 +1572,20 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     check_pointer("TCP recovery")
                     assert windows() == [win] and relay_active()
                     print("PASS simultaneous TCP loss restored the authenticated relay", flush=True)
-                if id_mode == "ice-nat-quality":
+                if id_mode == "ice-nat-quality" and video:
+                    from interaction_bench import interaction
+                    def check_standby():
+                        nonlocal idle
+                        assert screen.find("直连", exact=True) and relay_active()
+                        current = standby_bytes()
+                        assert 0 <= current - idle <= 256, "unexpected traffic on standby"
+                        idle = current
+
+                    interaction(screen, display, remote_display, video, win, check_standby)
+                    check_standby()
+                    screen.click("×", exact=True)
+                    screen.wait("session closed", lambda: not relay_active(), timeout=12)
+                elif id_mode == "ice-nat-quality":
                     # The same login started on a 30 FPS relay. A live route
                     # update must change the capture budget in both directions.
                     def fps():
@@ -1453,7 +1616,35 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     check_pointer("low delay restored")
                     screen.wait("direct FPS restored", lambda: fps() > 30, timeout=14)
                     print("PASS sustained high RTT switched to faster relay, direct FPS restored", flush=True)
+                    screen.click("×", exact=True)
+                    screen.wait("custom relay closed", lambda: not relay_active(), timeout=12)
+                    screen.click("代理与加速")
+                    screen.click("恢复默认配置")
+                    screen.see("使用默认配置")
+                    run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
+                    assert client.wait(timeout=20) == 0
+                    legacy = (client_config / "directdesk" / "DirectDesk2.toml").read_text()
+                    assert "directdesk-id-directory" not in legacy
+                    assert f'{directory}:{authority["port"]}' in legacy
+                    assert authority["authority"] in legacy
+                    print("PASS custom relay used and previous directory retained on reset", flush=True)
                 if id_mode == "ice-nat-recovery":
+                    # Blackhole both directions for one second without
+                    # tearing down a still-viable direct connection.
+                    for side, other in (("host", "client"), ("client", "host")):
+                        run(["ip", "netns", "exec", "gw-" + side, "nft", "add", "rule",
+                             "ip", "fixture", "direct", "ip", "daddr", nat_lab.GATEWAYS[other], "drop"])
+                    time.sleep(1)
+                    nat_lab.allow_peer_traffic()
+                    run(["xsetroot", "-display", remote_display, "-solid", "#29b53d"])
+                    screen.wait("fresh video after jitter",
+                                lambda: frame_hits(screen.sample()[1], (41, 181, 61)) > 250, timeout=6)
+                    assert screen.find("直连", exact=True)
+                    assert 0 <= standby_bytes() - idle <= 256, "brief outage moved media to relay"
+                    print("PASS one-second interruption kept the direct route", flush=True)
+                    check_file_clipboard(screen, win, remote_display, root)
+                    assert screen.find("直连", exact=True)
+                    idle = standby_bytes()
                     for index, side in enumerate(("client", "host")):
                         # Drop one direction, including the next input or feedback packet.
                         def outage():
@@ -1989,20 +2180,22 @@ def main():
     p.add_argument("--service", action="store_true", help="use a service-owned tunnel and an attached desktop")
     p.add_argument("--outage", action="store_true", help="cut paired UDP and verify visible relay recovery")
     p.add_argument("--video", choices=["1920x1080", "2560x1440", "3840x2160"],
-                   help="measure NVIDIA session FPS and visible changes on the release desktop")
+                   help="measure NVIDIA FPS or input-to-visible latency with --id-mode ice-nat-quality")
     p.add_argument("--relay-delay-ms", type=int, default=0,
                    help="one-way latency for the isolated ID relay with an ICE desktop")
     args = p.parse_args()
     if not 0 <= args.relay_delay_ms <= 1000 or (args.relay_delay_ms and args.id_mode not in ICE_MODES):
         p.error("--relay-delay-ms requires an ICE desktop and a value from 0 to 1000")
     if args.video:
-        if args.id_mode:
-            p.error("--video runs the private device-card session")
+        if args.id_mode not in (None, "ice-nat-quality"):
+            p.error("--video requires the device card or ice-nat-quality")
+        if args.id_mode and args.relay_delay_ms < 50:
+            p.error("use --relay-delay-ms 50 or higher with --video --id-mode ice-nat-quality")
         args.nvidia = True
     if args.outage and (args.id_mode or args.service or args.nvidia):
         p.error("--outage runs a standalone three-node scenario")
-    if args.nvidia and args.id_mode not in (None, "late"):
-        p.error("--nvidia supports device card and late ID handoff tests")
+    if args.nvidia and args.id_mode not in (None, "late", "ice-nat-quality"):
+        p.error("--nvidia supports device card, late and ice-nat-quality ID tests")
     if args.service and (args.nvidia or args.id_mode not in (None, "paired", "trusted", "late")):
         p.error("--service supports standalone attachment or the paired, trusted and late ID modes")
     binary, bundle = args.test_binary.resolve(strict=True), args.bundle.resolve(

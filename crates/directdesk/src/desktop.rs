@@ -2,6 +2,7 @@ mod cursor;
 pub(crate) mod files;
 mod input;
 mod tools;
+mod video;
 
 use crate::{
     backend::{event_data, text, Backend},
@@ -81,6 +82,9 @@ pub struct Session {
     video: VideoOutput,
     frame: Frame,
     texture: Option<TextureHandle>,
+    renderer: Option<video::Renderer>,
+    fallback: Vec<u8>,
+    disable_nv12: bool,
     upload: Option<Arc<egui::ColorImage>>,
     displays: Vec<Display>,
     current: usize,
@@ -164,6 +168,9 @@ impl Session {
             video,
             frame: Frame::default(),
             texture: None,
+            renderer: None,
+            fallback: Vec::new(),
+            disable_nv12: false,
             upload: None,
             displays: Vec::new(),
             current: 0,
@@ -237,6 +244,7 @@ impl Session {
                         self.stop_sharing();
                         self.files = Default::default();
                         self.texture = None;
+                        self.renderer = None;
                         State::Failed(message(&event))
                     }
                 };
@@ -252,6 +260,7 @@ impl Session {
                     self.cursor.remote =
                         api::session_get_toggle_option(self.id, "show-remote-cursor".into())
                             .unwrap_or(false);
+                    self.input.mac = text(&event, "platform").eq_ignore_ascii_case("mac os");
                     self.state = State::Ready;
                     self.last_refresh = Instant::now();
                     self.files.windows = text(&event, "platform").eq_ignore_ascii_case("windows");
@@ -300,7 +309,7 @@ impl Session {
         }
     }
 
-    pub fn update(&mut self, ctx: &Context, active: bool) {
+    pub fn update(&mut self, ctx: &Context, active: bool, gl: Option<&Arc<eframe::glow::Context>>) {
         for index in 0..256 {
             let Ok(event) = self.events.try_recv() else {
                 break;
@@ -339,7 +348,7 @@ impl Session {
             }
         }
         if active && matches!(self.state, State::Ready) {
-            self.update_video(ctx);
+            self.update_video(ctx, gl);
         }
         if let Some(display) = self.display().filter(|_| self.sharing.is_some()) {
             // A physical grab warps the pointer into the canvas. Read the
@@ -412,7 +421,7 @@ impl Session {
         }
     }
 
-    fn update_video(&mut self, ctx: &Context) {
+    fn update_video(&mut self, ctx: &Context, gl: Option<&Arc<eframe::glow::Context>>) {
         if !self.video.read_latest(&mut self.frame) {
             return;
         }
@@ -422,12 +431,40 @@ impl Session {
             self.state = State::Failed("屏幕超过显卡纹理上限，请降低远端分辨率".into());
             return;
         }
+        self.current = self.frame.display;
+        if self.frame.nv12 && !self.disable_nv12 {
+            if self.renderer.is_none() {
+                self.renderer = gl.and_then(video::Renderer::new);
+            }
+            if self
+                .renderer
+                .as_mut()
+                .is_some_and(|gpu| gpu.upload(&self.frame))
+            {
+                self.texture = None;
+                self.upload = None;
+                self.tools.playback.submit(&self.frame, true);
+                return;
+            }
+            self.disable_nv12 = true;
+        }
+        self.renderer = None;
         let options = egui::TextureOptions::LINEAR;
-        let rgba = &self.frame.rgba;
+        let rgba = if self.frame.nv12 {
+            if !self.frame.convert_to_rgba(&mut self.fallback) {
+                self.state = State::Failed("解码画面失败，请尝试重新连接".into());
+                return;
+            }
+            &self.fallback
+        } else {
+            &self.frame.pixels
+        };
         match &mut self.texture {
             Some(texture) if texture.size() == size => {
                 if let Some((origin, image)) = changed_image(&mut self.upload, size, rgba) {
                     texture.set_partial(origin, image, options);
+                } else {
+                    return;
                 }
             }
             Some(texture) => texture.set(upload_frame(&mut self.upload, size, rgba), options),
@@ -436,7 +473,7 @@ impl Session {
                 self.texture = Some(ctx.load_texture("remote desktop", image, options));
             }
         }
-        self.current = self.frame.display;
+        self.tools.playback.submit(&self.frame, false);
     }
 
     pub fn release_input(&mut self) {
@@ -445,6 +482,7 @@ impl Session {
 
     pub fn deactivate(&mut self) {
         self.upload = None;
+        self.tools.clipboard.enable(self.id, false);
         self.input.release(self.id);
         self.stop_sharing();
     }
@@ -453,6 +491,7 @@ impl Session {
         self.deactivate();
         self.state = State::Connecting;
         self.texture = None;
+        self.renderer = None;
         self.files = Default::default();
         self.tools = Default::default();
         self.displays.clear();
@@ -481,7 +520,7 @@ impl Session {
             }
             if self.metrics.saved_relay
                 && matches!(self.state, State::Ready)
-                && self.texture.is_some()
+                && (self.texture.is_some() || self.renderer.is_some())
                 && ui
                     .button("恢复自动选路")
                     .on_hover_text(
@@ -492,11 +531,11 @@ impl Session {
             {
                 backend.error = Some("会话已结束，请重新连接");
             }
-            theme::note(ui, self.metrics.label());
             if ui.button("重连").clicked() {
                 self.reconnect();
             }
             if !matches!(self.state, State::Ready) {
+                theme::note(ui, self.metrics.label());
                 return;
             }
             if self.displays.len() > 1 {
@@ -549,14 +588,21 @@ impl Session {
                         }
                     },
                 );
-                self.tools
-                    .toolbar(ui, self.id, self.current, &mut self.cursor.remote);
+                self.tools.toolbar(
+                    ui,
+                    self.id,
+                    self.current,
+                    &mut self.cursor,
+                    &self.metrics.fps,
+                );
             }
+            // Changing metrics must not shift a button between press and release.
+            theme::note(ui, self.metrics.label());
         });
     }
 
     fn canvas(&mut self, ui: &mut Ui, backend: &mut Backend) {
-        let Some(texture) = self.texture.as_ref() else {
+        if self.texture.is_none() && self.renderer.is_none() {
             ui.centered_and_justified(|ui| {
                 ui.spinner();
                 ui.label("已认证，等待画面…");
@@ -567,18 +613,22 @@ impl Session {
             }
             ui.ctx().request_repaint_after(Duration::from_secs(1));
             return;
-        };
+        }
         let available = ui.available_rect_before_wrap();
-        let size = texture.size_vec2();
+        let size = egui::vec2(self.frame.width as f32, self.frame.height as f32);
         let scale = (available.width() / size.x).min(available.height() / size.y);
         let rect = egui::Rect::from_center_size(available.center(), size * scale);
         ui.painter().rect_filled(available, 0, Color32::BLACK);
-        ui.painter().image(
-            texture.id(),
-            rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-            Color32::WHITE,
-        );
+        if let Some(renderer) = &self.renderer {
+            renderer.paint(ui, rect);
+        } else if let Some(texture) = &self.texture {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        }
         let response = ui.interact(
             rect,
             egui::Id::new(("canvas", self.id)),
@@ -593,7 +643,8 @@ impl Session {
             });
             let control = self.input_enabled && !self.tools.show_chat && !self.edge_captured;
             if control {
-                self.input.send(self.id, &response, display);
+                self.input
+                    .send(self.id, &response, display, &self.tools.clipboard);
             } else {
                 self.input.release(self.id);
             }

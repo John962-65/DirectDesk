@@ -428,7 +428,7 @@ mod isolated {
     // Exercise the real signed-ID exchange inside the private desktop fixture.
     // In the native race the relay connects first. Only then release
     // the other, signed TCP result from the same ID service.
-    fn id_service(race: bool, nat: bool) -> ResultType<Value> {
+    fn id_service(race: bool, nat: bool, override_relay: bool) -> ResultType<Value> {
         use hbb_common::{
             config::Config,
             rendezvous_proto::{IdPk, RelayResponse, RendezvousMessage},
@@ -454,7 +454,12 @@ mod isolated {
         directory.set_nonblocking(true)?;
         relay.set_nonblocking(true)?;
         let mut response = RelayResponse {
-            relay_server: endpoint.to_string(),
+            // The custom directory fixture must use its configured port.
+            relay_server: if override_relay {
+                format!("{bind}:1")
+            } else {
+                endpoint.to_string()
+            },
             uuid: Uuid::new_v4().to_string(),
             ..Default::default()
         };
@@ -660,7 +665,10 @@ mod isolated {
                 Some("fixture_encoder") => Ok(crate::server::video_service::encoder_sample()),
                 Some("fixture_qos") => {
                     let mut qos = crate::server::video_service::VIDEO_QOS.lock().unwrap();
-                    Ok(json!({"fps":qos.fps(), "ratio":qos.ratio(), "kbps":qos.bitrate()}))
+                    Ok(json!({
+                        "fps":qos.fps(), "ratio":qos.ratio(), "kbps":qos.bitrate(),
+                        "quality":format!("{:?}", qos.latest_quality()),
+                    }))
                 }
                 Some("fixture_video") => {
                     let (mut stream, id) = held.take().context("no established session")?;
@@ -751,7 +759,8 @@ mod isolated {
                     } else {
                         LocalConfig::set_option("enable-webrtc".into(), "N".into());
                     }
-                    let directory = id_service(q["race"] == true, nat)?;
+                    let directory =
+                        id_service(q["race"] == true, nat, q["override_relay"] == true)?;
                     if nat && q["tcp_observer"] == true {
                         let port = directory["port"].as_u64().context("directory port")?;
                         Config::set_option(

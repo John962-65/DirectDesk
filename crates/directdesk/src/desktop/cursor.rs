@@ -9,6 +9,7 @@ pub(super) struct Cursor {
     pub position: Option<(i32, i32)>,
     pub embedded: bool,
     pub remote: bool,
+    pub use_shape: bool,
 }
 
 fn shape_size(shape: &CursorShape) -> Option<[usize; 2]> {
@@ -52,7 +53,8 @@ impl Cursor {
     }
 
     pub fn draw(&self, ui: &egui::Ui, response: &egui::Response, display: Display, control: bool) {
-        if self.embedded {
+        // Keep the platform cursor independent of the video and swap intervals.
+        if self.embedded || (control && !self.remote && !self.use_shape) {
             return;
         }
         let Some((_, texture, hot)) = &self.shape else {

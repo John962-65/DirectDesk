@@ -1,6 +1,9 @@
 //! In-process desktop transport. Only mobile uses the generated Dart bridge.
+pub use crate::directlink::directory::Directory;
+pub use crate::directlink::file_clipboard::{ClipboardState, FileClipboard};
 use crate::flutter_ffi::EventToUI;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct SyncReturn<T>(pub T);
 
@@ -32,11 +35,19 @@ impl StreamSink<EventToUI> {
         self
     }
 
-    pub(crate) fn frame(&self, display: usize, frame: &mut scrap::ImageRgb) {
+    pub(crate) fn frame(&self, frame: Decoded<'_>) {
         if let Some(output) = &self.video {
-            output.publish(display, frame.w, frame.h, &mut frame.raw);
+            output.publish(frame);
         }
     }
+}
+
+pub struct Decoded<'a> {
+    pub(crate) display: usize,
+    pub(crate) rgb: &'a mut scrap::ImageRgb,
+    pub(crate) nv12: Option<&'a mut Vec<u8>>,
+    pub(crate) received: Instant,
+    pub(crate) started: Instant,
 }
 
 #[derive(Default)]
@@ -44,7 +55,17 @@ pub struct Frame {
     pub display: usize,
     pub width: usize,
     pub height: usize,
-    pub rgba: Vec<u8>,
+    pub pixels: Vec<u8>,
+    pub nv12: bool,
+    pub queued: Duration,
+    pub decode: Duration,
+    pub decoded_at: Option<Instant>,
+}
+
+impl Frame {
+    pub fn convert_to_rgba(&self, output: &mut Vec<u8>) -> bool {
+        self.nv12 && scrap::nv12::to_rgba(&self.pixels, self.width, self.height, output)
+    }
 }
 
 #[derive(Default)]
@@ -69,17 +90,42 @@ impl VideoOutput {
 
     // Swap the newest frame directly into the slot. The decoder reuses the
     // retired buffer even when the window is hidden or the UI falls behind.
-    fn publish(&self, display: usize, width: usize, height: usize, pixels: &mut Vec<u8>) {
-        if pixels.is_empty()
-            || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(pixels.len())
-        {
+    fn publish(&self, frame: Decoded<'_>) {
+        let Decoded {
+            display,
+            rgb,
+            nv12,
+            received,
+            started,
+        } = frame;
+        let (width, height) = (rgb.w, rgb.h);
+        let Some(area) = width.checked_mul(height) else {
+            return;
+        };
+        let planes = nv12.filter(|packed| !packed.is_empty());
+        let packed = planes.is_some();
+        let expected = if packed {
+            if width % 2 != 0 || height % 2 != 0 {
+                return;
+            }
+            area.checked_add(area / 2)
+        } else {
+            area.checked_mul(4)
+        };
+        let pixels = planes.unwrap_or(&mut rgb.raw);
+        if pixels.is_empty() || expected != Some(pixels.len()) {
             return;
         }
+        let decoded = Instant::now();
         let mut slot = self.slot.lock().unwrap();
         slot.frame.display = display;
         slot.frame.width = width;
         slot.frame.height = height;
-        std::mem::swap(&mut slot.frame.rgba, pixels);
+        slot.frame.nv12 = packed;
+        slot.frame.queued = started.saturating_duration_since(received);
+        slot.frame.decode = decoded.saturating_duration_since(started);
+        slot.frame.decoded_at = Some(decoded);
+        std::mem::swap(&mut slot.frame.pixels, pixels);
         let notify = !std::mem::replace(&mut slot.ready, true);
         drop(slot);
         if notify {
@@ -139,7 +185,7 @@ pub fn fps_preference(choice: &str, legacy: &str) -> Option<i32> {
 }
 
 fn target_fps(preference: Option<i32>, quality: &str, direct: bool, public: bool) -> i32 {
-    let automatic = if direct && matches!(quality, "" | "balanced" | "best") {
+    let automatic = if direct && matches!(quality, "" | "low" | "balanced" | "best") {
         60
     } else {
         30
@@ -180,13 +226,11 @@ mod tests {
 
     #[test]
     fn automatic_fps_follows_transport_and_quality() {
-        for quality in ["", "balanced", "best"] {
+        for quality in ["", "low", "balanced", "best"] {
             assert_eq!(target_fps(None, quality, false, false), 30);
             assert_eq!(target_fps(None, quality, true, true), 60);
         }
-        for quality in ["low", "custom"] {
-            assert_eq!(target_fps(None, quality, true, false), 30);
-        }
+        assert_eq!(target_fps(None, "custom", true, false), 30);
     }
 
     #[test]
@@ -206,6 +250,39 @@ mod tests {
     }
 
     #[test]
+    fn native_planes_keep_color_and_can_fall_back_on_the_same_frame() {
+        let output = VideoOutput::new(|| {});
+        let mut rgb = scrap::ImageRgb::new(scrap::ImageFormat::ABGR, 1);
+        rgb.w = 2;
+        rgb.h = 2;
+        let mut frame = Frame::default();
+        let mut packed = vec![81, 81, 81, 81, 90, 240];
+        let now = Instant::now();
+        output.publish(Decoded {
+            display: 0,
+            rgb: &mut rgb,
+            nv12: Some(&mut packed),
+            received: now,
+            started: now,
+        });
+        assert!(packed.is_empty());
+        assert!(output.read_latest(&mut frame));
+        assert!(frame.nv12);
+        let mut pixels = Vec::new();
+        assert!(frame.convert_to_rgba(&mut pixels));
+        assert!(pixels[0] >= 250 && pixels[1] < 3 && pixels[2] < 3);
+        packed.resize(5, 0);
+        output.publish(Decoded {
+            display: 0,
+            rgb: &mut rgb,
+            nv12: Some(&mut packed),
+            received: now,
+            started: now,
+        });
+        assert!(!output.read_latest(&mut frame));
+    }
+
+    #[test]
     fn slow_view_keeps_only_the_latest_frame_and_reuses_buffers() {
         let paints = Arc::new(AtomicUsize::new(0));
         let counter = paints.clone();
@@ -214,21 +291,38 @@ mod tests {
         });
         let mut frame = Frame::default();
         let mut pixels = vec![10; 4];
-        output.publish(0, 1, 1, &mut pixels);
+        let publish = |display, w, h, data: &mut Vec<u8>| {
+            let mut rgb = scrap::ImageRgb::new(scrap::ImageFormat::ABGR, 1);
+            rgb.w = w;
+            rgb.h = h;
+            std::mem::swap(&mut rgb.raw, data);
+            let started = Instant::now();
+            output.publish(Decoded {
+                display,
+                rgb: &mut rgb,
+                nv12: None,
+                received: started - Duration::from_millis(3),
+                started,
+            });
+            std::mem::swap(&mut rgb.raw, data);
+        };
+        publish(0, 1, 1, &mut pixels);
         assert!(pixels.is_empty());
         pixels.resize(8, 20);
-        output.publish(1, 1, 2, &mut pixels);
+        publish(1, 1, 2, &mut pixels);
         assert_eq!(pixels, [10; 4]);
         assert_eq!(paints.load(Ordering::Relaxed), 1);
         assert!(output.read_latest(&mut frame));
         assert_eq!(frame.display, 1);
-        assert_eq!(frame.rgba, [20; 8]);
+        assert_eq!(frame.queued, Duration::from_millis(3));
+        assert!(!frame.nv12);
+        assert_eq!(frame.pixels, [20; 8]);
         assert!(!output.read_latest(&mut frame));
-        output.publish(0, usize::MAX, 2, &mut pixels);
+        publish(0, usize::MAX, 2, &mut pixels);
         assert!(!output.read_latest(&mut frame));
-        output.publish(0, 1, 1, &mut pixels);
+        publish(0, 1, 1, &mut pixels);
         assert_eq!(paints.load(Ordering::Relaxed), 2);
         assert!(output.read_latest(&mut frame));
-        assert_eq!(frame.rgba, [10; 4]);
+        assert_eq!(frame.pixels, [10; 4]);
     }
 }

@@ -18,25 +18,35 @@ INSTALL = r"Software\DirectDesk\InstallState\DirectDesk"
 REGISTRY_STREAM = "\u4840\u421b\u432a\u45f6\u4735"
 
 
-def profile_text(raw):
-    profile = json.loads(raw)
-    if not isinstance(profile, dict) or set(profile) != {"server", "key"}:
-        raise ValueError("Expected a server and public signing key")
-    server, key = profile["server"], profile["key"]
-    if not isinstance(server, str) or not isinstance(key, str):
-        raise ValueError("Expected two strings")
-    host, _, port = server.partition(":")
-    if not re.fullmatch("[0-9]{1,5}", port) or not 3 <= int(port) <= 65534:
-        raise ValueError("Invalid directory port")
-    if re.fullmatch(r"[0-9.]+", host):
-        addr = ipaddress.IPv4Address(host)
-        if addr.is_multicast or addr.is_unspecified or int(addr) == 0xFFFFFFFF:
-            raise ValueError("Invalid directory address")
+def validate_endpoint(endpoint, first, last):
+    if not isinstance(endpoint, str):
+        raise ValueError("Expected an endpoint")
+    match = re.fullmatch(r"(\[[0-9A-Fa-f:.]+\]|[^:]+):([0-9]{1,5})", endpoint)
+    if not match or not first <= int(match[2]) <= last:
+        raise ValueError("Invalid endpoint or port")
+    host = match[1]
+    if host.startswith("[") or re.fullmatch(r"[0-9.]+", host):
+        addr = ipaddress.IPv6Address(host[1:-1]) if host.startswith("[") else ipaddress.IPv4Address(host)
+        if addr.is_multicast or addr.is_unspecified or (addr.version == 4 and int(addr) == 0xFFFFFFFF):
+            raise ValueError("Invalid address")
     elif len(host) > 253 or "." not in host or not all(
         re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
         for label in host.split(".")
     ):
-        raise ValueError("Invalid directory host")
+        raise ValueError("Invalid hostname")
+
+
+def profile_text(raw):
+    profile = json.loads(raw)
+    if not isinstance(profile, dict) or set(profile) - {"server", "key", "relay"}:
+        raise ValueError("Expected a server, public signing key and optional relay")
+    validate_endpoint(profile.get("server"), 3, 65534)
+    relay = profile.get("relay", "")
+    if relay != "":
+        validate_endpoint(relay, 1, 65535)
+    key = profile.get("key")
+    if not isinstance(key, str):
+        raise ValueError("Expected a public key")
     pk = base64.b64decode(key, validate=True)
     if len(pk) != 32 or not any(pk) or base64.b64encode(pk).decode() != key:
         raise ValueError("Expected a canonical public key")
@@ -91,7 +101,9 @@ def import_table(msi, name, rows):
 
 
 def customize(source, profile, target):
-    settings = profile_text(profile.read_bytes())
+    # Registry.Value is an MSI formatted string. Preserve IPv6 brackets as
+    # JSON escapes so Windows Installer cannot expand them as properties.
+    settings = profile_text(profile.read_bytes()).translate({ord("["): r"\u005b", ord("]"): r"\u005d"})
     if source.resolve() == target.resolve() or source.suffix.lower() != ".msi":
         raise ValueError("Choose separate input and output MSI files")
     if target.suffix.lower() != ".msi" or target.exists():

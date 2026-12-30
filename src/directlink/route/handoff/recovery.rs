@@ -17,11 +17,18 @@ use hbb_common::{
 };
 use std::{collections::VecDeque, time::Duration};
 
-const PULSE: Duration = Duration::from_millis(200);
+const PULSE: Duration = Duration::from_millis(100);
 const STALL: Duration = Duration::from_millis(900);
+// Allow a one-second burst plus a low-RTT SCTP retry and a missed pulse.
+// Use a deadline independent of the pulse to bound hard-outage recovery.
+// Explicit EOF and failed writes still go directly to the recovery barrier.
+const SILENCE: Duration = Duration::from_millis(1450);
 const RESUME_LIMIT: Duration = Duration::from_secs(5);
 const MAX_RECORDS: usize = 1024;
 const MAX_REPLAY: usize = 2 * 1024 * 1024;
+// One compressed screenshot can exceed the normal journal budget. Reserve
+// space only for clipboard records so key and pointer events remain replayable.
+const MAX_CLIPBOARD_REPLAY: usize = 8 * 1024 * 1024;
 const RECORD: u8 = 1;
 const HEARTBEAT: u8 = 2;
 const RETURN: u8 = 3;
@@ -130,6 +137,7 @@ struct Journal {
     delivered: u64,
     acknowledged: u64,
     bytes: usize,
+    clipboard_bytes: usize,
     pending: VecDeque<(u64, Bytes)>,
 }
 
@@ -137,6 +145,11 @@ struct Journal {
 // video and audio. Keep input, clipboard, file and session state ordered.
 fn media(data: &[u8]) -> bool {
     matches!(data.first(), Some(0x32 | 0x5a))
+}
+
+fn clipboard(data: &[u8]) -> bool {
+    // Message.clipboard (16) and multi_clipboards (28), length-delimited.
+    matches!(data, [0x82 | 0xe2, 0x01, ..])
 }
 
 fn envelope(kind: u8, delivered: u64, data: &[u8]) -> Bytes {
@@ -151,17 +164,29 @@ impl Journal {
     fn clear_pending(&mut self) {
         self.pending.clear();
         self.bytes = 0;
+        self.clipboard_bytes = 0;
     }
 
     fn record(&mut self, data: Bytes, protected: bool) -> Option<Bytes> {
         let retain = protected && !media(&data);
-        if retain && (self.bytes + data.len() > MAX_REPLAY || self.pending.len() >= MAX_RECORDS) {
-            return None;
+        if retain {
+            let available = if clipboard(&data) {
+                MAX_CLIPBOARD_REPLAY - self.clipboard_bytes
+            } else {
+                MAX_REPLAY - self.bytes
+            };
+            if data.len() > available || self.pending.len() >= MAX_RECORDS {
+                return None;
+            }
         }
         let frame = envelope(RECORD, self.delivered, &data);
         self.sent += 1;
         if retain {
-            self.bytes += data.len();
+            if clipboard(&data) {
+                self.clipboard_bytes += data.len();
+            } else {
+                self.bytes += data.len();
+            }
             self.pending.push_back((self.sent, data));
         }
         Some(frame)
@@ -178,7 +203,12 @@ impl Journal {
             .front()
             .is_some_and(|(sequence, _)| *sequence <= count)
         {
-            self.bytes -= self.pending.pop_front().unwrap().1.len();
+            let (_, data) = self.pending.pop_front().unwrap();
+            if clipboard(&data) {
+                self.clipboard_bytes -= data.len();
+            } else {
+                self.bytes -= data.len();
+            }
         }
         Ok(())
     }
@@ -324,24 +354,23 @@ async fn run(
     let mut progress = direct.rx_progress();
     let mut oversized = None;
     let mut peer_return = None;
-    direct.set_send_timeout(STALL.as_millis() as u64);
+    direct.set_send_timeout(SILENCE.as_millis() as u64);
     let mut last_write = None;
-    loop {
+    let cause = loop {
         let send = tokio::select! {
             _ = incoming.closed() => bail!("desktop closed"),
             result = control(&mut relay), if backup => {
                 match result {
                     Ok((RETURN, ack)) => {
                         peer_return = Some(ack);
-                        break;
+                        break "peer_requested";
                     }
                     Ok((PROBE, seq)) => {
                         backup = send_control(&mut relay, REPLY, seq).await;
                     }
                     Ok((REPLY, seq)) => {
                         if quality.reply(seq, Instant::now()) {
-                            log::info!("DirectDesk standby repeatedly faster than direct");
-                            break;
+                            break "faster_relay";
                         }
                     }
                     _ => backup = false,
@@ -363,7 +392,11 @@ async fn run(
                 continue;
             }
             packet = direct.next() => {
-                let Some(Ok(data)) = packet else { break };
+                let data = match packet {
+                    Some(Ok(data)) => data,
+                    Some(Err(_)) => break "read_failed",
+                    None => break "closed",
+                };
                 if let Some(message) = journal.receive(data)? {
                     timeout(RESUME_LIMIT, incoming.send(message)).await??;
                 }
@@ -371,27 +404,33 @@ async fn run(
                     let _ = started.send(());
                 }
                 progress = direct.rx_progress();
-                deadline = Instant::now() + STALL;
+                deadline = Instant::now() + SILENCE;
                 continue;
             }
             msg = outgoing.recv() => {
                 let data = msg.context("desktop closed")?;
                 let Some(frame) = journal.record(data.clone(), backup) else {
                     oversized = Some(data);
-                    break;
+                    break "journal_full";
                 };
                 frame
             }
+            _ = tokio::time::sleep_until(deadline), if backup => {
+                // A fragmented keyframe can take several pulses to complete.
+                // Check byte progress once more at the exact cutoff.
+                let current = direct.rx_progress();
+                if current == progress {
+                    break "no_progress";
+                }
+                progress = current;
+                deadline = Instant::now() + SILENCE;
+                continue;
+            }
             _ = tick.tick() => {
-                // next() emits only complete records. A fragmented keyframe
-                // or clipboard image can take longer than STALL on a slow link.
                 let current = direct.rx_progress();
                 if current != progress {
                     progress = current;
-                    deadline = Instant::now() + STALL;
-                }
-                if backup && Instant::now() >= deadline {
-                    break;
+                    deadline = Instant::now() + SILENCE;
                 }
                 if backup && last_keep.elapsed() >= Duration::from_secs(12) {
                     if !send_control(&mut relay, PROBE, 0).await {
@@ -413,10 +452,11 @@ async fn run(
             _ => direct.send_raw(send.to_vec()).await,
         };
         if result.is_err() {
-            break;
+            break "write_failed";
         }
         last_write = Some(Instant::now());
-    }
+    };
+    log::info!("DirectDesk direct path ended cause={cause} standby={backup}");
     ensure!(backup, "both desktop paths unavailable");
     timeout(RESUME_LIMIT, async {
         relay
@@ -553,6 +593,26 @@ mod tests {
         journal.acknowledge(4).unwrap();
         assert_eq!(journal.pending.len(), 1);
         journal.acknowledge(5).unwrap();
+        assert_eq!(journal.bytes, 0);
+    }
+
+    #[test]
+    fn screenshot_has_a_separate_bounded_budget_and_does_not_evict_input() {
+        let mut journal = Journal::default();
+        for tag in [0x82, 0xe2] {
+            let mut image = vec![0; MAX_REPLAY + 1];
+            image[..2].copy_from_slice(&[tag, 1]);
+            assert!(journal.record(image.into(), true).is_some());
+        }
+        assert!(journal.record(Bytes::from_static(b"key"), true).is_some());
+        let mut too_big = vec![0; MAX_CLIPBOARD_REPLAY / 2];
+        too_big[..2].copy_from_slice(&[0x82, 1]);
+        assert!(journal.record(too_big.into(), true).is_none());
+        assert_eq!(journal.sent, 3);
+        journal.acknowledge(2).unwrap();
+        assert_eq!(journal.clipboard_bytes, 0);
+        assert_eq!(journal.bytes, 3);
+        journal.clear_pending();
         assert_eq!(journal.bytes, 0);
     }
 

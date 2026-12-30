@@ -1,20 +1,30 @@
-//! An optional, machine-wide ID directory. Only the public signing key is distributed.
+//! The selected ID directory overrides the installer default at startup.
 //! The private network and native desktop approval settings are independent of it.
 use hbb_common::config::{self, Config};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddrV6},
     sync::{Once, OnceLock},
 };
 
-static MANAGED_SERVER: OnceLock<String> = OnceLock::new();
+static MANAGED_SERVER: OnceLock<Directory> = OnceLock::new();
 
 pub(crate) fn manages(server: &str) -> bool {
     MANAGED_SERVER
         .get()
-        .is_some_and(|host| host.eq_ignore_ascii_case(server))
+        .is_some_and(|profile| profile.server.eq_ignore_ascii_case(server))
+}
+
+// Only the selected authority may override its relay offer. An empty
+// override leaves the peer's announced relay (possibly regional) intact.
+#[cfg(feature = "native")]
+pub(crate) fn select_relay(server: &str, offered: String) -> String {
+    match MANAGED_SERVER.get() {
+        Some(profile) if manages(server) && !profile.relay.is_empty() => profile.relay.clone(),
+        _ => offered,
+    }
 }
 
 // Custom OSS directories otherwise disable UDP and WebRTC by default. The local
@@ -32,26 +42,34 @@ fn transport_defaults(defaults: &mut HashMap<String, String>) {
     }
 }
 
-#[derive(Deserialize)]
+const SELECTION: &str = "directdesk-id-directory";
+
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Directory {
-    server: String,
-    key: String,
+pub struct Directory {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay: String,
+    pub key: String,
 }
 
-const NETWORK_KEYS: [&str; 4] = [
-    "custom-rendezvous-server",
-    "relay-server",
-    "api-server",
-    "key",
-];
-
 fn valid_server(server: &str) -> bool {
+    valid_endpoint(server, 3..=65534)
+}
+
+fn valid_endpoint(server: &str, ports: std::ops::RangeInclusive<u16>) -> bool {
+    if let Ok(addr) = server.parse::<SocketAddrV6>() {
+        return !server.contains('%')
+            && ports.contains(&addr.port())
+            && !addr.ip().is_unspecified()
+            && !addr.ip().is_multicast();
+    }
     let Some((host, port)) = server.split_once(':') else {
         return false;
     };
     if !port.bytes().all(|b| b.is_ascii_digit())
-        || !matches!(port.parse::<u16>(), Ok(3..=65534))
+        || port.len() > 5
+        || !port.parse::<u16>().is_ok_and(|p| ports.contains(&p))
         || host.len() > 253
     {
         return false;
@@ -76,12 +94,83 @@ impl Directory {
             return None;
         }
         let profile: Self = serde_json::from_str(raw).ok()?;
-        let pk = crate::decode64(&profile.key).ok()?;
-        (valid_server(&profile.server)
-            && pk.len() == 32
-            && pk.iter().any(|&b| b != 0)
-            && crate::encode64(pk) == profile.key)
-            .then_some(profile)
+        profile.validate().ok()?;
+        Some(profile)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !valid_server(&self.server) {
+            return Err("请填写有效的 ID 服务器地址和端口（3–65534）");
+        }
+        if !self.relay.is_empty() && !valid_endpoint(&self.relay, 1..=65535) {
+            return Err("请填写有效的中继地址和端口，或留空");
+        }
+        let bad_key = "请填写 ID 服务器的 32 字节 Base64 公钥";
+        let pk = crate::decode64(&self.key).map_err(|_| bad_key)?;
+        if pk.len() != 32 || pk.iter().all(|&b| b == 0) || crate::encode64(pk) != self.key {
+            return Err(bad_key);
+        }
+        Ok(())
+    }
+
+    fn relay_address(&self) -> String {
+        if self.relay.is_empty() {
+            crate::increase_port(&self.server, 1)
+        } else {
+            self.relay.clone()
+        }
+    }
+
+    // A profile is an indivisible option. A session must never combine a new
+    // server with an old public key or saved passwords from another authority.
+    #[cfg(feature = "native")]
+    pub fn save(profile: Option<Self>) -> hbb_common::ResultType<()> {
+        let mut options = crate::ipc::get_options();
+        let selected = if let Some(profile) = profile {
+            profile
+                .validate()
+                .map_err(|msg| hbb_common::anyhow::anyhow!(msg))?;
+            let raw = serde_json::to_string(&profile)?;
+            options.insert(SELECTION.into(), raw.clone());
+            raw
+        } else {
+            options.remove(SELECTION);
+            String::new()
+        };
+        crate::ipc::set_options(options)?;
+        hbb_common::anyhow::ensure!(
+            crate::ipc::get_options()
+                .get(SELECTION)
+                .map(String::as_str)
+                .unwrap_or_default()
+                == selected,
+            "Directory setting was not confirmed"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    pub fn editor() -> (Self, bool) {
+        let options = crate::ipc::get_options();
+        if let Some(raw) = options.get(SELECTION).filter(|s| !s.is_empty()) {
+            return (Self::parse(raw).unwrap_or_default(), true);
+        }
+        let mut current = Directory::default();
+        for (key, field) in [
+            ("custom-rendezvous-server", &mut current.server),
+            ("relay-server", &mut current.relay),
+            ("key", &mut current.key),
+        ] {
+            if let Some(value) = options.get(key) {
+                field.clone_from(value);
+            }
+        }
+        if current.validate().is_err() {
+            current = Directory::default();
+        } else if current.relay == crate::increase_port(&current.server, 1) {
+            current.relay.clear();
+        }
+        (current, false)
     }
 
     fn peer_folder(&self) -> String {
@@ -118,7 +207,7 @@ fn machine_profile() -> std::io::Result<String> {
 }
 
 fn has_custom_settings(options: &HashMap<String, String>) -> bool {
-    NETWORK_KEYS
+    config::DIRECTORY_KEYS
         .iter()
         .any(|key| options.get(*key).is_some_and(|value| !value.is_empty()))
 }
@@ -126,27 +215,31 @@ fn has_custom_settings(options: &HashMap<String, String>) -> bool {
 pub(crate) fn load() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let raw = match machine_profile() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Ok(value) => value,
-            Err(_) => String::new(),
+        let options = Config::get_options();
+        let raw = match options.get(SELECTION).filter(|s| !s.is_empty()) {
+            Some(selected) => selected.to_owned(),
+            // Preserve previously configured server, relay, API and key as one set.
+            None if has_custom_settings(&options) => return,
+            None => match machine_profile() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(value) => value,
+                Err(_) => String::new(),
+            },
         };
-        // Preserve an operator's existing server, relay, API and key as one set.
-        if has_custom_settings(&Config::get_options()) {
-            return;
-        }
-        let (server, key, peers) = match Directory::parse(&raw) {
+        let (server, relay, key, peers) = match Directory::parse(&raw) {
             Some(profile) => {
-                let _ = MANAGED_SERVER.set(profile.server.clone());
+                let _ = MANAGED_SERVER.set(profile.clone());
                 transport_defaults(&mut config::DEFAULT_LOCAL_SETTINGS.write().unwrap());
                 let peers = profile.peer_folder();
-                (profile.server, profile.key, peers)
+                let relay = profile.relay_address();
+                (profile.server, relay, profile.key, peers)
             }
             None => {
                 hbb_common::log::error!("Invalid DirectDesk ID directory configuration");
                 // Keep the ID offline instead of registering with a different authority.
                 (
                     "unavailable.invalid:22116".into(),
+                    "unavailable.invalid:22117".into(),
                     String::new(),
                     "peers-disabled".into(),
                 )
@@ -163,7 +256,7 @@ pub(crate) fn load() {
             .unwrap()
             .insert(config::keys::OPTION_REGISTER_DEVICE.into(), "N".into());
         config::OVERWRITE_SETTINGS.write().unwrap().extend([
-            ("relay-server".into(), crate::increase_port(&server, 1)),
+            ("relay-server".into(), relay),
             ("custom-rendezvous-server".into(), server),
             ("api-server".into(), String::new()),
             ("key".into(), key),
@@ -191,6 +284,43 @@ mod tests {
         profile["key"] = crate::encode64([1; 32]).into();
         profile["password"] = true.into();
         assert!(Directory::parse(&profile.to_string()).is_none());
+    }
+
+    #[test]
+    fn explicit_relay_roundtrips_and_default_follows_the_directory() {
+        let mut profile = Directory {
+            server: "id.example.org:22020".into(),
+            key: crate::encode64([1; 32]),
+            ..Default::default()
+        };
+        assert_eq!(profile.relay_address(), "id.example.org:22021");
+        let peers = profile.peer_folder();
+        for endpoint in [
+            "relay.example.org:443",
+            "[2001:db8::5]:443",
+            "192.0.2.2:65535",
+        ] {
+            profile.relay = endpoint.into();
+            let read = Directory::parse(&serde_json::to_string(&profile).unwrap()).unwrap();
+            assert_eq!(read.relay_address(), endpoint);
+            assert_eq!(read.peer_folder(), peers);
+        }
+        for invalid in [
+            "relay.example.org:0",
+            "unused",
+            "[::]:22117",
+            "user@relay.example:1",
+            "relay.example:12/path",
+            "https://relay.example:443",
+            "224.0.0.1:123",
+        ] {
+            profile.relay = invalid.into();
+            assert!(Directory::parse(&serde_json::to_string(&profile).unwrap()).is_none());
+        }
+        profile.server = "[2001:db8::6]:22020".into();
+        profile.relay.clear();
+        assert!(profile.validate().is_ok());
+        assert_eq!(profile.relay_address(), "[2001:db8::6]:22021");
     }
 
     #[test]
@@ -233,7 +363,7 @@ mod tests {
     fn preserves_existing_deployment_as_a_unit() {
         let mut options = HashMap::from([("approve-mode".to_owned(), "click".into())]);
         assert!(!has_custom_settings(&options));
-        for key in NETWORK_KEYS {
+        for &key in config::DIRECTORY_KEYS {
             options.insert(key.into(), "custom".into());
             assert!(has_custom_settings(&options));
             options.remove(key);
