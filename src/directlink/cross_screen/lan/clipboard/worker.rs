@@ -168,9 +168,21 @@ fn watch(
     let mut last = listener.generation()?;
     updates.send(Update::Ready).map_err(|_| anyhow!("closed"))?;
     while !stop.load(Ordering::Acquire) {
-        match requests.recv_timeout(Duration::from_millis(18)) {
+        let delay = match &listener {
+            #[cfg(target_os = "linux")]
+            Listener::X11(changes) if changes.busy() => 1,
+            _ => 18,
+        };
+        match requests.recv_timeout(Duration::from_millis(delay)) {
             Ok(request) => {
-                let result = write(&mut board, request, &stop, &mut files);
+                let result = write(
+                    &mut board,
+                    request,
+                    &stop,
+                    &mut files,
+                    #[cfg(target_os = "linux")]
+                    &mut listener,
+                );
                 let update = if result.is_ok() {
                     Update::Pasted
                 } else {
@@ -350,12 +362,22 @@ fn write(
     value: Paste,
     stop: &AtomicBool,
     files: &mut Option<super::super::files::ClipboardFiles>,
+    #[cfg(target_os = "linux")] listener: &mut Listener,
 ) -> Result<()> {
     match value {
         Paste::Copy(content) => {
             let data = unpack(content)?;
             ensure!(!stop.load(Ordering::Acquire), "closed");
-            board.set_formats(&marked(data))?;
+            #[cfg(target_os = "linux")]
+            let data = match listener {
+                Listener::X11(changes) => changes.prepare(data, stop)?,
+                Listener::Native { .. } => Some(data),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let data = Some(data);
+            if let Some(data) = data {
+                board.set_formats(&marked(data))?;
+            }
             *files = None;
         }
         Paste::Files(bundle) => {

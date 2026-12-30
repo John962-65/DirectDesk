@@ -1,6 +1,10 @@
 //! Some X11 owners answer requests for *every* MIME type with whatever
 //! was copied. Ask for TARGETS before reading, including private markers.
-use super::worker::{DESKTOP_OWNER, OWNER};
+use super::{
+    incr::{property_limit, LargePng},
+    worker::{DESKTOP_OWNER, OWNER},
+};
+use arboard::{ClipboardData, ImageData};
 use hbb_common::anyhow::{anyhow, ensure, Result};
 use screen_x11::{
     connection::Connection,
@@ -10,16 +14,21 @@ use screen_x11::{
     },
     CURRENT_TIME, NONE,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     thread,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 // A persistent subscription avoids the re-registration gap in the general
 // clipboard listener. Do not sample the owner that predates our subscription.
 pub(super) struct Changes {
     conn: screen_x11::rust_connection::RustConnection,
     generation: usize,
+    window: u32,
+    clipboard: u32,
+    image: Option<LargePng>,
 }
 
 impl Changes {
@@ -28,6 +37,7 @@ impl Changes {
         let (conn, screen) = screen_x11::connect(None)?;
         let root = conn.setup().roots[screen].root;
         let clipboard = conn.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+        let window = selection_window(&conn, root)?;
         conn.xfixes_query_version(5, 0)?.reply()?;
         conn.xfixes_select_selection_input(
             root,
@@ -40,16 +50,100 @@ impl Changes {
         Ok(Self {
             conn,
             generation: 0,
+            window,
+            clipboard,
+            image: None,
         })
     }
 
     pub(super) fn generation(&mut self) -> Result<usize> {
         while let Some(event) = self.conn.poll_for_event()? {
-            if matches!(event, Event::XfixesSelectionNotify(_)) {
-                self.generation = self.generation.wrapping_add(1);
+            match event {
+                Event::XfixesSelectionNotify(change) => {
+                    if change.owner != self.window {
+                        self.generation = self.generation.wrapping_add(1);
+                    }
+                }
+                Event::SelectionClear(_) => self.close_image(),
+                Event::SelectionRequest(req)
+                    if req.owner != self.window || req.selection != self.clipboard =>
+                {
+                    ()
+                }
+                other => {
+                    if let Some(image) = &mut self.image {
+                        image.handle(&self.conn, other)?;
+                    }
+                }
             }
         }
+        if let Some(image) = &mut self.image {
+            image.expire(&self.conn);
+        }
+        self.conn.flush()?;
         Ok(self.generation)
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.image.as_ref().is_some_and(LargePng::busy)
+    }
+
+    fn close_image(&mut self) {
+        if let Some(image) = self.image.take() {
+            image.close(&self.conn);
+        }
+    }
+
+    // arboard sends PNG in a single ChangeProperty. Encode once and switch to
+    // INCR only when the PNG does not fit in this server's maximum request.
+    pub(super) fn prepare(
+        &mut self,
+        data: ClipboardData,
+        stop: &AtomicBool,
+    ) -> Result<Option<ClipboardData>> {
+        use image::{codecs::png::PngEncoder, ColorType, ImageEncoder};
+        let ClipboardData::Image(ImageData::Rgba(image)) = data else {
+            return Ok(Some(data));
+        };
+        let generation = self.generation;
+        let mut png = Zeroizing::new(Vec::new());
+        PngEncoder::new(&mut *png).write_image(
+            &image.bytes,
+            image.width as u32,
+            image.height as u32,
+            ColorType::Rgba8,
+        )?;
+        ensure!(
+            self.generation()? == generation && !stop.load(Ordering::Acquire),
+            "superseded"
+        );
+        if png.len() <= property_limit(&self.conn) {
+            return Ok(Some(ClipboardData::Image(ImageData::png(
+                std::mem::take(&mut *png).into(),
+            ))));
+        }
+        let image = LargePng::new(&self.conn, png)?;
+        self.conn
+            .set_selection_owner(self.window, self.clipboard, CURRENT_TIME)?
+            .check()?;
+        ensure!(
+            self.conn
+                .get_selection_owner(self.clipboard)?
+                .reply()?
+                .owner
+                == self.window,
+            "selection changed"
+        );
+        self.close_image();
+        self.image = Some(image);
+        Ok(None)
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        self.close_image();
+        let _ = self.conn.flush();
     }
 }
 
@@ -61,9 +155,7 @@ pub(super) enum Target {
     Text,
 }
 
-pub(super) fn target() -> Result<Target> {
-    let (conn, screen) = screen_x11::connect(None)?;
-    let root = conn.setup().roots[screen].root;
+fn selection_window(conn: &screen_x11::rust_connection::RustConnection, root: u32) -> Result<u32> {
     let window = conn.generate_id()?;
     conn.create_window(
         screen_x11::COPY_DEPTH_FROM_PARENT,
@@ -78,6 +170,12 @@ pub(super) fn target() -> Result<Target> {
         screen_x11::COPY_FROM_PARENT,
         &CreateWindowAux::new(),
     )?;
+    Ok(window)
+}
+
+pub(super) fn target() -> Result<Target> {
+    let (conn, screen) = screen_x11::connect(None)?;
+    let window = selection_window(&conn, conn.setup().roots[screen].root)?;
     let atom =
         |name: &str| -> Result<u32> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
     let clipboard = atom("CLIPBOARD")?;

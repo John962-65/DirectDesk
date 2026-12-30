@@ -144,10 +144,11 @@ def selection(kind):
 
 def copy_selection(stack, kind):
     from PIL import Image
-    if kind == "image":
-        pixels = secrets.token_bytes(320 * 190 * 4)
+    if kind in ("image", "uhd"):
+        size = (3840, 2160) if kind == "uhd" else (320, 190)
+        pixels = secrets.token_bytes(size[0] * size[1] * 4)
         output = io.BytesIO()
-        Image.frombytes("RGBA", (320, 190), pixels).save(output, "PNG")
+        Image.frombytes("RGBA", size, pixels).save(output, "PNG")
         mime, data = "image/png", output.getvalue()
         expected = hashlib.sha256(pixels).hexdigest()
     elif kind == "files":
@@ -199,10 +200,21 @@ def clipboard_test(desk, other):
             expected = src("copy", kind)
             wait(f"shared {kind}", lambda: dst("paste", kind) == expected, 10)
             assert src("paste", kind) == expected
+    # Incompressible 4K exceeds Xvfb's single ChangeProperty limit. Both
+    # the clipboard writer and repeated pastes must complete via INCR.
+    expected = desk("copy", "uhd")
+    wait("4K clipboard image", lambda: other("paste", "image") == expected, 45)
+    assert other("paste", "image") == expected
+    assert other("paste", "text") is False
+    latest = other("copy", "text")
+    wait("text replaces large image", lambda: desk("paste", "text") == latest, 7)
+    desk("copy", "uhd")
     for _ in range(5):
         latest = desk("copy", "text")
     wait("last rapid copy wins", lambda: other("paste", "text") == latest, 6)
-    print("Bidirectional system clipboard, UTF-8, rapid copies and exact screenshot pixels passed", flush=True)
+    time.sleep(.5)
+    assert other("paste", "text") == latest
+    print("Bidirectional system clipboard, UTF-8, superseded transfers and exact 4K pixels passed", flush=True)
 
     desk("copy", "files")
     desk("see", "确认发送", True)
