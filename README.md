@@ -67,6 +67,8 @@ TCP 和 UDP 都要通过身份、延迟和新画面校验。若两端对每个�
 
 路由器通过 UPnP IGD 报告公网 IPv4 地址时，应用先检查端口归属再申请短租约。若没有公网 IGD 地址，应用会向同一网关尝试 PCP。PCP 无响应时会用原套接字重试一次。只有网关明确回复不支持 PCP 版本，应用才会改用 NAT-PMP 请求短租约。只有网关支持 PCP 并能取得可达的公网映射时，才可能跨越上层运营商 NAT。双方都随机改写端口、没有可达映射或 IPv6 直连路径时，桌面继续走中继。
 
+如果工具栏显示「此设备已设置强制中继」，在主控端点击「恢复自动选路」。这会清除当前 ID 服务下这台设备的强制中继偏好。画面和操作继续经过原会话，双方在后台试测直连。后续从首页或「最近连接」进入时自动选路。应用代理、WebSocket 和会话限制仍然生效。
+
 如果一直显示「中继」，查看工具栏的延迟和试连结果。没有公网映射时，检查对应一端的 UDP 连通性。「已有映射，直连未通」表示双方都获得了地址，数据还没打通。如果使用了多张网卡或 VPN，请在两端检查「代理与加速 → ID 直连」中的出口网卡选项。「直连延迟较高」会显示试测的往返时间。首次试测太慢时，下一轮会单独尝试 IPv4 公网映射，避免虚拟网卡等较慢的路径反复抢先。后续试测会恢复全部候选线路。直连成功后核对标签页和实际操作延迟。
 
 Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID 直连」下选择「直连优先使用出口网卡」。该选项默认关闭，开启后 IPv4 STUN 探测和由此建立的直连可能绕过系统 TUN。Windows 仅在检测到唯一可用的有线或无线 IPv4 网关时指定出口。Linux 选择可用的默认网关，已开启「代理协同」和「绑定出站网卡」的私网设备沿用原有策略。显式应用代理和强制中继优先。
@@ -200,6 +202,8 @@ Both TCP and UDP must pass identity, latency and fresh-frame checks. If both net
 With both desktops updated, **代理与加速 → ID 直连 → 局域网和上级私网直连** is enabled by default. When the routers share an upstream private network, the application queries their WAN addresses through UPnP and tries the existing UDP sockets over that network. Both sides must allow LAN discovery. If public STUN is unavailable, the gateway-facing host socket may still work. Either participant can disable this option. [Privacy and authentication](SECURITY.md)
 
 On Windows and Linux, the local **代理与加速 → ID 直连** uplink option is off by default. With that option and router discovery enabled, the authenticated peer can also try the public address reported by the local gateway over UPnP or NAT-PMP. This read-only fallback reuses a previously advertised port. When external UDP and STUN fail, a high host port can also support a simultaneous TCP open. The gateway must preserve the source port for that transport. Enabling it can route IPv4 STUN and subsequent direct traffic outside a system TUN. Windows requires a single eligible Ethernet or Wi-Fi gateway. Linux uses a live default gateway and also honors the original paired profile with proxy coordination and outbound binding enabled. Explicit application proxies and forced relay take precedence. Proxy coordination can add the local ID server, configured relay and default STUN addresses to the TUN exclusion list.
+
+If the toolbar shows **此设备已设置强制中继**, select **恢复自动选路** (Restore automatic routing) on the controller. This clears the saved relay preference for this device in the current ID directory. Video and input continue over the authenticated session while DirectDesk tests a direct path. Future connections from Home or Recents use automatic routing. Application proxy, WebSocket and session restrictions still apply.
 
 DirectDesk tries the private path for up to three seconds before login. If the first frame arrives over an ID relay, two compatible peers can still switch to an available paired LAN or P2P path in the same tab. The controller verifies the host again. The host measures three round trips and sends a copy of a fresh keyframe over the candidate path. The relay carries input and video throughout the trial. It closes on a successful switch, preserving the existing login. A slow trial or missing frame keeps the relay active and schedules a retry. The session toolbar shows trial status and timing alongside live connection metrics.
 

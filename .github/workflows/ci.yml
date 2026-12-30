@@ -221,7 +221,7 @@ jobs:
           python3 ../../scripts/desktop_e2e.py "$binary" ../native
           python3 ../../scripts/desktop_e2e.py "$binary" ../native --outage
           python3 ../../scripts/desktop_e2e.py "$binary" ../native --service
-          for mode in guest native approval ice ice-click ice-approval ice-nat ice-nat-tun ice-blocked ice-forced paired trusted fallback forced late slow congested interrupted; do
+          for mode in guest native approval ice ice-click ice-click-forced ice-approval ice-nat ice-nat-tun ice-blocked ice-forced paired trusted fallback forced late slow congested interrupted; do
             python3 ../../scripts/desktop_e2e.py "$binary" ../native --id-mode "$mode"
           done
           for mode in ice-nat-alt ice-nat-dual ice-nat-v6 ice-nat-multi ice-nat-v6-backup ice-nat-dtls ice-nat-dtls4 \

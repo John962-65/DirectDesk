@@ -3,6 +3,7 @@
 import argparse
 import base64
 import contextlib
+import hashlib
 import http.server
 from itertools import cycle, islice
 import json
@@ -51,7 +52,8 @@ RACING_NAT_MODES = (*LIVE_NAT_MODES, *PROFILE_MODES, *MULTI_V6_MODES, "ice-nat-s
                     "ice-nat-dual", "ice-nat-v6", *HANDSHAKE_MODES, *BLOCK_MODES, *CAMPUS_MODES,
                     *ROUTER_MODES, *LEASE_MODES)
 NAT_MODES = ("ice-nat", "ice-nat-tun", "ice-nat-tcp-off", "ice-nat-alt", "ice-nat-campus-off", "ice-nat-uplink-off", *BLOCKED_LEASE_MODES, *RACING_NAT_MODES)
-CLICK_MODES = ("ice-click", "ice-approval")
+CLICK_MODES = ("ice-click", "ice-approval", "ice-click-forced")
+SAVED_RELAY_MODES = ("forced", "ice-forced", "ice-click-forced")
 ICE_MODES = ("ice", *CLICK_MODES, *NAT_MODES, "ice-blocked", "ice-forced")
 
 
@@ -969,13 +971,24 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             if ice:
                 options += f'ice-servers = "{servers}"\n'
             (client_config / "directdesk" / "DirectDesk2.toml").write_text(options)
-        if id_mode in ("forced", "native", "ice-forced"):
-            peers = client_config / "directdesk/peers"
+        if id_mode in (*SAVED_RELAY_MODES, "native"):
+            folder = "peers"
+            if id_mode in CLICK_MODES:
+                folder += "-" + hashlib.sha256(authority["authority"].encode()).hexdigest()
+            peers = client_config / "directdesk" / folder
             peers.mkdir(exist_ok=True)
-            (peers / "123456789.toml").write_text(
-                '[info]\nplatform = "Linux"\nusername = "fixture"\nhostname = "test"\n'
-                + ('[options]\nforce-always-relay = "Y"\n' if id_mode in ("forced", "ice-forced") else '')
+            saved_peer = peers / "123456789.toml"
+            saved_peer.write_text(
+                'direct_failures = 1\n[info]\nplatform = "Linux"\nusername = "fixture"\nhostname = "test"\n'
+                + ('[options]\nforce-always-relay = "Y"\nroute-fixture = "keep"\n'
+                   if id_mode in SAVED_RELAY_MODES else '')
             )
+            if id_mode == "ice-click-forced":
+                # Same numeric ID in a different directory must stay untouched.
+                other_peer = client_config / "directdesk/peers/123456789.toml"
+                other_peer.parent.mkdir(exist_ok=True)
+                other_peer.write_bytes(saved_peer.read_bytes())
+                original = other_peer.read_bytes()
         downloads = Path.home() / "Downloads"
         downloads.mkdir(exist_ok=True)
         (client_config / "user-dirs.dirs").write_text(
@@ -1061,8 +1074,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             return sum(map(int, amounts))
 
         def connect_id(*, approval=False):
-            if id_mode in ("forced", "ice-forced"):
-                assert 'force-always-relay = "Y"' in (peers / "123456789.toml").read_text()
+            if id_mode in SAVED_RELAY_MODES:
+                assert 'force-always-relay = "Y"' in saved_peer.read_text()
             screen.focus_editor(win, "输入对方 ID")
             run(["xdotool", "key", "--clearmodifiers", "ctrl+a"])
             run(["xdotool", "type", "--clearmodifiers", "--delay", "35", "123 456 789"])
@@ -1158,13 +1171,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 manager = background(stack, [app / "directdesk", "--cm"], host_env)
                 incoming = Screen(manager, display=remote_display)
                 incoming.see("等待连接请求")
-                request_approval = id_mode != "ice-click"
+                request_approval = id_mode in ("approval", "ice-approval")
                 connect_id(approval=request_approval)
                 screen.see("等待对方确认" if request_approval else "输入访问密码")
                 incoming.see("请先核对对方身份")
                 if request_approval:
                     assert not screen.find("输入访问密码")
                 assert not screen.find("正在尝试 ID 直连")
+                assert not screen.find("恢复自动选路")
                 assert not screen.find("直连", exact=True)
                 assert frame_hits(screen.sample()[1], FRAME_COLORS[0]) < 50
                 incoming.click("接受", exact=True)
@@ -1254,32 +1268,64 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                             screen.see("正在试测 IPv4 公网映射")
                         else:
                             print("PASS two mapped NATs kept the signed relay while UDP was blocked", flush=True)
-                if id_mode != "ice-forced":
-                    def switched():
-                        if id_mode in RACING_NAT_MODES and id_mode not in HANDSHAKE_MODES:
-                            assert not screen.find("直连延迟较高"), "selected a slow path"
-                            assert not screen.find("正在试测 IPv4 公网映射"), "missed first nomination"
-                            assert not screen.find("已有映射，直连未通"), "missed usable port block"
-                        assert not screen.find("在这台设备上记住密码", exact=True)
-                        if screen.find("直连", exact=True):
-                            return True
-                        run(["xsetroot", "-display", remote_display, "-solid", "#cc269c"])
-                        return False
-                    protocol = "TCP" if id_mode in TCP_MODES else "WebRTC"
-                    screen.wait(f"unpaired live {protocol} switch", switched, timeout=32)
-                    if id_mode == "ice-nat-early-cut":
-                        # Drop both directions without sending a TCP reset or EOF.
-                        for side in ("client", "host"):
-                            run(["ip", "netns", "exec", side, "nft", "insert", "rule",
-                                 "inet", "lab", "input", "iifname", "id0", "drop"])
-                        check_keyboard(screen, win, remote_display)
-                    screen.see("直连")
-                    print(f"PASS unpaired ID switched from relay to {protocol} in {time.monotonic() - started:.2f}s", flush=True)
-                else:
+                if id_mode in SAVED_RELAY_MODES:
                     screen.see("中继", exact=True)
                     screen.see("此设备已设置强制中继")
+                    screen.see("恢复自动选路")
                     time.sleep(5)
                     assert relay_active() and not screen.find("正在尝试 ID 直连")
+                    assert not screen.find("直连", exact=True)
+                    assert "force-always-relay" in saved_peer.read_text()
+                    check_pointer()
+                    if id_mode == "ice-click-forced":
+                        assert other_peer.read_bytes() == original
+                        # Exercise a failed preference write without touching
+                        # another directory or closing the authenticated relay.
+                        held = saved_peer.with_suffix(".held")
+                        saved_peer.rename(held)
+                        saved_peer.mkdir()
+                        try:
+                            screen.click("恢复自动选路", exact=True)
+                            screen.see("选路设置保存失败")
+                            assert relay_active() and not screen.find("直连", exact=True)
+                            check_pointer()
+                        finally:
+                            saved_peer.rmdir()
+                            held.rename(saved_peer)
+                        print("PASS failed settings update kept the same relay available for retry", flush=True)
+                    print("PASS saved relay kept desktop traffic on the relay until requested", flush=True)
+                    screen.click("恢复自动选路", exact=True)
+                    started = time.monotonic()
+
+                def switched():
+                    if id_mode in RACING_NAT_MODES and id_mode not in HANDSHAKE_MODES:
+                        assert not screen.find("直连延迟较高"), "selected a slow path"
+                        assert not screen.find("正在试测 IPv4 公网映射"), "missed first nomination"
+                        assert not screen.find("已有映射，直连未通"), "missed usable port block"
+                    assert not screen.find("在这台设备上记住密码", exact=True)
+                    if screen.find("直连", exact=True):
+                        return True
+                    run(["xsetroot", "-display", remote_display, "-solid", "#cc269c"])
+                    return False
+                protocol = "TCP" if id_mode in TCP_MODES else "WebRTC"
+                screen.wait(f"unpaired live {protocol} switch", switched, timeout=32)
+                if id_mode == "ice-nat-early-cut":
+                    # Drop both directions without sending a TCP reset or EOF.
+                    for side in ("client", "host"):
+                        run(["ip", "netns", "exec", side, "nft", "insert", "rule",
+                             "inet", "lab", "input", "iifname", "id0", "drop"])
+                    check_keyboard(screen, win, remote_display)
+                screen.see("直连")
+                print(f"PASS unpaired ID switched from relay to {protocol} in {time.monotonic() - started:.2f}s", flush=True)
+                if id_mode in SAVED_RELAY_MODES:
+                    config = saved_peer.read_text()
+                    assert "force-always-relay" not in config
+                    assert "route-fixture" in config and "direct_failures = 0" in config
+                    assert not screen.find("恢复自动选路")
+                    if id_mode == "ice-click-forced":
+                        assert other_peer.read_bytes() == original
+                        incoming.see("断开会话")
+                    print("PASS live automatic route saved for just this directory and peer", flush=True)
                 if nat:
                     over_v6 = id_mode in ("ice-nat-v6", "ice-nat-dtls4", "ice-nat-tcp6", *MULTI_V6_MODES)
                     def packets():
@@ -1320,7 +1366,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     assert min(before) > 0
                     if id_mode in ("ice-nat-dual", "ice-nat-dtls"):
                         assert min(nat_lab.peer_udp_packets(ipv6=True)) > 0, "IPv6 was never tried"
-                idle = standby_bytes() if id_mode != "ice-forced" else None
+                idle = standby_bytes()
                 run(["xsetroot", "-display", remote_display, "-solid", "#26c888"])
                 screen.wait("post-trial video", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[1]) > 250, timeout=15)
                 check_pointer("direct" if nat and relay_delay_ms else None)
@@ -1338,10 +1384,17 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     print(f"PASS post-switch traffic over {path} in both directions", flush=True)
                 assert not screen.find("在这台设备上记住密码", exact=True)
                 assert windows() == [win] and not (root / "client.pid").exists()
-                if idle is not None:
-                    assert 0 <= standby_bytes() - idle <= 256, "desktop payload crossed standby"
-                else:
-                    assert relay_active()
+                assert 0 <= standby_bytes() - idle <= 256, "desktop payload crossed standby"
+                if id_mode == "ice-forced":
+                    screen.click("×", exact=True)
+                    screen.wait("previous relay retired", lambda: not relay_active(), timeout=15)
+                    screen.see("最近连接")
+                    screen.click("123456789", exact=True)
+                    password_login()
+                    screen.wait("recent peer automatically returns to direct", switched, timeout=32)
+                    assert not screen.find("恢复自动选路")
+                    check_pointer()
+                    print("PASS recent device returns to direct after reopening the desktop", flush=True)
                 if id_mode in LOSS_MODES:
                     exercise_packet_loss(screen, remote_display, root, id_mode)
                     check_keyboard(screen, win, remote_display)

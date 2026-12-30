@@ -13,7 +13,27 @@
  static PEER_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
  
  impl PeerConfig {
-@@ -1918,11 +1922,11 @@
+@@ -1885,6 +1889,19 @@
+         NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
+     }
+ 
++    // Change just this directory's saved route, under the same write lock as
++    // trusted-device updates. Keep passwords and trust records in stored form.
++    pub fn restore_automatic_route(id: &str) -> crate::ResultType<()> {
++        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
++        let mut config: Self = try_load_path(Self::path(id))?;
++        if config.options.get("force-always-relay").map(String::as_str) == Some("Y") {
++            config.options.remove("force-always-relay");
++            config.direct_failures = 0;
++            store_path(Self::path(id), config)?;
++        }
++        Ok(())
++    }
++
+     pub fn get_trusted_device_v2(id: &str) -> crate::ResultType<String> {
+         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+         let config: Self = try_load_path(Self::path(id))?;
+@@ -1918,11 +1935,11 @@
              } else {
                  id.to_string()
              };
@@ -27,7 +47,7 @@
          }
          Config::with_extension(Config::path(path))
      }
-@@ -1936,7 +1940,7 @@
+@@ -1936,7 +1953,7 @@
      pub fn get_vec_id_modified_time_path(
          id_filters: &Option<Vec<String>>,
      ) -> Vec<(String, SystemTime, PathBuf)> {

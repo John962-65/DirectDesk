@@ -661,9 +661,50 @@ fn retry_delay(failures: usize) -> Duration {
 }
 
 impl Client {
-    pub(super) fn watch(&mut self, target: Target) {
+    pub(super) fn watch(&mut self, target: Target, paused: bool) {
         let target = Arc::new(target);
         self.target = Some(target.clone());
+        if !paused {
+            self.schedule(target, Duration::ZERO);
+        }
+    }
+
+    // Only the local UI can send this event. The IO loop also requires the
+    // original encrypted relay and its first authenticated video frame.
+    #[cfg(feature = "native")]
+    pub(crate) fn restore_automatic_route(&mut self, client: &impl crate::client::Interface) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        if self.work.is_some() || !client.get_switch_code().is_empty() {
+            return;
+        }
+        if let Some(reason) = super::transport_restriction() {
+            report(&target.id, reason, None);
+            return;
+        }
+        let config = client.get_lch();
+        let mut lc = config.write().unwrap();
+        if lc.get_id() != target.id || lc.relay_once || !lc.peer_relay {
+            return;
+        }
+        if hbb_common::config::PeerConfig::restore_automatic_route(&target.id).is_err() {
+            drop(lc);
+            report(&target.id, "relay_save_failed", None);
+            return;
+        }
+        lc.refresh_relay_policy(false);
+        let blocked = lc.force_relay;
+        drop(lc);
+        if blocked {
+            report(
+                &target.id,
+                super::transport_restriction().unwrap_or("relay_save_failed"),
+                None,
+            );
+            return;
+        }
+        target.report(Status::Probing);
         self.schedule(target, Duration::ZERO);
     }
 

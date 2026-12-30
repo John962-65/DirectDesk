@@ -168,6 +168,30 @@ async fn slow_and_abandoned_offers_never_request_video() -> ResultType<()> {
 }
 
 #[tokio::test]
+async fn saved_relay_keeps_the_offer_dormant_until_the_viewer_opts_in() {
+    let mut live = Client::default();
+    live.watch(
+        Target {
+            id: "test-peer".into(),
+            key: hbb_common::sodiumoxide::crypto::sign::gen_keypair().0,
+            tag: Vec::new(),
+            guest: Some(Uuid::new_v4()),
+            trickle: true,
+            recovery: true,
+        },
+        true,
+    );
+    assert!(live.target.is_some());
+    assert!(live.work.is_none() && live.exchange.is_none());
+    assert!(timeout(Duration::from_millis(25), live.next())
+        .await
+        .is_err());
+    assert!(live.last_offer.is_none());
+    live.cancel();
+    assert!(live.target.is_none());
+}
+
+#[tokio::test]
 async fn incomplete_expired_or_mismatched_receipts_cannot_switch() -> ResultType<()> {
     for case in ["early", "expired", "wrong", "closed"] {
         let (guard, tag, rx) = register_test_offer(2);

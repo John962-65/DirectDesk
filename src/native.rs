@@ -115,6 +115,18 @@ pub fn refresh_drag_target() {
     }
 }
 
+/// Send the user's route choice to the same desktop that displayed the notice.
+pub fn restore_automatic_route(id: uuid::Uuid) -> bool {
+    use crate::{client::Data, flutter::sessions::get_session_by_session_id};
+    let Some(session) = get_session_by_session_id(&id) else {
+        return false;
+    };
+    let sender = session.sender.read().unwrap();
+    sender
+        .as_ref()
+        .is_some_and(|tx| tx.send(Data::DirectDeskAutomaticRoute).is_ok())
+}
+
 pub fn shutdown() {
     crate::directlink::worker_shutdown();
 }

@@ -275,6 +275,16 @@ fn private_hint(hash: &base::message_proto::Hash, approval: bool) -> Vec<u8> {
     hash.directdesk_route.to_vec()
 }
 
+fn transport_restriction() -> Option<&'static str> {
+    if hbb_common::config::Config::is_proxy() {
+        Some("relay_proxy")
+    } else if hbb_common::config::use_ws() {
+        Some("relay_websocket")
+    } else {
+        None
+    }
+}
+
 pub(crate) async fn upgrade(
     client: &impl Interface,
     pk: Option<&[u8]>,
@@ -283,7 +293,7 @@ pub(crate) async fn upgrade(
     relay: bool,
     live: &mut handoff::Client,
 ) -> Option<(Route, Stream, BytesMut)> {
-    let (id, approval, peer_relay) = {
+    let (id, approval, saved_relay) = {
         let config = client.get_lch();
         let lc = config.read().ok()?;
         if lc.conn_type != ConnType::DEFAULT_CONN
@@ -292,11 +302,11 @@ pub(crate) async fn upgrade(
         {
             return None;
         }
-        (
-            lc.get_id().to_owned(),
-            lc.skips_saved_password(),
-            lc.peer_relay,
-        )
+        #[cfg(feature = "native")]
+        let saved = lc.peer_relay && !lc.relay_once;
+        #[cfg(not(feature = "native"))]
+        let saved = false;
+        (lc.get_id().to_owned(), lc.skips_saved_password(), saved)
     };
     let blocked = |reason| {
         if relay {
@@ -304,14 +314,11 @@ pub(crate) async fn upgrade(
         }
         None
     };
-    if client.is_force_relay() {
-        return blocked(if peer_relay {
-            "relay_forced"
-        } else if hbb_common::config::use_ws() {
-            "relay_websocket"
-        } else {
-            "relay_proxy"
-        });
+    if let Some(reason) = transport_restriction() {
+        return blocked(reason);
+    }
+    if client.is_force_relay() && !saved_relay {
+        return blocked("relay_session");
     }
     if !client.get_switch_code().is_empty() {
         return blocked("relay_restricted");
@@ -326,7 +333,9 @@ pub(crate) async fn upgrade(
         return blocked("relay_no_offer");
     };
     let tag = private_hint(&hash, approval);
-    let connected = if tag.len() == HINT_SIZE {
+    // A saved relay may retain a verified offer for an explicit change of
+    // mind. Do not resolve the hint, allocate sockets or signal before then.
+    let connected = if !saved_relay && tag.len() == HINT_SIZE {
         tokio::time::timeout(Duration::from_secs(3), connect(&id, key, &tag))
             .await
             .ok()
@@ -341,16 +350,22 @@ pub(crate) async fn upgrade(
     if !hash.directdesk_handoff || (tag.is_empty() && guest.is_none()) {
         return blocked("relay_no_offer");
     }
-    live.watch(Target {
-        id,
-        key,
-        tag,
-        guest,
-        trickle: hash.directdesk_trickle,
-        recovery: hash.directdesk_trickle
-            && hash.directdesk_recovery
-            && matches!(stream, Stream::Tcp(_)),
-    });
+    if saved_relay {
+        handoff::report(&id, "relay_forced", None);
+    }
+    live.watch(
+        Target {
+            id,
+            key,
+            tag,
+            guest,
+            trickle: hash.directdesk_trickle,
+            recovery: hash.directdesk_trickle
+                && hash.directdesk_recovery
+                && matches!(stream, Stream::Tcp(_)),
+        },
+        saved_relay,
+    );
     None
 }
 
@@ -360,6 +375,63 @@ mod tests {
     use base::message_proto::{Hash, SignedId};
     use directlink_bridge::{Link, PeerStatus};
     use hbb_common::rendezvous_proto::IdPk;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn relay_retry_expires_and_never_becomes_a_saved_choice() {
+        use crate::client::LoginConfigHandler;
+        use base::message_proto::PeerInfo;
+        use hbb_common::config::PeerConfig;
+
+        let id = format!("route-once-{}", Uuid::new_v4());
+        let mut login = LoginConfigHandler::default();
+        login.initialize(
+            id.clone(),
+            ConnType::DEFAULT_CONN,
+            None,
+            true,
+            None,
+            None,
+            None,
+            "",
+        );
+        assert!(login.peer_relay && login.force_relay && login.relay_once);
+        login.handle_peer_info(&PeerInfo::default());
+        login.refresh_relay_policy(false);
+        let stored = PeerConfig::load(&id);
+        PeerConfig::remove(&id);
+        assert!(!stored.options.contains_key("force-always-relay"));
+        assert!(!login.peer_relay && !login.relay_once);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn restore_retains_trust_and_updates_only_the_requested_route() -> ResultType<()> {
+        use hbb_common::config::PeerConfig;
+
+        let id = format!("route-choice-{}", Uuid::new_v4());
+        let mut config = PeerConfig::default();
+        config
+            .options
+            .insert("force-always-relay".into(), "Y".into());
+        config.options.insert("alias".into(), "fixture".into());
+        config.direct_failures = 1;
+        config.store(&id);
+        PeerConfig::set_trusted_device_v2(&id, "fixture".into(), Default::default())?;
+        PeerConfig::restore_automatic_route(&id)?;
+        PeerConfig::restore_automatic_route(&id)?;
+        let stored = PeerConfig::load(&id);
+        let trust = PeerConfig::get_trusted_device_v2(&id)?;
+        PeerConfig::remove(&id);
+        assert!(!stored.options.contains_key("force-always-relay"));
+        assert_eq!(stored.direct_failures, 0);
+        assert_eq!(
+            stored.options.get("alias").map(String::as_str),
+            Some("fixture")
+        );
+        assert_eq!(trust, "fixture");
+        Ok(())
+    }
 
     #[test]
     fn approval_discards_the_private_hint_but_keeps_the_signed_guest_offer() -> ResultType<()> {

@@ -203,7 +203,7 @@ impl Session {
                 } else {
                     "中继".into()
                 };
-                self.metrics.trial = None;
+                self.metrics.set_trial("", "");
                 self.alias = text(&event, "stream_type")
                     .strip_prefix("DirectLink:")
                     .and_then(|id| id.parse::<Uuid>().ok())
@@ -471,6 +471,19 @@ impl Session {
             }
             if let Some(trial) = &self.metrics.trial {
                 theme::note(ui, trial);
+            }
+            if self.metrics.saved_relay
+                && matches!(self.state, State::Ready)
+                && self.texture.is_some()
+                && ui
+                    .button("恢复自动选路")
+                    .on_hover_text(
+                        "仅对此设备生效。直连试测会向对方提供候选地址，试测期间继续使用中继。",
+                    )
+                    .clicked()
+                && !engine::native::restore_automatic_route(self.id)
+            {
+                backend.error = Some("会话已结束，请重新连接");
             }
             theme::note(ui, self.metrics.label());
             if ui.button("重连").clicked() {
@@ -765,6 +778,7 @@ fn message(event: &Value) -> String {
 #[derive(Default)]
 struct Metrics {
     trial: Option<String>,
+    saved_relay: bool,
     delay: String,
     codec: String,
     speed: String,
@@ -774,6 +788,8 @@ struct Metrics {
 fn trial_status(status: &str, millis: &str) -> Option<String> {
     let name = match status {
         "relay_forced" => "此设备已设置强制中继",
+        "relay_save_failed" => "选路设置保存失败，仍使用中继",
+        "relay_session" => "本次连接仅使用中继",
         "relay_proxy" => "应用代理限制直连",
         "relay_websocket" => "WebSocket 连接限制直连",
         "relay_restricted" => "当前会话限制线路切换",
@@ -810,9 +826,14 @@ fn trial_status(status: &str, millis: &str) -> Option<String> {
 }
 
 impl Metrics {
+    fn set_trial(&mut self, status: &str, millis: &str) {
+        self.saved_relay = matches!(status, "relay_forced" | "relay_save_failed");
+        self.trial = trial_status(status, millis);
+    }
+
     fn update(&mut self, e: &Value) {
         if let Some(status) = e["directdesk_trial"].as_str() {
-            self.trial = trial_status(status, text(e, "directdesk_rtt"));
+            self.set_trial(status, text(e, "directdesk_rtt"));
         }
         for (key, to) in [
             ("delay", &mut self.delay),
@@ -902,10 +923,34 @@ mod tests {
         metrics.update(&json!({"directdesk_trial":"relay_forced"}));
         metrics.update(&json!({"delay":"91","fps":"{}"}));
         assert_eq!(metrics.trial.as_deref(), Some("此设备已设置强制中继"));
+        assert!(metrics.saved_relay);
+        metrics.update(&json!({"directdesk_trial":"relay_save_failed"}));
+        assert!(metrics.saved_relay);
         metrics.update(&json!({"directdesk_trial":"ice"}));
+        assert!(!metrics.saved_relay);
         assert_eq!(metrics.trial.as_deref(), Some("正在尝试 ID 直连"));
         metrics.update(&json!({"directdesk_trial":""}));
         assert!(metrics.trial.is_none());
+    }
+
+    #[test]
+    fn only_a_saved_peer_policy_offers_route_reset() {
+        let mut metrics = Metrics::default();
+        for label in [
+            "relay_session",
+            "relay_proxy",
+            "relay_websocket",
+            "relay_unverified",
+            "relay_restricted",
+            "relay_no_offer",
+            "relay_webrtc_off",
+            "ice_failed",
+            "",
+        ] {
+            metrics.set_trial("relay_forced", "");
+            metrics.set_trial(label, "");
+            assert!(!metrics.saved_relay, "{label}");
+        }
     }
 
     #[test]
