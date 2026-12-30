@@ -25,6 +25,17 @@ const PROTOCOL: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 const DOMAIN: &[u8] = b"DirectDesk LAN pointer v1";
 const LIMIT: usize = 56 * 1024;
 
+// Old peers ignore progress for unknown transfers. Reserve a non-v4 UUID
+// distinct from the nil clipboard announcement so rc.20 stays interoperable.
+pub const KEYBOARD_ID: Uuid = Uuid::from_u128(1);
+
+pub fn keyboard_offer(enabled: bool) -> Frame {
+    Frame::Files(super::files::Message::Progress {
+        id: KEYBOARD_ID,
+        received: u64::from(enabled),
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Frame {
@@ -41,6 +52,10 @@ pub enum Frame {
     Files(super::files::Message),
     Clipboard(super::clipboard::Message),
     Leave,
+    Key {
+        usage: u8,
+        down: bool,
+    },
     Mouse {
         mask: i32,
         x: i32,

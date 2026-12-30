@@ -19,6 +19,7 @@ pub(super) struct Pointer {
     cursor: u32,
     escape: u8,
     center: Point,
+    keyboard: bool,
 }
 
 impl Pointer {
@@ -63,6 +64,7 @@ impl Pointer {
             cursor,
             escape,
             center: (0, 0),
+            keyboard: false,
         })
     }
 
@@ -93,7 +95,10 @@ impl Pointer {
         Ok(())
     }
 
-    pub fn grab(&mut self, local: Rect) -> ResultType<()> {
+    pub fn grab(&mut self, local: Rect, keyboard: bool) -> ResultType<bool> {
+        if keyboard && self.conn.query_keymap()?.reply()?.keys != [0; 32] {
+            return Ok(false);
+        }
         // This private X connection owns the grab. Closing it also releases on errors.
         let status = self
             .conn
@@ -110,8 +115,23 @@ impl Pointer {
             .reply()?
             .status;
         ensure!(status == GrabStatus::SUCCESS, "pointer busy");
+        if keyboard {
+            let grab = self
+                .conn
+                .grab_keyboard(
+                    false,
+                    self.root,
+                    CURRENT_TIME,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?
+                .reply()?;
+            ensure!(grab.status == GrabStatus::SUCCESS, "keyboard busy");
+        }
+        self.keyboard = keyboard;
         self.center = (local.width / 2, local.height / 2);
-        self.warp(self.center)
+        self.warp(self.center)?;
+        Ok(true)
     }
 
     pub fn events(&self) -> ResultType<Vec<Input>> {
@@ -128,6 +148,23 @@ impl Pointer {
             self.warp(self.center)?;
         }
         while let Some(event) = self.conn.poll_for_event()? {
+            if self.keyboard {
+                let key = match &event {
+                    Event::KeyPress(k) => Some((k.detail, true)),
+                    Event::KeyRelease(k) => Some((k.detail, false)),
+                    _ => None,
+                };
+                if let Some((code, down)) = key {
+                    if code == self.escape && down {
+                        return Ok(vec![Input::Escape]);
+                    }
+                    events.extend(super::keyboard::input(
+                        rdev::linux_key_from_code(code.into()),
+                        down,
+                    ));
+                    continue;
+                }
+            }
             let (button, down) = match event {
                 Event::ButtonPress(event) => (event.detail, true),
                 Event::ButtonRelease(event) => (event.detail, false),
@@ -149,7 +186,11 @@ impl Pointer {
         Ok(events)
     }
 
-    pub fn release(&self, at: Point) -> ResultType<()> {
+    pub fn release(&mut self, at: Point) -> ResultType<()> {
+        if self.keyboard {
+            self.conn.ungrab_keyboard(CURRENT_TIME)?.check()?;
+            self.keyboard = false;
+        }
         self.warp(at)?;
         self.conn.ungrab_pointer(CURRENT_TIME)?.check()?;
         while self.conn.poll_for_event()?.is_some() {}

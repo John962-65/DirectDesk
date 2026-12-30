@@ -1,4 +1,4 @@
-//! Compositor-mediated pointer only. With no screen-cast permission Wayland
+//! Compositor-mediated input. With no screen-cast permission Wayland
 //! exposes relative motion. Establish an origin at each crossing, then send deltas.
 use super::{input::Action, Rect};
 use crate::common::input::*;
@@ -24,7 +24,7 @@ pub struct Pointer {
 }
 
 impl Pointer {
-    pub async fn open() -> ResultType<Self> {
+    pub async fn open(keyboard: bool) -> ResultType<Self> {
         let portal = Arc::new(RemoteDesktop::new().await?);
         let grant = portal.create_session().await?;
         let mut pointer = Self {
@@ -34,9 +34,14 @@ impl Pointer {
             last: None,
         };
         let grant = pointer.grant.as_ref().unwrap();
+        let requested = if keyboard {
+            DeviceType::Pointer | DeviceType::Keyboard
+        } else {
+            DeviceType::Pointer.into()
+        };
         pointer
             .portal
-            .select_devices(grant, DeviceType::Pointer.into(), None, PersistMode::DoNot)
+            .select_devices(grant, requested, None, PersistMode::DoNot)
             .await?
             .response()?;
         let devices = pointer
@@ -45,7 +50,7 @@ impl Pointer {
             .await?
             .response()?
             .devices();
-        ensure!(devices.contains(DeviceType::Pointer), "pointer denied");
+        ensure!(devices.contains(requested), "input denied");
         pointer.area = desktop()?;
         Ok(pointer)
     }
@@ -64,6 +69,21 @@ impl Pointer {
             .as_ref()
             .ok_or_else(|| anyhow!("portal closed"))?;
         match action {
+            Action::Key(usage, down) => {
+                if let Some(code) = super::super::keyboard::x11_code(usage) {
+                    self.portal
+                        .notify_keyboard_keycode(
+                            session,
+                            i32::from(code) - 8,
+                            if down {
+                                KeyState::Pressed
+                            } else {
+                                KeyState::Released
+                            },
+                        )
+                        .await?;
+                }
+            }
             Action::Move(x, y) => {
                 if self.last.is_none() {
                     self.portal
@@ -116,7 +136,19 @@ impl Pointer {
         let portal = self.portal.clone();
         tokio::spawn(async move {
             for release in releases {
-                if let Action::Button(button, false) = release {
+                if let Action::Key(usage, false) = release {
+                    if let Some(code) = super::super::keyboard::x11_code(usage) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(80),
+                            portal.notify_keyboard_keycode(
+                                &grant,
+                                i32::from(code) - 8,
+                                KeyState::Released,
+                            ),
+                        )
+                        .await;
+                    }
+                } else if let Action::Button(button, false) = release {
                     let code = match button {
                         MOUSE_BUTTON_LEFT => 0x110,
                         MOUSE_BUTTON_RIGHT => 0x111,

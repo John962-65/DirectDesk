@@ -1,7 +1,7 @@
 use super::{wire::Frame, Edge, Rect};
 use crate::common::input::*;
 use crate::directlink::cross_screen::{
-    self as screen, native, HeldButtons, PointerLease, State, Status, Target,
+    self as screen, keyboard, native, HeldButtons, PointerLease, State, Status, Target,
 };
 use hbb_common::{
     anyhow::{anyhow, ensure},
@@ -22,6 +22,7 @@ pub const SILENCE: Duration = Duration::from_millis(2400);
 struct PointerSender {
     tx: mpsc::Sender<Frame>,
     failed: AtomicBool,
+    keyboard: bool,
 }
 
 impl PointerSender {
@@ -46,6 +47,14 @@ impl Target for PointerSender {
     fn send(&self, mask: i32, x: i32, y: i32) {
         self.enqueue(Frame::Mouse { mask, x, y });
     }
+    fn keyboard(&self) -> bool {
+        self.keyboard
+    }
+    fn key(&self, usage: u8, down: bool) {
+        if self.keyboard {
+            self.enqueue(Frame::Key { usage, down });
+        }
+    }
     fn leave(&self) {
         self.enqueue(Frame::Leave);
     }
@@ -61,13 +70,14 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn start(edge: Edge, remote: Rect) -> ResultType<Self> {
+    pub fn start(edge: Edge, remote: Rect, keyboard: bool) -> ResultType<Self> {
         ensure!(remote.valid(), "invalid desktop");
         let lease = PointerLease::acquire()?;
         let (tx, rx) = mpsc::channel(96);
         let target = PointerSender {
             tx,
             failed: AtomicBool::new(false),
+            keyboard,
         };
         let state = Arc::new(Mutex::new(State {
             round: 0,
@@ -124,7 +134,7 @@ impl Drop for Source {
 }
 
 #[cfg(target_os = "linux")]
-fn wayland() -> bool {
+pub(super) fn wayland() -> bool {
     crate::platform::linux::current_is_wayland() || !crate::platform::linux::is_x11()
 }
 
@@ -133,11 +143,13 @@ pub(super) enum Action {
     Move(i32, i32),
     Button(i32, bool),
     Wheel(i32, i32),
+    Key(u8, bool),
 }
 
 #[derive(Default)]
 struct Buttons {
     held: HeldButtons,
+    keys: keyboard::Held,
     entered: bool,
     // A captured gesture interrupted for a local prompt must end at the
     // origin before any of its button-up or movement records can be used.
@@ -166,6 +178,15 @@ impl Buttons {
         ))
     }
 
+    fn key(&mut self, granted: bool, usage: u8, down: bool) -> ResultType<Action> {
+        ensure!(
+            granted && self.entered && !self.suppressed,
+            "keyboard inactive"
+        );
+        ensure!(self.keys.update(usage, down), "invalid key transition");
+        Ok(Action::Key(usage, down))
+    }
+
     fn pause(&mut self) -> Vec<Action> {
         self.suppressed |= self.entered;
         self.release()
@@ -176,6 +197,7 @@ impl Buttons {
         self.held
             .releases()
             .map(|mask| Action::Button(mask >> 3, false))
+            .chain(self.keys.releases().map(|usage| Action::Key(usage, false)))
             .collect()
     }
 }
@@ -188,9 +210,9 @@ pub struct PointerReceiver {
 }
 
 impl PointerReceiver {
-    pub async fn open() -> ResultType<Self> {
+    pub async fn open(keyboard: bool) -> ResultType<Self> {
         let lease = PointerLease::acquire()?;
-        let output = Output::open().await?;
+        let output = Output::open(keyboard).await?;
         let area = output.area()?;
         ensure!(area.valid(), "invalid monitor");
         Ok(Self {
@@ -207,21 +229,29 @@ impl PointerReceiver {
     }
 
     pub async fn pause(&mut self) -> ResultType<()> {
+        let mut result = Ok(());
         for action in self.buttons.pause() {
-            self.output.apply(action).await?;
+            // Try every release even if one key could not be delivered.
+            result = result.and(self.output.apply(action).await);
         }
         self.output.leave();
-        Ok(())
+        result
     }
 
-    pub async fn event(&mut self, frame: Frame, blocked: bool) -> ResultType<bool> {
+    pub async fn event(&mut self, frame: Frame, blocked: bool, keyboard: bool) -> ResultType<bool> {
         match frame {
-            Frame::Mouse { .. } if blocked || self.buttons.suppressed => {
+            Frame::Mouse { .. } | Frame::Key { .. } if blocked || self.buttons.suppressed => {
                 self.pause().await?;
                 self.buttons.suppressed = true;
             }
             Frame::Mouse { mask, x, y } => {
                 let action = self.buttons.validate(self.area, mask, x, y)?;
+                self.output.apply(action).await?;
+            }
+            // Old downs/ups may be in flight after either user disables sharing.
+            Frame::Key { .. } if !keyboard => {}
+            Frame::Key { usage, down } => {
+                let action = self.buttons.key(keyboard, usage, down)?;
                 self.output.apply(action).await?;
             }
             Frame::Leave => {
@@ -244,14 +274,18 @@ impl Drop for PointerReceiver {
 struct Output {
     pointer: native::Pointer,
     mouse: enigo::Enigo,
+    #[cfg(target_os = "macos")]
+    keys: native::Keyboard,
 }
 
 #[cfg(not(target_os = "linux"))]
 impl Output {
-    async fn open() -> ResultType<Self> {
+    async fn open(_keyboard: bool) -> ResultType<Self> {
         Ok(Self {
             pointer: native::Pointer::open()?,
             mouse: enigo::Enigo::new(),
+            #[cfg(target_os = "macos")]
+            keys: native::Keyboard::default(),
         })
     }
     fn area(&self) -> ResultType<Rect> {
@@ -264,6 +298,18 @@ impl Output {
         use enigo::{MouseButton, MouseControllable};
         match action {
             Action::Move(x, y) => self.mouse.mouse_move_to(x, y),
+            #[cfg(windows)]
+            Action::Key(usage, down) => {
+                if let Some(scan) = keyboard::key(usage)
+                    .and_then(rdev::win_scancode_from_key)
+                    .filter(|n| *n != 0)
+                {
+                    rdev::simulate_code(None, Some(scan), down)
+                        .map_err(|_| anyhow!("keyboard unavailable"))?;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Action::Key(usage, down) => self.keys.apply(usage, down)?,
             Action::Button(button, down) => {
                 let button = match button {
                     MOUSE_BUTTON_LEFT => MouseButton::Left,
@@ -314,11 +360,11 @@ enum Output {
 
 #[cfg(target_os = "linux")]
 impl Output {
-    async fn open() -> ResultType<Self> {
+    async fn open(keyboard: bool) -> ResultType<Self> {
         use screen_x11::{connection::Connection, protocol::xtest::ConnectionExt};
         if wayland() {
             return Ok(Self::Wayland(Box::new(
-                super::portal::Pointer::open().await?,
+                super::portal::Pointer::open(keyboard).await?,
             )));
         }
         let (conn, screen) = screen_x11::connect(None)?;
@@ -363,6 +409,17 @@ impl Output {
             Ok(())
         };
         match action {
+            Action::Key(usage, down) => {
+                if let Some(code) = keyboard::x11_code(usage) {
+                    let kind = if down {
+                        KEY_PRESS_EVENT
+                    } else {
+                        KEY_RELEASE_EVENT
+                    };
+                    conn.xtest_fake_input(kind, code, 0, *root, 0, 0, 0)?
+                        .check()?;
+                }
+            }
             Action::Move(x, y) => {
                 conn.warp_pointer(
                     screen_x11::NONE,
@@ -437,6 +494,7 @@ mod tests {
         let target = PointerSender {
             tx,
             failed: AtomicBool::new(false),
+            keyboard: false,
         };
         assert!(!target.alive(&state));
         let mut source = Source {
@@ -450,7 +508,29 @@ mod tests {
     }
 
     #[test]
-    fn no_keyboard_invalid_motion_or_unbalanced_clicks() {
+    fn keys_require_both_grants_an_active_pointer_and_local_consent() {
+        let mut state = Buttons::default();
+        assert!(state.key(true, 4, true).is_err());
+        state.entered = true;
+        assert!(state.key(false, 4, true).is_err());
+        assert!(state.key(true, 4, false).is_err());
+        assert!(state.key(true, 0x29, true).is_err());
+        assert_eq!(
+            state.key(true, 0xe0, true).unwrap(),
+            Action::Key(0xe0, true)
+        );
+        assert_eq!(state.key(true, 6, true).unwrap(), Action::Key(6, true));
+        assert_eq!(
+            state.pause(),
+            [Action::Key(6, false), Action::Key(0xe0, false)]
+        );
+        assert!(state.key(true, 6, true).is_err());
+        assert!(state.pause().is_empty());
+        assert!(state.release().is_empty());
+    }
+
+    #[test]
+    fn invalid_motion_and_unbalanced_clicks_are_rejected() {
         let mut state = Buttons::default();
         let area = Rect {
             x: 0,
@@ -497,6 +577,7 @@ mod tests {
         let output = PointerSender {
             tx,
             failed: AtomicBool::new(false),
+            keyboard: false,
         };
         let state = Mutex::new(State {
             round: 0,

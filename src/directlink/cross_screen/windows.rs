@@ -70,12 +70,40 @@ unsafe extern "system" fn mouse(code: i32, kind: WPARAM, data: LPARAM) -> LRESUL
     1
 }
 
+// Installed and removed with the active, locally approved pointer grab.
+// Only physical events from this crossing are eligible for forwarding.
+unsafe extern "system" fn keyboard(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT {
+    if code != HC_ACTION {
+        return CallNextHookEx(null_mut(), code, kind, data);
+    }
+    let info = &*(data as *const KBDLLHOOKSTRUCT);
+    if info.flags & LLKHF_INJECTED != 0 {
+        return CallNextHookEx(null_mut(), code, kind, data);
+    }
+    let down = match kind as u32 {
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        WM_KEYUP | WM_SYSKEYUP => false,
+        _ => return CallNextHookEx(null_mut(), code, kind, data),
+    };
+    let mut scan = info.scanCode;
+    if info.flags & LLKHF_EXTENDED != 0 && scan != 0x36 {
+        scan |= 0xe000;
+    }
+    let key = rdev::win_key_from_scancode(scan);
+    if let Some(event) = super::keyboard::input(key, down) {
+        EVENTS.with(|events| events.borrow_mut().push(event));
+        return 1;
+    }
+    CallNextHookEx(null_mut(), code, kind, data)
+}
+
 fn pressed(key: i32) -> bool {
     unsafe { GetAsyncKeyState(key) < 0 }
 }
 
 pub(super) struct Pointer {
     hook: HHOOK,
+    keys: HHOOK,
     shield: HWND,
     anchor: Point,
 }
@@ -84,6 +112,7 @@ impl Pointer {
     pub fn open() -> ResultType<Self> {
         Ok(Self {
             hook: null_mut(),
+            keys: null_mut(),
             shield: null_mut(),
             anchor: (0, 0),
         })
@@ -108,7 +137,14 @@ impl Pointer {
         })
     }
 
-    pub fn grab(&mut self, _local: Rect) -> ResultType<()> {
+    pub fn grab(&mut self, _local: Rect, with_keyboard: bool) -> ResultType<bool> {
+        if with_keyboard
+            && [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_ESCAPE]
+                .into_iter()
+                .any(pressed)
+        {
+            return Ok(false);
+        }
         unsafe {
             // Keep a hidden cursor over our own window, away from monitor boundaries.
             // A one-pixel-alpha STATIC window receives no focus and never changes the system cursor.
@@ -143,8 +179,12 @@ impl Pointer {
             EVENTS.with(|events| events.borrow_mut().clear());
             self.hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
             ensure!(!self.hook.is_null(), "pointer grab unavailable");
+            if with_keyboard {
+                self.keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0);
+                ensure!(!self.keys.is_null(), "keyboard grab unavailable");
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn events(&self) -> ResultType<Vec<Input>> {
@@ -163,6 +203,11 @@ impl Pointer {
 
     fn detach(&mut self) {
         unsafe {
+            if !self.keys.is_null() {
+                UnhookWindowsHookEx(self.keys);
+                self.keys = null_mut();
+            }
+            EVENTS.with(|events| events.borrow_mut().clear());
             if !self.hook.is_null() {
                 UnhookWindowsHookEx(self.hook);
                 self.hook = null_mut();
@@ -193,6 +238,36 @@ impl Drop for Pointer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_crossing_translates_shortcuts_arrows_and_local_escape() {
+        let send = |scan, flags, message: u32| {
+            let mut info: KBDLLHOOKSTRUCT = unsafe { mem::zeroed() };
+            info.scanCode = scan;
+            info.flags = flags;
+            assert_eq!(
+                unsafe { keyboard(0, message as _, &info as *const _ as _) },
+                1
+            );
+        };
+        send(0x1d, LLKHF_EXTENDED, WM_KEYDOWN);
+        send(0x2e, 0, WM_KEYDOWN);
+        send(0x2e, LLKHF_UP, WM_KEYUP);
+        send(0x1d, LLKHF_EXTENDED | LLKHF_UP, WM_KEYUP);
+        send(0x4b, LLKHF_EXTENDED, WM_KEYDOWN);
+        send(1, 0, WM_KEYDOWN);
+        assert_eq!(
+            EVENTS.with(|events| mem::take(&mut *events.borrow_mut())),
+            [
+                Input::Key(0xe4, true),
+                Input::Key(6, true),
+                Input::Key(6, false),
+                Input::Key(0xe4, false),
+                Input::Key(0x50, true),
+                Input::Escape
+            ]
+        );
+    }
 
     #[test]
     fn hook_preserves_partial_wheel_steps_and_extended_buttons() {

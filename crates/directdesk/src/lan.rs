@@ -189,8 +189,42 @@ impl Lan {
                         "鼠标在相应屏幕边缘停留约 180 毫秒即可跨屏，从交界处移回。",
                     );
                 } else {
-                    theme::note(ui, "这台电脑接收来自对方的鼠标输入。");
+                    theme::note(ui, "这台电脑接收对方的鼠标输入，键盘可单独授权。");
                 }
+                let keys = &status["keyboard"];
+                let mut keyboard = keys["enabled"] == true;
+                let available = phase == "online" && keys["peer"].is_boolean();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            keyboard || available,
+                            egui::Checkbox::new(&mut keyboard, "键盘跟随鼠标"),
+                        )
+                        .changed()
+                    {
+                        backend.lan(
+                            "lan_keyboard",
+                            json!({"session":status["files"]["session"],"enabled":keyboard}),
+                        );
+                    }
+                    if keys["active"] == true {
+                        theme::badge(ui, "键鼠已联动", true);
+                        if status["edge"].is_string() {
+                            theme::note(ui, "移回或按 Esc 返回本机");
+                        }
+                    } else if phase == "online" {
+                        let hint = if !available {
+                            "请确认双方已升级至支持键盘的版本"
+                        } else if keyboard {
+                            "等待对方允许键盘控制"
+                        } else if keys["peer"] == true {
+                            "对方已开启，请在本机确认"
+                        } else {
+                            "需在两台电脑上分别确认"
+                        };
+                        theme::note(ui, hint);
+                    }
+                });
                 let mut login = status["login"] == true;
                 if ui.checkbox(&mut login, "登录桌面后自动连接").changed() {
                     backend.lan("lan_login", json!({"enabled":login}));
@@ -302,7 +336,8 @@ impl Lan {
             });
             theme::card(ui, |ui| {
                 theme::label(ui, "跨屏传文件");
-                let available = clip["prompt"].is_null()
+                let available = status["keyboard"]["prompt"].is_null()
+                    && clip["prompt"].is_null()
                     && files["allowed"] == true
                     && files["transfer"].is_null()
                     && self.selection.is_none();
@@ -389,6 +424,25 @@ impl Lan {
         let files = &status["files"];
         let session = &files["session"];
         if session.is_null() {
+            return;
+        }
+        if let Some(ticket) = status["keyboard"]["prompt"].as_str() {
+            egui::Modal::new("lan-keyboard".into()).show(ctx, |ui| {
+                theme::label(ui, &format!("与 {} 共用键盘", text(status, "peer")));
+                if status["edge"].is_string() {
+                    theme::note(ui, "鼠标跨到对方屏幕后，打字和快捷键都发给对方，可能包含密码。移回或按 Esc 返回本机。");
+                } else {
+                    theme::note(ui, "对方鼠标进入本机后，可用键盘打字、执行快捷键并操作当前桌面。");
+                }
+                theme::note(ui, "只对此配对生效，重连时自动恢复。可随时取消勾选。");
+                ui.horizontal(|ui| {
+                    for (accept, label) in [(false, "取消"), (true, "允许键盘控制")] {
+                        if ui.button(label).clicked() {
+                            backend.lan("lan_confirm_keyboard",json!({"session":session,"ticket":ticket,"accept":accept}));
+                        }
+                    }
+                });
+            });
             return;
         }
         let clip = &status["clipboard"];
@@ -533,7 +587,8 @@ impl Lan {
             && self.selection.is_none()
             && files["transfer"].is_null()
             && files["selection"].is_null()
-            && self.status["clipboard"]["prompt"].is_null())
+            && self.status["clipboard"]["prompt"].is_null()
+            && self.status["keyboard"]["prompt"].is_null())
         .then_some((
             crate::drop_zone::Destination::Lan(id),
             files["edge_drop"] == true,

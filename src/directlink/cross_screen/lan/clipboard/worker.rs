@@ -471,6 +471,9 @@ mod tests {
         {
             let _lock = clipboard_win::Clipboard::new_attempts(10)
                 .map_err(|_| anyhow!("clipboard lock"))?;
+            // A fresh Explorer copy clears previous formats. clipboard-win's
+            // set_file_list preserves them, including our loop prevention marker.
+            clipboard_win::empty().map_err(|_| anyhow!("clipboard unavailable"))?;
             clipboard_win::raw::set_file_list(&local)
                 .map_err(|_| anyhow!("CF_HDROP unavailable"))?;
         }

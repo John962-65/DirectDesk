@@ -4,7 +4,7 @@ use super::{
     discovery::{self, Discovery, Endpoint},
     input::{PointerReceiver, Source, SILENCE},
     profile::{self, Device, Pair, Settings},
-    wire::{Channel, Frame},
+    wire::{keyboard_offer, Channel, Frame, KEYBOARD_ID},
     Edge, Pending, Shared, APPROVE_FOR, PEER_TTL,
 };
 use base::config::keys;
@@ -246,6 +246,7 @@ async fn authorize(
     let next = Settings {
         pair: Some(pair),
         clipboard: false,
+        keyboard: false,
         login: pending.login,
         ..settings
     };
@@ -268,15 +269,22 @@ async fn authorize(
 }
 
 enum Desktop {
-    Controller(Source),
+    Controller {
+        source: Option<Source>,
+        edge: Edge,
+        area: super::Rect,
+    },
     Receiver(PointerReceiver),
 }
 
 impl Desktop {
     async fn event(&mut self) -> Option<Frame> {
         match self {
-            Self::Controller(source) => source.rx.recv().await,
-            Self::Receiver(_) => std::future::pending().await,
+            Self::Controller {
+                source: Some(source),
+                ..
+            } => source.rx.recv().await,
+            _ => std::future::pending().await,
         }
     }
 }
@@ -299,13 +307,17 @@ async fn start(
         let Frame::Screen(area) = timeout(Duration::from_secs(65), channel.read()).await?? else {
             return Err(anyhow!("missing screen"));
         };
-        let Ok(source) = Source::start(edge, area) else {
-            issue(state, "busy");
-            return Err(anyhow!("capture busy"));
-        };
-        Desktop::Controller(source)
+        // Wait for the first capability or legacy heartbeat before asking the
+        // compositor for input devices. Reconnect needs just one portal grant.
+        Desktop::Controller {
+            source: None,
+            edge,
+            area,
+        }
     } else {
-        let Ok(Ok(receiver)) = timeout(Duration::from_secs(60), PointerReceiver::open()).await
+        let keyboard = state.borrow().store.settings.keyboard;
+        let Ok(Ok(receiver)) =
+            timeout(Duration::from_secs(60), PointerReceiver::open(keyboard)).await
         else {
             issue(state, "input");
             phase(state, "paused");
@@ -319,11 +331,47 @@ async fn start(
     state.borrow_mut().view.files = super::files::Files::new(Uuid::new_v4());
     let mut last = Instant::now();
     let mut advertised = None;
+    let mut advertised_keys = None;
+    let mut peer_ready = false;
+    let mut with_keys = false;
     let mut clipboard_tick = interval(Duration::from_millis(35));
     clipboard_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut checks = interval(Duration::from_millis(450));
     checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
+        let (local, granted) = {
+            let model = state.borrow();
+            let local = model.store.settings.keyboard;
+            (local, model.view.keyboard.active(local))
+        };
+        if peer_ready {
+            match &mut desktop {
+                Desktop::Controller { source, edge, area }
+                    if source.is_none() || granted != with_keys =>
+                {
+                    if source.take().is_some() {
+                        // A changed grant ends the crossing and discards queued
+                        // input. An explicit Leave releases the old chord first.
+                        channel.send(Frame::Leave).await?;
+                        state.borrow_mut().view.active = false;
+                    }
+                    *source = Some(Source::start(*edge, *area, granted).map_err(|e| {
+                        issue(state, "busy");
+                        e
+                    })?);
+                }
+                Desktop::Receiver(dest) if granted != with_keys => {
+                    timeout(SECOND, dest.pause()).await??;
+                    state.borrow_mut().view.active = false;
+                }
+                _ => (),
+            }
+            with_keys = granted;
+        }
+        if advertised_keys != Some(local) {
+            channel.send(keyboard_offer(local)).await?;
+            advertised_keys = Some(local);
+        }
         let writing = state.borrow().view.files.pending();
         let copying = state.borrow().view.clipboard.pending();
         tokio::select! {
@@ -333,7 +381,8 @@ async fn start(
                 ensure!(last.elapsed() < SILENCE && allowed(controller), "peer unavailable");
                 state.borrow_mut().view.files.maintain();
                 match &mut desktop {
-                    Desktop::Controller(source) => {
+                    Desktop::Controller { source: None, .. } => {}
+                    Desktop::Controller { source: Some(source), .. } => {
                         let status = source.tick(last);
                         let mut model = state.borrow_mut();
                         model.view.active = status == Status::Remote;
@@ -363,6 +412,9 @@ async fn start(
                 let sharing = state.borrow().store.settings.clipboard && clipboard::allowed();
                 {
                     let view = &mut state.borrow_mut().view;
+                    if view.keyboard.prompt.is_some_and(|(_, until)| Instant::now() >= until) {
+                        view.keyboard.prompt = None;
+                    }
                     view.clipboard.maintain(sharing, &mut view.files);
                     view.clipboard.poll(&mut view.files);
                 }
@@ -373,7 +425,7 @@ async fn start(
             }
             event = desktop.event() => {
                 let Some(frame) = event else {
-                    if let Desktop::Controller(source) = &mut desktop {
+                    if let Desktop::Controller { source: Some(source), .. } = &mut desktop {
                         if !source.capture_error() {
                             return Ok(());
                         }
@@ -384,11 +436,14 @@ async fn start(
                     drop(channel);
                     return std::future::pending().await;
                 };
-                channel.send(frame).await?;
+                if !matches!(frame,Frame::Key{..}) || state.borrow().store.settings.keyboard && with_keys {
+                    channel.send(frame).await?;
+                }
             }
             frame = channel.read() => {
                 let frame = frame?;
                 ensure!(last.elapsed() < SILENCE, "stale session");
+                peer_ready = true;
                 if let Frame::Alive { files } = frame {
                     last = Instant::now();
                     state.borrow_mut().view.files.can_send = files && super::files::allowed();
@@ -396,6 +451,11 @@ async fn start(
                     state.borrow_mut().view.clipboard.inbound(message);
                 } else if let Frame::Files(message) = frame {
                     if let super::files::Message::Progress {id,received} = &message {
+                        if *id == KEYBOARD_ID {
+                            ensure!(*received <= 1, "invalid keyboard offer");
+                            state.borrow_mut().view.keyboard.peer = Some(*received == 1);
+                            continue;
+                        }
                         if id.is_nil() {
                             let view = &mut state.borrow_mut().view;
                             view.clipboard.set_peer(*received == 1, &mut view.files);
@@ -414,7 +474,8 @@ async fn start(
                     // Approval must be performed locally. A sender cannot use
                     // the shared pointer to accept its own file offer.
                     let blocked = state.borrow().view.block_input();
-                    let active = timeout(SECOND, dest.event(frame, blocked)).await??;
+                    let keyboard = with_keys && state.borrow().store.settings.keyboard;
+                    let active = timeout(SECOND, dest.event(frame, blocked, keyboard)).await??;
                     state.borrow_mut().view.active = active;
                 } else {
                     return Err(anyhow!("unexpected direction"));

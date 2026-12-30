@@ -1,4 +1,4 @@
-//! Local, consent-based pointer sharing. Only the interactive Flutter engine
+//! Local, consent-based input sharing. Only the interactive desktop
 //! can configure this actor. Its commands are never forwarded to the service.
 mod clipboard;
 mod discovery;
@@ -57,6 +57,15 @@ pub(in crate::directlink) enum Request {
     },
     Direction {
         edge: Edge,
+    },
+    Keyboard {
+        session: Option<Uuid>,
+        enabled: bool,
+    },
+    ConfirmKeyboard {
+        session: Uuid,
+        ticket: Uuid,
+        accept: bool,
     },
     Clipboard {
         session: Uuid,
@@ -123,6 +132,28 @@ impl Pending {
 }
 
 #[derive(Default)]
+struct Keyboard {
+    peer: Option<bool>,
+    prompt: Option<(Uuid, Instant)>,
+}
+
+impl Keyboard {
+    fn active(&self, local: bool) -> bool {
+        local && self.peer == Some(true)
+    }
+
+    fn confirm(&mut self, ticket: Uuid) -> ResultType<()> {
+        ensure!(
+            self.prompt
+                .is_some_and(|(id, until)| id == ticket && Instant::now() < until),
+            "expired keyboard consent"
+        );
+        self.prompt = None;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 struct View {
     phase: &'static str,
     issue: Option<&'static str>,
@@ -133,6 +164,7 @@ struct View {
     active: bool,
     files: files::Files,
     clipboard: clipboard::Share,
+    keyboard: Keyboard,
 }
 
 impl View {
@@ -143,10 +175,11 @@ impl View {
         self.active = false;
         self.files = files::Files::default();
         self.clipboard = clipboard::Share::default();
+        self.keyboard = Keyboard::default();
     }
 
     fn block_input(&self) -> bool {
-        self.files.block_input() || self.clipboard.block_input()
+        self.files.block_input() || self.clipboard.block_input() || self.keyboard.prompt.is_some()
     }
 
     fn discovering(&self) -> bool {
@@ -188,6 +221,11 @@ impl View {
             "nearby":nearby,
             "files":self.files.snapshot(),
             "clipboard":self.clipboard.snapshot(settings.clipboard),
+            "keyboard":{
+                "enabled":settings.keyboard, "peer":self.keyboard.peer,
+                "active":self.phase == "online" && self.keyboard.active(settings.keyboard),
+                "prompt":self.keyboard.prompt.map(|p|p.0),
+            },
             "pending":self.pending.as_ref().map(|p|json!({
                 "ticket":p.ticket,"code":p.code,"name":p.pair.peer.label(),
                 "edge":p.pair.edge,"seconds":remaining(p.until),"approved":p.decision==Some(true),
@@ -217,6 +255,7 @@ impl Model {
                 settings.enabled = enabled;
                 if !enabled {
                     settings.login = false;
+                    settings.keyboard = false;
                     settings.clipboard = false;
                 }
                 self.store.save(settings)?;
@@ -284,6 +323,57 @@ impl Model {
                 self.store.save(settings)?;
                 restart = true;
             }
+            Request::Keyboard { session, enabled } => {
+                ensure!(settings.enabled && settings.pair.is_some(), "not paired");
+                if enabled {
+                    ensure!(
+                        !settings.keyboard
+                            && session.is_some()
+                            && view.files.session == session
+                            && view.phase == "online"
+                            && view.keyboard.peer.is_some()
+                            && !view.block_input(),
+                        "keyboard unavailable"
+                    );
+                    view.keyboard.prompt = Some((Uuid::new_v4(), Instant::now() + APPROVE_FOR));
+                } else {
+                    view.keyboard.prompt = None;
+                    self.store.settings.keyboard = false;
+                    settings.keyboard = false;
+                    if self.store.save(settings).is_err() {
+                        view.issue = Some("storage");
+                        return Err(anyhow!("keyboard preference could not be saved"));
+                    }
+                    #[cfg(target_os = "linux")]
+                    if input::wayland() && settings.pair.is_some_and(|pair| pair.edge.is_none()) {
+                        restart = true;
+                    }
+                }
+            }
+            Request::ConfirmKeyboard {
+                session,
+                ticket,
+                accept,
+            } => {
+                ensure!(
+                    view.files.session == Some(session)
+                        && settings.enabled
+                        && settings.pair.is_some()
+                        && view.phase == "online"
+                        && view.keyboard.peer.is_some(),
+                    "expired keyboard connection"
+                );
+                view.keyboard.confirm(ticket)?;
+                if accept {
+                    settings.keyboard = true;
+                    self.store.save(settings)?;
+                    // Wayland's receiving portal cannot add a device to an existing grant.
+                    #[cfg(target_os = "linux")]
+                    if input::wayland() && settings.pair.is_some_and(|pair| pair.edge.is_none()) {
+                        restart = true;
+                    }
+                }
+            }
             Request::Clipboard { session, enabled } => {
                 ensure!(
                     view.files.session == Some(session) && settings.pair.is_some(),
@@ -327,7 +417,10 @@ impl Model {
                 view.files.accept_to_clipboard(session, id)?;
             }
             Request::BeginSelection { session } => {
-                ensure!(!view.clipboard.block_input(), "pending consent");
+                ensure!(
+                    !view.clipboard.block_input() && view.keyboard.prompt.is_none(),
+                    "pending consent"
+                );
                 view.files.begin_selection(session)?;
             }
             Request::EndSelection { session, ticket } => view.files.end_selection(session, ticket),
@@ -462,6 +555,28 @@ async fn run(store: Store, mut rx: mpsc::Receiver<Work>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keyboard_requires_mutual_consent_and_resets_on_disconnect() {
+        let mut view = View::default();
+        assert!(!view.keyboard.active(true));
+        view.keyboard.peer = Some(false);
+        assert!(!view.keyboard.active(true));
+        view.keyboard.peer = Some(true);
+        assert!(!view.keyboard.active(false));
+        let token = Uuid::new_v4();
+        view.keyboard.prompt = Some((token, Instant::now() + APPROVE_FOR));
+        assert!(view.block_input());
+        assert!(view.keyboard.confirm(Uuid::new_v4()).is_err());
+        assert!(view.keyboard.confirm(token).is_ok());
+        assert!(!view.block_input());
+        assert!(view.keyboard.confirm(token).is_err());
+        assert!(view.keyboard.active(true));
+        view.keyboard.prompt = Some((token, Instant::now()));
+        assert!(view.keyboard.confirm(token).is_err());
+        view.reset();
+        assert!(!view.keyboard.active(true) && !view.block_input());
+    }
+
     #[test]
     fn confirmation_is_bound_to_one_live_request_and_can_be_cancelled() {
         let ticket = Uuid::new_v4();

@@ -497,7 +497,10 @@ impl Files {
 
     pub fn inbound(&mut self, message: Message) -> ResultType<()> {
         if let Message::Offer { id, items } = message {
-            ensure!(!id.is_nil(), "invalid offer");
+            ensure!(
+                !id.is_nil() && id != super::wire::KEYBOARD_ID,
+                "invalid offer"
+            );
             let total = validate(&items)?;
             if self.transfer.is_some()
                 || self.selection.is_some()

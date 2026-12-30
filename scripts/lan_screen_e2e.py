@@ -57,7 +57,7 @@ def own_desktop(bundle, name):
     os.execvpe(args[0], args, env)
 
 
-def pointer():
+def pointer(control=False):
     import ctypes as c
     x = c.CDLL("libX11.so.6")
     x.XOpenDisplay.restype = c.c_void_p
@@ -71,6 +71,8 @@ def pointer():
         mask = c.c_uint()
         assert x.XQueryPointer(display, root, c.byref(a), c.byref(b),
                                *(c.byref(i) for i in coords), c.byref(mask))
+        if control:
+            return bool(mask.value & (1 << 2))
         return [coords[0].value, coords[1].value, bool(mask.value & (1 << 8))]
     finally:
         x.XCloseDisplay(display)
@@ -172,6 +174,117 @@ def copy_selection(stack, kind):
         ["xclip", "-out", "-selection", "clipboard", "-target", mime],
         capture_output=True, timeout=3).stdout == data, 5)
     return expected
+
+
+# Only a digest of synthetic test input leaves this isolated GTK widget.
+EDITOR = """
+import gi, hashlib
+from pathlib import Path
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+window = Gtk.Window(title="DirectDesk keyboard test")
+window.set_default_size(450, 180)
+editor = Gtk.TextView()
+def changed(buf):
+    value = buf.get_text(*buf.get_bounds(), True)
+    (Path.home() / "text.digest").write_text(hashlib.sha256(value.encode()).hexdigest())
+buf = editor.get_buffer()
+buf.connect("changed", changed)
+changed(buf)
+window.add(editor)
+window.show_all()
+editor.grab_focus()
+Gtk.main()
+"""
+
+
+def keyboard_test(desk, other, enter, ready, ip):
+    def check(node, value):
+        digest = hashlib.sha256(value.encode()).hexdigest()
+        wait("GTK text digest", lambda: node("typed") == digest, 5)
+
+    def back():
+        desk("mouse", "mousemove_relative", "--", -95, 0)
+        wait("keyboard follows seam", lambda: desk("pointer")[0] > WIDTH - 50, 5)
+
+    for node in (desk, other):
+        node("see", "键盘跟随鼠标")
+        node("editor")
+    desk("click", "键盘跟随鼠标", True)
+    desk("click", "取消", True)
+    desk("click", "键盘跟随鼠标", True)
+    desk("click", "允许键盘控制", True)
+    desk("see", "等待对方允许键盘控制")
+    desk("focus")
+    enter()
+    desk("mouse", "key", "a")
+    check(desk, "a")
+    check(other, "")
+    back()
+    other("click", "键盘跟随鼠标", True)
+    other("click", "允许键盘控制", True)
+    for node in (desk, other):
+        node("see", "键鼠已联动")
+        node("focus")
+    enter()
+    desk("mouse", "key", "--delay", 40, "shift+d", "x", "BackSpace", "1", "Left", "d", "End", "Return")
+    check(other, "Dd1\n")
+    check(desk, "a")
+    desk("mouse", "key", "--delay", 45, "ctrl+a", "ctrl+c", "Right", "ctrl+v")
+    check(other, "Dd1\nDd1\n")
+    back()
+    desk("mouse", "key", "b")
+    check(desk, "ab")
+    check(other, "Dd1\nDd1\n")
+    print("Mutual keyboard consent, GTK shortcuts, seam return and local isolation passed", flush=True)
+    # Copy locally, cross the seam and paste using the same physical keyboard.
+    for node in (desk, other):
+        node("click", "共享剪贴板", True)
+        node("click", "允许共享剪贴板")
+    for node in (desk, other):
+        node("see", "剪贴板已共享")
+        node("focus")
+    desk("mouse", "key", "--delay", 45, "ctrl+a", "ctrl+c")
+    wait("new selection reached peer", lambda: other("paste", "text") == desk("typed"), 6)
+    enter()
+    desk("mouse", "key", "--delay", 45, "ctrl+a", "ctrl+v")
+    check(other, "ab")
+    desk("mouse", "key", "--delay", 45, "z", "ctrl+a", "ctrl+c")
+    wait("peer selection reached controller", lambda: desk("paste", "text") == other("typed"), 6)
+    back()
+    desk("mouse", "key", "--delay", 45, "ctrl+v")
+    check(desk, "abz")
+    for node in (desk, other):
+        node("click", "共享剪贴板", True)
+    print("Crossing with real GTK copy and paste in both directions passed", flush=True)
+    for action in ("escape", "offline", "revoke"):
+        enter()
+        desk("mouse", "keydown", "Control_L")
+        wait("receiver holds Ctrl", lambda: other("ctrl"), 3)
+        if action == "offline":
+            ip("-n", "screen", "link", "set", "eth0", "down")
+        elif action == "revoke":
+            other("click", "键盘跟随鼠标", True)
+        else:
+            desk("mouse", "key", "Escape")
+        wait("receiver releases Ctrl", lambda: not other("ctrl"), 5)
+        wait("local keyboard restored", lambda: desk("pointer")[0] > WIDTH - 50, 5)
+        desk("mouse", "keyup", "Control_L")
+        if action == "offline":
+            ip("-n", "screen", "link", "set", "eth0", "up")
+            ready()
+            for node in (desk, other):
+                node("see", "键鼠已联动")
+        if action == "revoke":
+            desk("see", "等待对方允许键盘控制")
+    enter()
+    desk("mouse", "key", "c")
+    check(desk, "abzc")
+    back()
+    for node in (desk, other):
+        node("close_editor")
+    desk("click", "键盘跟随鼠标", True)
+    print("Held Ctrl released on Esc, link loss, reconnect and consent revocation", flush=True)
 
 
 def clipboard_test(desk, other):
@@ -312,7 +425,7 @@ def desktop(bundle, side):
                     if files:
                         assert files[0].stat().st_mode & 0o077 == 0
                         profile = json.loads(files[0].read_text())
-                        assert not set(profile).difference({"enabled", "login", "pair", "id", "clipboard"})
+                        assert not set(profile).difference({"enabled", "login", "pair", "id", "clipboard", "keyboard"})
                         data = bool(profile["pair"])
                     else:
                         data = False
@@ -321,6 +434,19 @@ def desktop(bundle, side):
                              "正在验证","允许本地网络","局域网端口","等待桌面","已锁定","请连接",
                              "权限已禁用","已取消","正在读取","正在使用中","已失效","已过期"]
                     data = [word for word in known if screen.find(word)]
+                elif op == "editor":
+                    editor = background(stack, [sys.executable, "-c", EDITOR])
+                    editor_id = run(["xdotool", "search", "--sync", "--onlyvisible", "--pid",
+                                     str(editor.pid), "--name", "^DirectDesk keyboard test$"]).splitlines()[-1].decode()
+                elif op == "focus":
+                    run(["xdotool", "windowactivate", "--sync", editor_id, "sleep", ".2"])
+                elif op == "typed":
+                    data = (Path.home() / "text.digest").read_text()
+                elif op == "ctrl":
+                    data = pointer(control=True)
+                elif op == "close_editor":
+                    editor.terminate()
+                    editor.wait(timeout=5)
                 elif op == "copy":
                     data = copy_selection(stack, *args)
                 elif op == "paste":
@@ -493,6 +619,7 @@ def test(bundle):
         for node in (desk, other):
             node("open")
         ready()
+        keyboard_test(desk, other, enter, ready, ip)
         clipboard_test(desk, other)
 
         def offer(case):

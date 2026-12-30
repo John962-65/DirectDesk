@@ -1,5 +1,5 @@
-//! Use only the compositor's pointer permission on Wayland. Keyboard events
-//! stay local, including the compositor's own emergency escape shortcut.
+//! The compositor authorizes the exact input devices for this crossing.
+//! Keep the compositor's own emergency escape shortcut available.
 use super::{Capture, Edge, Input, Point, Rect, State, Status, Target};
 use crate::common::input::*;
 use ashpd::desktop::{
@@ -41,11 +41,16 @@ pub(super) fn run(
             _ = expired(state, session) => return Ok(()),
         };
         let parent = ashpd::WindowIdentifier::default();
+        let requested = if session.keyboard() {
+            Capabilities::Pointer | Capabilities::Keyboard
+        } else {
+            Capabilities::Pointer.into()
+        };
         let (grant, capabilities) = tokio::select! {
-            r = portal.create_session(&parent, Capabilities::Pointer.into()) => r?,
+            r = portal.create_session(&parent, requested) => r?,
             _ = expired(state, session) => return Ok(()),
         };
-        let result = if capabilities.contains(Capabilities::Pointer) {
+        let result = if capabilities.contains(requested) {
             tokio::select! {
                 r = capture(&portal, &grant, state, session, remote, edge) => r,
                 _ = expired(state, session) => Ok(()),
@@ -135,6 +140,18 @@ impl Crossing<'_> {
                     return false;
                 }
                 Input::Move(x, y)
+            }
+            EiEvent::KeyboardKey(k) => {
+                let Some(code) = k.key.checked_add(8).filter(|n| *n <= 255) else {
+                    return false;
+                };
+                let Some(key) = super::keyboard::input(
+                    rdev::linux_key_from_code(code),
+                    k.state == ei::keyboard::KeyState::Press,
+                ) else {
+                    return false;
+                };
+                key
             }
             EiEvent::Button(b) => {
                 let Some(code) = button(b.button) else {
@@ -283,11 +300,15 @@ async fn capture(
             event = events.next() => {
                 match event {
                     Some(Ok(EiEvent::SeatAdded(seat))) => {
-                        seat.seat.bind_capabilities(&[
+                        let mut devices = vec![
                             DeviceCapability::Pointer,
                             DeviceCapability::Scroll,
                             DeviceCapability::Button,
-                        ]);
+                        ];
+                        if session.keyboard() {
+                            devices.push(DeviceCapability::Keyboard);
+                        }
+                        seat.seat.bind_capabilities(&devices);
                         context.flush()?;
                         continue;
                     }

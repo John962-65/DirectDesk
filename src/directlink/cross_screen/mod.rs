@@ -1,6 +1,7 @@
-//! Mouse handoff runs in the interactive GUI, never in the service or on a peer request.
+//! Input handoff runs in the interactive GUI, never in the service or on a peer request.
 mod files;
 mod geometry;
+mod keyboard;
 // Flutter talks to this actor exclusively through the existing JSON bridge.
 // Its private channel types must not enter cbindgen's flat C namespace.
 /// cbindgen:ignore
@@ -122,6 +123,7 @@ enum Input {
     Move(i32, i32),
     Button(i32, bool),
     Scroll(i32, i32),
+    Key(u8, bool),
     Escape,
 }
 
@@ -306,6 +308,10 @@ trait Target {
     fn send(&self, mask: i32, x: i32, y: i32);
     fn files(&self) -> bool;
     fn leave(&self) {}
+    fn keyboard(&self) -> bool {
+        false
+    }
+    fn key(&self, _usage: u8, _down: bool) {}
 }
 
 struct Desktop {
@@ -389,7 +395,10 @@ fn run(
                         state.lock().unwrap().status = Status::Files;
                     }
                 } else {
-                    pointer.grab(local)?;
+                    if !pointer.grab(local, session.keyboard())? {
+                        // A chord already held on the local screen belongs there.
+                        continue;
+                    }
                     capture = Some(Capture::enter(session, edge, local, remote, sample.pos));
                     state.lock().unwrap().status = Status::Remote;
                 }
@@ -414,6 +423,7 @@ struct Capture<'a> {
     remote: Rect,
     pos: Point,
     buttons: HeldButtons,
+    keys: keyboard::Held,
 }
 
 impl<'a> Capture<'a> {
@@ -426,6 +436,7 @@ impl<'a> Capture<'a> {
             remote,
             pos,
             buttons: HeldButtons::default(),
+            keys: keyboard::Held::default(),
         };
         active.send(MOUSE_TYPE_MOVE, pos);
         active
@@ -456,6 +467,11 @@ impl<'a> Capture<'a> {
                 }
             }
             Input::Scroll(x, y) => self.send(MOUSE_TYPE_WHEEL, (x, y)),
+            Input::Key(usage, down) => {
+                if self.session.keyboard() && self.keys.update(usage, down) {
+                    self.session.key(usage, down);
+                }
+            }
             Input::Escape => return true,
         }
         false
@@ -466,6 +482,9 @@ impl Drop for Capture<'_> {
     fn drop(&mut self) {
         for mask in self.buttons.releases() {
             self.send(mask, self.pos);
+        }
+        for usage in self.keys.releases() {
+            self.session.key(usage, false);
         }
         self.session.leave();
     }

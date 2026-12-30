@@ -56,6 +56,15 @@ fn translate(kind: CGEventType, event: &CGEvent) -> Option<Input> {
             field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2),
             field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
         ),
+        KeyDown | KeyUp | FlagsChanged => {
+            let code = u16::try_from(field(EventField::KEYBOARD_EVENT_KEYCODE)).ok()?;
+            let down = match kind {
+                FlagsChanged => unsafe { CGEventSourceKeyState(1, code) },
+                KeyDown => true,
+                _ => false,
+            };
+            return super::keyboard::input(rdev::macos_key_from_code(code.into()), down);
+        }
         TapDisabledByTimeout | TapDisabledByUserInput => Input::Escape,
         _ => return None,
     })
@@ -103,27 +112,37 @@ impl Pointer {
         })
     }
 
-    pub fn grab(&mut self, _local: Rect) -> ResultType<()> {
+    pub fn grab(&mut self, _local: Rect, keyboard: bool) -> ResultType<bool> {
         use CGEventType::*;
         let queue = self.queue.clone();
         queue.borrow_mut().clear();
+        let mut events = vec![
+            MouseMoved,
+            LeftMouseDragged,
+            RightMouseDragged,
+            OtherMouseDragged,
+            LeftMouseDown,
+            LeftMouseUp,
+            RightMouseDown,
+            RightMouseUp,
+            OtherMouseDown,
+            OtherMouseUp,
+            ScrollWheel,
+        ];
+        if keyboard {
+            if [53, 54, 55, 56, 58, 59, 60, 61, 62]
+                .into_iter()
+                .any(|k| unsafe { CGEventSourceKeyState(1, k) })
+            {
+                return Ok(false);
+            }
+            events.extend([KeyDown, KeyUp, FlagsChanged]);
+        }
         let tap = CGEventTap::new(
             CGEventTapLocation::Session,
             CGEventTapPlacement::HeadInsertEventTap,
             CGEventTapOptions::Default,
-            vec![
-                MouseMoved,
-                LeftMouseDragged,
-                RightMouseDragged,
-                OtherMouseDragged,
-                LeftMouseDown,
-                LeftMouseUp,
-                RightMouseDown,
-                RightMouseUp,
-                OtherMouseDown,
-                OtherMouseUp,
-                ScrollWheel,
-            ],
+            events,
             move |_, kind, event| {
                 if let Some(input) = translate(kind, event) {
                     queue.borrow_mut().push(input);
@@ -144,7 +163,7 @@ impl Pointer {
         CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopDefaultMode });
         tap.enable();
         self.tap = Some((tap, source));
-        Ok(())
+        Ok(true)
     }
 
     pub fn events(&self) -> ResultType<Vec<Input>> {
@@ -163,6 +182,7 @@ impl Pointer {
         if let Some((tap, source)) = self.tap.take() {
             CFRunLoop::get_current().remove_source(&source, unsafe { kCFRunLoopDefaultMode });
             unsafe { CFMachPortInvalidate(tap.mach_port.as_concrete_TypeRef()) };
+            self.queue.borrow_mut().clear();
             if CGDisplay::main().show_cursor().is_err() {
                 hbb_common::log::warn!("Could not restore cursor visibility");
             }
@@ -182,6 +202,49 @@ impl Pointer {
 impl Drop for Pointer {
     fn drop(&mut self) {
         self.detach();
+    }
+}
+
+// Maintain left and right modifiers separately, including for synthetic
+// events posted back-to-back before the window server updates its state.
+#[derive(Default)]
+pub(super) struct Keyboard {
+    held: u8,
+}
+
+impl Keyboard {
+    pub fn apply(&mut self, usage: u8, down: bool) -> ResultType<()> {
+        use core_graphics::{
+            event::CGEventFlags as Flags,
+            event_source::{CGEventSource, CGEventSourceStateID},
+        };
+        let Some(code) = super::keyboard::key(usage).and_then(rdev::macos_keycode_from_key) else {
+            return Ok(());
+        };
+        let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+            .map_err(|_| anyhow!("keyboard source unavailable"))?;
+        let event = CGEvent::new_keyboard_event(source, code as _, down)
+            .map_err(|_| anyhow!("keyboard unavailable"))?;
+        if (0xe0..=0xe7).contains(&usage) {
+            let bit = 1 << (usage - 0xe0);
+            if down {
+                self.held |= bit;
+            } else {
+                self.held &= !bit;
+            }
+        }
+        let mut flags = event.get_flags();
+        for (mask, flag) in [
+            (0x11, Flags::CGEventFlagControl),
+            (0x22, Flags::CGEventFlagShift),
+            (0x44, Flags::CGEventFlagAlternate),
+            (0x88, Flags::CGEventFlagCommand),
+        ] {
+            flags.set(flag, self.held & mask != 0);
+        }
+        event.set_flags(flags);
+        event.post(CGEventTapLocation::HID);
+        Ok(())
     }
 }
 
@@ -220,6 +283,11 @@ mod tests {
             Some(Input::Button(MOUSE_BUTTON_RIGHT, true))
         );
         assert_eq!(translate(TapDisabledByTimeout, &event), Some(Input::Escape));
-        assert_eq!(translate(KeyDown, &event), None);
+        let keys = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let c = CGEvent::new_keyboard_event(keys.clone(), 8, true).unwrap();
+        let escape = CGEvent::new_keyboard_event(keys, 53, true).unwrap();
+        assert_eq!(translate(KeyDown, &c), Some(Input::Key(6, true)));
+        assert_eq!(translate(KeyUp, &c), Some(Input::Key(6, false)));
+        assert_eq!(translate(KeyDown, &escape), Some(Input::Escape));
     }
 }

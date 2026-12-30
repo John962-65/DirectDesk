@@ -62,6 +62,8 @@ pub struct Settings {
     pub login: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipboard: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyboard: bool,
 }
 
 impl Settings {
@@ -111,8 +113,8 @@ impl Store {
             "missing device"
         );
         ensure!(
-            !settings.clipboard || settings.pair.is_some(),
-            "clipboard requires pairing"
+            !(settings.clipboard || settings.keyboard) || settings.pair.is_some(),
+            "sharing requires pairing"
         );
         Ok(Self {
             dir,
@@ -215,11 +217,15 @@ mod tests {
     }
 
     #[test]
-    fn old_profiles_keep_clipboard_disabled() {
+    fn old_profiles_keep_keyboard_and_clipboard_disabled() {
         let settings: Settings =
             serde_json::from_str(r#"{"id":null,"pair":null,"enabled":false,"login":false}"#)
                 .unwrap();
-        assert!(!settings.clipboard);
+        assert!(!settings.clipboard && !settings.keyboard);
+        assert!(serde_json::to_value(settings)
+            .unwrap()
+            .get("keyboard")
+            .is_none());
         assert!(serde_json::to_value(settings)
             .unwrap()
             .get("clipboard")
@@ -249,6 +255,7 @@ mod tests {
             enabled: true,
             login: false,
             clipboard: true,
+            keyboard: true,
         })?;
         drop(store);
         let bytes = platform::read_private(&dir.join("settings.json"))?;
@@ -257,7 +264,7 @@ mod tests {
             assert!(!text.contains(&format!("\"{key}\"")));
         }
         let store = Store::open_in(dir)?;
-        assert!(store.settings.clipboard);
+        assert!(store.settings.clipboard && store.settings.keyboard);
         let pair = store.settings.pair.unwrap();
         assert_eq!(pair.edge, Some(Edge::Left));
         assert_eq!(pair.peer, peer);
