@@ -125,7 +125,7 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 两端都使用新版 Linux x64、选择自建中继，且中继已经连通双方时，活跃的 UDP 直连连续三次探测超时会让会话暂时走中继。直连连续两次应答后，流量可回到原线路。隔离测试要求从模拟中断到解出新画面在 2 秒内。公网时延、丢包、拥塞和中继负载都会影响恢复速度。
 
-默认均衡或高画质直连可协商最高 60 FPS。发送阻塞时，可调编码器先降码率，持续拥塞时再降帧率。直播预览会丢弃过期的预测帧组并请求新关键帧。原生桌面单窗口纹理渲染会复用解码缓冲区，待显示区只保留最新画面。可在远控工具栏核对帧率、码率和编码格式。高分辨率流畅度还取决于两端硬件、驱动和显示刷新率。
+在远控工具栏打开“画质”，选择“自动帧率”。均衡或高画质下，直连可协商最高 60 FPS，切回中继时上限为 30 FPS，恢复直连后重新评估。流畅模式自动限制到 30 FPS。也可按设备选择 15、30 或 60 FPS 上限，切换画质和重连会保留选择。实际帧率仍受中继策略、网络与解码速度限制。发送阻塞时，可调编码器先降码率，持续拥塞时再降帧率。直播预览会丢弃过期的预测帧组并请求新关键帧。原生桌面单窗口纹理渲染会复用解码缓冲区，待显示区只保留最新画面。可在远控工具栏核对帧率、码率和编码格式。高分辨率流畅度还取决于两端硬件、驱动和显示刷新率。
 
 ### 远程开机
 
@@ -163,7 +163,7 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Recovery.** Updated Linux x64 peers in self-hosted mode can switch an active UDP session to an already connected gateway after three missed probes. Two successful probes let the original link resume. The isolated test allows two seconds to decode a fresh frame. Internet performance depends on both routes, loss and relay load.
 
-**Video.** Balanced and high-quality direct sessions can negotiate up to 60 FPS. A blocked writer first cuts bitrate on an adjustable encoder, then limits FPS if necessary. Live preview discards stale prediction chains and requests a keyframe. Linux sessions with a single texture consumer recycle decoded pixel buffers and keep only the newest frame waiting for display. Use **Show quality monitor** to check the negotiated format and delivered frame rate.
+**Video.** The toolbar’s **画质 → 自动帧率** option allows up to 60 FPS on balanced and high-quality direct sessions, including live upgrades from relay. Relay and low-bandwidth modes use a 30 FPS automatic cap. Selecting 15, 30 or 60 FPS saves a per-device ceiling across quality changes and reconnects. Relay policy, link quality and decoder throughput can impose lower limits. A blocked writer first cuts bitrate on an adjustable encoder, then limits FPS if necessary. Live preview discards stale prediction chains and requests a keyframe. Linux sessions with a single texture consumer recycle decoded pixel buffers and keep only the newest frame waiting for display. Use **Show quality monitor** to check the negotiated format and delivered frame rate.
 
 **Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **设备设置**. Verify the device public key shown in **安全与访问**, register one fixed target MAC and select **允许此设备请求代发**. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
 

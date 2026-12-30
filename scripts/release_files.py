@@ -39,6 +39,7 @@ def licenses():
         "easytier-2.6.4-linux-udp.patch": ROOT / "patches/easytier-2.6.4-linux-udp.patch",
         "sidecar-pins.json": ROOT / "vendor/easytier/pins.json",
         "rustdesk-1.5.4-native.patch": ROOT / "patches/rustdesk-1.5.4-native.patch",
+        "rustdesk-1.5.4-motion.patch": ROOT / "patches/rustdesk-1.5.4-motion.patch",
         "hwcodec-0.8.0-low-latency.patch": ROOT / "patches/hwcodec-0.8.0-low-latency.patch",
         "hbb-common-direct-ice.patch": ROOT / "patches/hbb-common-direct-ice.patch",
         "webrtc-util-udp-device.patch": ROOT / "patches/webrtc-util-udp-device.patch",

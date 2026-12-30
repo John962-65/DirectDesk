@@ -119,6 +119,27 @@ fn mouse(
     api::session_send_mouse(id, object.to_string());
 }
 
+// A high polling-rate mouse can produce many positions in one UI pass.
+// Keep just the last hover position between actions, but preserve every
+// sample of a drag (including drawing with a button held down).
+fn desktop_events(events: &[Event], mut dragging: bool) -> Vec<Event> {
+    let mut result = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            Event::MouseMoved(_) => continue, // unused relative motion
+            Event::PointerButton { pressed: true, .. } => dragging = true,
+            Event::PointerMoved(_)
+                if !dragging && matches!(result.last(), Some(Event::PointerMoved(_))) =>
+            {
+                result.pop();
+            }
+            _ => {}
+        }
+        result.push(event.clone());
+    }
+    result
+}
+
 impl Input {
     pub fn release(&mut self, id: Uuid) {
         for button in self.buttons.drain(..) {
@@ -142,7 +163,7 @@ impl Input {
             (
                 i.focused,
                 i.pointer.hover_pos(),
-                i.events.clone(),
+                desktop_events(&i.events, !self.buttons.is_empty()),
                 i.modifiers,
             )
         });
@@ -284,6 +305,40 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hover_bursts_preserve_action_boundaries_and_drag_paths() {
+        let first = Event::PointerMoved(Pos2::ZERO);
+        let last = Event::PointerMoved(egui::pos2(3., 7.));
+        let press = Event::PointerButton {
+            pos: Pos2::ZERO,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        let events = [
+            first.clone(),
+            Event::MouseMoved(egui::vec2(2., 3.)),
+            last.clone(),
+            Event::Copy,
+            first.clone(),
+            press.clone(),
+            first.clone(),
+            last.clone(),
+        ];
+        assert_eq!(
+            desktop_events(&events, false),
+            [
+                last.clone(),
+                Event::Copy,
+                first.clone(),
+                press,
+                first.clone(),
+                last.clone()
+            ]
+        );
+        assert_eq!(desktop_events(&events[..3], true), [first, last]);
+    }
+
     #[test]
     fn scaled_pointer_coordinates_stay_on_negative_origin_monitor() {
         let display = Display {

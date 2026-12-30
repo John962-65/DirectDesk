@@ -127,6 +127,48 @@ pub fn restore_automatic_route(id: uuid::Uuid) -> bool {
         .is_some_and(|tx| tx.send(Data::DirectDeskAutomaticRoute).is_ok())
 }
 
+// Older peers have "custom-fps" even when nobody picked a limit. In
+// particular its default (30) cannot distinguish automatic from manual.
+pub fn fps_preference(choice: &str, legacy: &str) -> Option<i32> {
+    let value = if choice.is_empty() && legacy != "30" {
+        legacy
+    } else {
+        choice
+    };
+    value.parse().ok().filter(|fps| (5..=120).contains(fps))
+}
+
+fn target_fps(preference: Option<i32>, quality: &str, direct: bool, public: bool) -> i32 {
+    let automatic = if direct && matches!(quality, "" | "balanced" | "best") {
+        60
+    } else {
+        30
+    };
+    let target = preference.unwrap_or(automatic);
+    if public && !direct {
+        target.min(30)
+    } else {
+        target
+    }
+}
+
+impl crate::client::LoginConfigHandler {
+    // Share the same ceiling at login, on a quality change and after a live
+    // transport handoff. The decoder can still lower it without persisting it.
+    pub(crate) fn native_fps(&self, quality: &str) -> i32 {
+        let choice = self.get_option("directdesk-fps");
+        let legacy = self.get_option("custom-fps");
+        let fps = target_fps(
+            fps_preference(&choice, &legacy),
+            quality,
+            self.direct == Some(true),
+            crate::using_public_server(),
+        );
+        *self.custom_fps.lock().unwrap() = Some(fps as usize);
+        fps
+    }
+}
+
 pub fn shutdown() {
     crate::directlink::worker_shutdown();
 }
@@ -135,6 +177,33 @@ pub fn shutdown() {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn automatic_fps_follows_transport_and_quality() {
+        for quality in ["", "balanced", "best"] {
+            assert_eq!(target_fps(None, quality, false, false), 30);
+            assert_eq!(target_fps(None, quality, true, true), 60);
+        }
+        for quality in ["low", "custom"] {
+            assert_eq!(target_fps(None, quality, true, false), 30);
+        }
+    }
+
+    #[test]
+    fn explicit_choice_survives_handoffs_and_old_defaults_stay_automatic() {
+        assert_eq!(fps_preference("", "30"), None);
+        assert_eq!(fps_preference("", "15"), Some(15));
+        assert_eq!(fps_preference("auto", "60"), None);
+        assert_eq!(fps_preference("999", "60"), None);
+        for limit in [15, 30, 60] {
+            let saved = fps_preference(&limit.to_string(), "30");
+            for direct in [false, true, false] {
+                assert_eq!(target_fps(saved, "best", direct, false), limit);
+            }
+        }
+        assert_eq!(target_fps(Some(60), "best", false, true), 30);
+        assert_eq!(target_fps(Some(60), "best", true, true), 60);
+    }
 
     #[test]
     fn slow_view_keeps_only_the_latest_frame_and_reuses_buffers() {

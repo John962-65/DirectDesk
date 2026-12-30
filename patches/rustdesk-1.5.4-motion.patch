@@ -1,0 +1,447 @@
+diff --git a/src/client.rs b/src/client.rs
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -3499,7 +3499,7 @@
+                 quality
+             };
+             msg.custom_image_quality = quality << 8;
+-            #[cfg(feature = "flutter")]
++            #[cfg(all(feature = "flutter", not(feature = "native")))]
+             if let Some(custom_fps) = self.options.get("custom-fps") {
+                 let mut custom_fps = custom_fps.parse().unwrap_or(30);
+                 if !allow_more && custom_fps > 30 {
+@@ -3509,8 +3509,11 @@
+                 *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
+             }
+         }
+-        // Leave the user's custom quality/FPS and low-bandwidth settings intact.
+-        #[cfg(feature = "flutter")]
++        #[cfg(feature = "native")]
++        {
++            msg.custom_fps = self.native_fps(&q);
++        }
++        #[cfg(all(feature = "flutter", not(feature = "native")))]
+         if self.direct == Some(true)
+             && msg.custom_fps == 0
+             && matches!(q.as_str(), "" | "balanced" | "best")
+@@ -3681,6 +3684,8 @@
+             let mut misc = Misc::new();
+             misc.set_option(OptionMessage {
+                 image_quality: q.into(),
++                #[cfg(feature = "native")]
++                custom_fps: self.native_fps(&value),
+                 ..Default::default()
+             });
+             let mut msg_out = Message::new();
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -520,6 +520,7 @@
+         if let Some(msg) = msg {
+             self.send(Data::Message(msg));
+         }
++        #[cfg(not(feature = "native"))]
+         if value != "custom" {
+             let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();
+             if custom_fps.unwrap_or(30) != 30 {
+@@ -535,6 +536,19 @@
+     }
+ 
+     pub fn set_custom_fps(&self, custom_fps: i32) {
++        #[cfg(feature = "native")]
++        let msg = {
++            let mut lc = self.lc.write().unwrap();
++            let choice = if custom_fps == 0 {
++                "auto".to_owned()
++            } else {
++                custom_fps.to_string()
++            };
++            lc.set_option("directdesk-fps".into(), choice);
++            let fps = lc.native_fps(&lc.image_quality);
++            lc.set_custom_fps(fps, false)
++        };
++        #[cfg(not(feature = "native"))]
+         let msg = self.lc.write().unwrap().set_custom_fps(custom_fps, true);
+         self.send(Data::Message(msg));
+     }
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -304,6 +304,8 @@
+                                 last_rx_progress = peer.rx_progress();
+                                 webrtc_suspect_since = None;
+                                 self.handler.update_direct(Some(false));
++                                #[cfg(feature = "native")]
++                                self.refresh_route_fps(direct, &mut peer).await;
+                                 self.handler.set_connection_type(true, false, stream_type);
+                                 continue;
+                             }
+@@ -411,6 +413,8 @@
+                                         direct = true;
+                                         last_recv_time = Instant::now();
+                                         self.handler.update_direct(Some(true));
++                                        #[cfg(feature = "native")]
++                                        self.refresh_route_fps(direct, &mut peer).await;
+                                         let transport = match device {
+                                             Some(id) => format!("DirectLink:{id}"),
+                                             None => if peer.is_webrtc() { "WebRTC" } else { "TCP" }.to_owned(),
+@@ -1639,6 +1643,18 @@
+ 
+     // Currently, this function only considers decoding speed and queue length, not network delay.
+     // The controlled end can consider auto fps as the maximum decoding fps.
++    #[cfg(feature = "native")]
++    async fn refresh_route_fps(&mut self, direct: bool, peer: &mut Stream) {
++        {
++            let lc = self.handler.lc.read().unwrap();
++            lc.native_fps(&lc.image_quality);
++        }
++        // The relay and the direct stream share a login. Negotiate the new
++        // budget immediately, even before the first decoder sample arrives.
++        self.last_auto_fps = None;
++        self.apply_fps(direct, peer, true).await;
++    }
++
+     #[inline]
+     async fn fps_control(
+         &mut self,
+@@ -1654,6 +1670,10 @@
+                 v.fps_control.inactive_counter = 0;
+             }
+         });
++        self.apply_fps(direct, peer, false).await;
++    }
++
++    async fn apply_fps(&mut self, direct: bool, peer: &mut Stream, route_changed: bool) {
+         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
+         let custom_fps = custom_fps.lock().unwrap().clone();
+         let mut custom_fps = custom_fps.unwrap_or(30);
+@@ -1674,17 +1694,12 @@
+             .map(|v| *v.1.decode_fps.read().unwrap())
+             .min()
+             .flatten();
+-        let Some(min_decode_fps) = min_decode_fps else {
+-            return;
++        let limited_fps = match min_decode_fps {
++            Some(fps) if direct => (fps * 9 / 10).min(custom_fps),
++            Some(fps) => (fps * 4 / 5).min(custom_fps),
++            None if route_changed => custom_fps,
++            None => return,
+         };
+-        let mut limited_fps = if direct {
+-            min_decode_fps * 9 / 10 // 30 got 27
+-        } else {
+-            min_decode_fps * 4 / 5 // 30 got 24
+-        };
+-        if limited_fps > custom_fps {
+-            limited_fps = custom_fps;
+-        }
+         let last_auto_fps = self.last_auto_fps;
+         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
+         let mut fps_trending = |display: usize| {
+@@ -3313,6 +3328,32 @@
+         );
+     }
+ 
++    #[cfg(feature = "native")]
++    #[tokio::test]
++    async fn live_route_updates_send_new_caps_without_a_second_login() {
++        let (mut remote, mut peer, mut far) = remote_and_peer().await;
++        for (direct, preference, expected) in [
++            (false, "auto", 30),
++            (true, "auto", 60),
++            (false, "auto", 30),
++            (true, "15", 15),
++            (false, "15", 15),
++            (true, "30", 30),
++        ] {
++            {
++                let mut lc = remote.handler.lc.write().unwrap();
++                lc.direct = Some(direct);
++                let cfg = lc.get_config();
++                cfg.image_quality = "balanced".into();
++                cfg.options.insert("directdesk-fps".into(), preference.into());
++            }
++            remote.refresh_route_fps(direct, &mut peer).await;
++            let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
++            let msg = Message::parse_from_bytes(&bytes).unwrap();
++            assert_eq!(msg.misc().option().custom_fps, expected);
++        }
++    }
++
+     #[tokio::test]
+     async fn manual_fps_update_allows_the_same_automatic_limit_again() {
+         let (mut remote, mut peer, mut far) = remote_and_peer().await;
+@@ -3328,6 +3369,16 @@
+             },
+         );
+ 
++        #[cfg(feature = "native")]
++        {
++            remote.handler.lc.write().unwrap().direct = Some(true);
++            remote.refresh_route_fps(true, &mut peer).await;
++            let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
++            let msg = Message::parse_from_bytes(&bytes).unwrap();
++            assert_eq!(msg.misc().option().custom_fps, 20);
++            remote.last_auto_fps = None;
++        }
++
+         for (manual_fps, expected) in [(None, 20), (Some(90), 90), (None, 20)] {
+             if let Some(fps) = manual_fps {
+                 let lc = &remote.handler.lc;
+diff --git a/src/server/video_qos.rs b/src/server/video_qos.rs
+--- a/src/server/video_qos.rs
++++ b/src/server/video_qos.rs
+@@ -416,12 +416,42 @@
+         self.adjust_fps();
+     }
+ 
++    // A transport switch preserves the viewer and its settings. The old
++    // path's RTT baseline, stalled probe and send pressure no longer apply.
++    #[cfg(feature = "native")]
++    pub fn route_changed(&mut self, id: i32) {
++        if let Some(user) = self.users.get_mut(&id) {
++            user.delay = UserDelay {
++                fps: user.delay.fps.map(|fps| fps.min(FPS).min(user.fps_cap())),
++                ..Default::default()
++            };
++            user.slow_send = None;
++            user.send_brake = None;
++            self.adjust_fps();
++        }
++    }
++
+     pub fn user_custom_fps(&mut self, id: i32, fps: u32) {
+         if fps < MIN_FPS || fps > MAX_FPS {
+             return;
+         }
+         if let Some(user) = self.users.get_mut(&id) {
++            let old_cap = user.fps_cap();
+             user.custom_fps = Some(fps);
++            let cap = user.fps_cap();
++            if cap < old_cap {
++                user.delay.fps = user.delay.fps.map(|current| current.min(cap));
++                self.adjust_fps();
++            } else if cap > old_cap
++                && user.delay.fps == Some(old_cap)
++                && user.delay.good_samples >= 2
++                && user.delay.stall_reference_fps.is_none()
++                && user.delay.fps_before_congestion.is_none()
++            {
++                // Lifting a healthy, saturated limit permits another bounded
++                // ramp. Repeated updates and recovery never restart it.
++                user.delay.startup_good_samples = 0;
++            }
+         }
+     }
+ 
+@@ -936,6 +966,43 @@
+         qos
+     }
+ 
++    #[cfg(feature = "native")]
++    #[test]
++    fn route_change_waits_for_two_new_samples_and_respects_other_viewers() {
++        let mut qos = stable_qos();
++        qos.route_changed(1);
++        qos.user_custom_fps(1, 60);
++        qos.user_network_delay(1, 40);
++        assert!((30..=33).contains(&qos.fps()));
++        qos.user_network_delay(1, 41);
++        assert_eq!(qos.fps(), 60);
++
++        qos.users.insert(2, UserData::default());
++        qos.user_custom_fps(2, 15);
++        qos.route_changed(1);
++        assert_eq!(qos.fps(), 15);
++        qos.user_custom_fps(1, 30);
++        qos.on_connection_close(2);
++        assert_eq!(qos.fps(), 30);
++        qos.route_changed(1);
++        qos.user_custom_fps(1, 60);
++        qos.user_network_delay(1, 40);
++        qos.user_network_delay(1, 145);
++        assert!(qos.fps() < 60);
++    }
++
++    #[test]
++    fn raising_a_healthy_limit_ramps_but_a_lower_limit_applies_immediately() {
++        let mut qos = stable_qos();
++        qos.user_custom_fps(1, 60);
++        qos.user_network_delay(1, 15);
++        assert!(qos.fps() < 60);
++        qos.user_network_delay(1, 12);
++        assert_eq!(qos.fps(), 60);
++        qos.user_custom_fps(1, 15);
++        assert_eq!(qos.fps(), 15);
++    }
++
+     #[test]
+     fn write_pressure_reduces_bitrate_before_motion_and_debounces_viewers() {
+         let mut qos = stable_qos();
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -1085,6 +1085,8 @@
+                         last_recv_time = Instant::now();
+                         conn.hash.directdesk_handoff = true;
+                         conn.last_test_delay = None;
++                        #[cfg(feature = "native")]
++                        video_service::VIDEO_QOS.lock().unwrap().route_changed(id);
+                         conn.refresh_video_display(None);
+                         continue;
+                     }
+@@ -1117,6 +1119,8 @@
+                                             Outcome::Switched => {
+                                                 conn.hash.directdesk_handoff = false;
+                                                 conn.last_test_delay = None;
++                                                #[cfg(feature = "native")]
++                                                video_service::VIDEO_QOS.lock().unwrap().route_changed(id);
+                                                 continue;
+                                             }
+                                             Outcome::Declined => continue,
+diff --git a/libs/scrap/src/common/mod.rs b/libs/scrap/src/common/mod.rs
+--- a/libs/scrap/src/common/mod.rs
++++ b/libs/scrap/src/common/mod.rs
+@@ -130,6 +130,11 @@
+ }
+ 
+ pub trait TraitCapturer {
++    #[cfg(target_os = "linux")]
++    fn wait_for_damage(&self, _timeout: std::time::Duration) -> bool {
++        false
++    }
++
+     // We doesn't support
+     #[cfg(not(any(target_os = "ios")))]
+     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>>;
+diff --git a/libs/scrap/src/common/linux.rs b/libs/scrap/src/common/linux.rs
+--- a/libs/scrap/src/common/linux.rs
++++ b/libs/scrap/src/common/linux.rs
+@@ -37,6 +37,10 @@
+ }
+ 
+ impl TraitCapturer for Capturer {
++    fn wait_for_damage(&self, timeout: Duration) -> bool {
++        matches!(self, Self::X11(capture) if capture.wait_for_damage(timeout))
++    }
++
+     fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
+         match self {
+             Capturer::X11(d) => d.frame(timeout),
+diff --git a/libs/scrap/src/common/x11.rs b/libs/scrap/src/common/x11.rs
+--- a/libs/scrap/src/common/x11.rs
++++ b/libs/scrap/src/common/x11.rs
+@@ -20,6 +20,11 @@
+ }
+ 
+ impl TraitCapturer for Capturer {
++    #[cfg(target_os = "linux")]
++    fn wait_for_damage(&self, timeout: Duration) -> bool {
++        self.0.wait_for_damage(timeout)
++    }
++
+     fn frame<'a>(&'a mut self, interval: Duration) -> io::Result<Frame<'a>> {
+         let width = self.width();
+         let height = self.height();
+diff --git a/libs/scrap/src/x11/capturer.rs b/libs/scrap/src/x11/capturer.rs
+--- a/libs/scrap/src/x11/capturer.rs
++++ b/libs/scrap/src/x11/capturer.rs
+@@ -88,6 +88,11 @@
+         &self.display
+     }
+ 
++    #[cfg(target_os = "linux")]
++    pub fn wait_for_damage(&self, timeout: std::time::Duration) -> bool {
++        self.pending.is_none() && self.changes.as_ref().is_some_and(|c| c.wait(timeout))
++    }
++
+     fn next_region(&mut self) -> Option<Rect> {
+         let full = self.display.rect();
+         #[cfg(target_os = "linux")]
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -1081,7 +1081,17 @@
+         deadline += spf;
+         let finished = Instant::now();
+         if deadline > finished {
+-            std::thread::sleep(deadline - finished);
++            // An idle X11 desktop can start a fresh frame as soon as a window
++            // changes. Active streams keep their exact QoS pacing.
++            #[cfg(target_os = "linux")]
++            if would_block_count > 0
++                && frame_controller.send_conn_ids.is_empty()
++                && c.wait_for_damage(deadline - finished)
++            {
++                deadline = Instant::now();
++                continue;
++            }
++            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+         } else if finished.duration_since(deadline) >= spf / 2 {
+             deadline = finished;
+         }
+diff --git a/libs/scrap/Cargo.toml b/libs/scrap/Cargo.toml
+--- a/libs/scrap/Cargo.toml
++++ b/libs/scrap/Cargo.toml
+@@ -63,8 +63,10 @@
+ bindgen = "0.72.1"
+ pkg-config = { version = "0.3.27", optional = true }
+ 
++[target.'cfg(any(target_os = "linux", windows))'.dependencies]
++rayon = "1.10"
++
+ [target.'cfg(target_os = "linux")'.dependencies]
+-rayon = "1.10"
+ x11rb = { version = "0.13", features = ["damage", "xfixes"] }
+ dbus = { version = "0.9", optional = true }
+ tracing = { version = "0.1", optional = true }
+diff --git a/libs/scrap/src/common/convert.rs b/libs/scrap/src/common/convert.rs
+--- a/libs/scrap/src/common/convert.rs
++++ b/libs/scrap/src/common/convert.rs
+@@ -275,7 +275,7 @@
+     Ok(())
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", windows))]
+ pub(crate) fn conversion_pool() -> Option<&'static rayon::ThreadPool> {
+     use std::sync::OnceLock;
+     static WORKERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+diff --git a/libs/scrap/src/common/codec.rs b/libs/scrap/src/common/codec.rs
+--- a/libs/scrap/src/common/codec.rs
++++ b/libs/scrap/src/common/codec.rs
+@@ -777,11 +777,11 @@
+     ) -> ResultType<bool> {
+         let mut ret = false;
+         for h264 in frames.frames.iter() {
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(target_os = "linux", windows))]
+             {
+                 ret |= decoder.decode_rgb(&h264.data, rgb, i420)?;
+             }
+-            #[cfg(not(target_os = "linux"))]
++            #[cfg(not(any(target_os = "linux", windows)))]
+             for image in decoder.decode(&h264.data)? {
+                 // TODO: just process the last frame
+                 if image.to_fmt(rgb, i420).is_ok() {
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -379,13 +379,16 @@
+             }
+         }
+     }
+-    #[cfg(target_os = "linux")]
++    // Use the decoder's borrowed NV12 planes while its synchronous callback
++    // owns them, avoiding the plane copies and Windows I420 staging buffer.
++    #[cfg(any(target_os = "linux", windows))]
+     pub(crate) fn decode_rgb(
+         &mut self,
+         data: &[u8],
+         rgb: &mut ImageRgb,
+         i420: &mut Vec<u8>,
+     ) -> ResultType<bool> {
++        #[cfg(target_os = "linux")]
+         let _locality =
+             if self.info.hwdevice == hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA {
+                 crate::video_locality::near_nvidia()

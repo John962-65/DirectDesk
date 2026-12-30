@@ -1423,6 +1423,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     assert windows() == [win] and relay_active()
                     print("PASS simultaneous TCP loss restored the authenticated relay", flush=True)
                 if id_mode == "ice-nat-quality":
+                    # The same login started on a 30 FPS relay. A live route
+                    # update must change the capture budget in both directions.
+                    def fps():
+                        return display.call("fixture_qos")["fps"]
+
+                    screen.wait("direct FPS above the relay cap", lambda: fps() > 30, timeout=10)
                     # Keep UDP working but slower than the 100 ms test relay.
                     def delay_path(enabled):
                         for device in ("client", "host"):
@@ -1436,6 +1442,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     time.sleep(1.2)
                     assert screen.find("直连", exact=True), "premature switch on transient delay"
                     screen.wait("faster standby selected", lambda: screen.find("中继", exact=True), timeout=12)
+                    screen.wait("relay FPS cap restored", lambda: fps() <= 30, timeout=5)
                     delay_path(False)
                     run(["xsetroot", "-display", remote_display, "-solid", "#415ae2"])
                     screen.wait("fresh video after quality migration",
@@ -1444,7 +1451,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     screen.wait("same desktop returns to direct", switched, timeout=32)
                     assert windows() == [win] and not screen.find("输入访问密码")
                     check_pointer("low delay restored")
-                    print("PASS sustained high RTT switched to faster relay, returned to direct", flush=True)
+                    screen.wait("direct FPS restored", lambda: fps() > 30, timeout=14)
+                    print("PASS sustained high RTT switched to faster relay, direct FPS restored", flush=True)
                 if id_mode == "ice-nat-recovery":
                     for index, side in enumerate(("client", "host")):
                         # Drop one direction, including the next input or feedback packet.

@@ -422,12 +422,19 @@ impl Session {
             self.state = State::Failed("屏幕超过显卡纹理上限，请降低远端分辨率".into());
             return;
         }
-        let image = upload_frame(&mut self.upload, size, &self.frame.rgba);
         let options = egui::TextureOptions::LINEAR;
+        let rgba = &self.frame.rgba;
         match &mut self.texture {
-            Some(texture) if texture.size() == size => texture.set_partial([0, 0], image, options),
-            Some(texture) => texture.set(image, options),
-            None => self.texture = Some(ctx.load_texture("remote desktop", image, options)),
+            Some(texture) if texture.size() == size => {
+                if let Some((origin, image)) = changed_image(&mut self.upload, size, rgba) {
+                    texture.set_partial(origin, image, options);
+                }
+            }
+            Some(texture) => texture.set(upload_frame(&mut self.upload, size, rgba), options),
+            None => {
+                let image = upload_frame(&mut self.upload, size, rgba);
+                self.texture = Some(ctx.load_texture("remote desktop", image, options));
+            }
         }
         self.current = self.frame.display;
     }
@@ -726,6 +733,38 @@ impl Session {
     }
 }
 
+// Desktop edits often change just a few rows. Compare whole RGBA rows so
+// the GPU receives only the changed band. Prefer the reusable full image
+// for motion, rotation and frames still owned by the painter.
+fn changed_image(
+    scratch: &mut Option<Arc<egui::ColorImage>>,
+    size: [usize; 2],
+    rgba: &[u8],
+) -> Option<([usize; 2], egui::ImageData)> {
+    if let Some(previous) = scratch
+        .as_mut()
+        .filter(|image| image.size == size)
+        .and_then(Arc::get_mut)
+    {
+        let stride = size[0] * 4;
+        let rows = previous
+            .as_raw()
+            .chunks_exact(stride)
+            .zip(rgba.chunks_exact(stride));
+        let mut rows = rows.enumerate().filter(|(_, (old, new))| old != new);
+        let first = rows.next()?.0;
+        let end = rows.next_back().map_or(first + 1, |(last, _)| last + 1);
+        if end - first <= size[1] / 2 {
+            let range = first * stride..end * stride;
+            let band = &rgba[range.clone()];
+            previous.as_raw_mut()[range].copy_from_slice(band);
+            let image = egui::ColorImage::from_rgba_premultiplied([size[0], end - first], band);
+            return Some(([0, first], image.into()));
+        }
+    }
+    Some(([0, 0], upload_frame(scratch, size, rgba)))
+}
+
 // Only reuse a buffer after the painter releases its reference. The decoder
 // keeps its byte-aligned allocation and egui keeps aligned Color32 storage.
 fn upload_frame(
@@ -871,6 +910,32 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_rows_include_gaps_and_identical_frames_need_no_upload() {
+        let mut scratch = None;
+        let size = [2, 8];
+        let mut rgba = vec![0; 64];
+        drop(upload_frame(&mut scratch, size, &rgba));
+        assert!(changed_image(&mut scratch, size, &rgba).is_none());
+        rgba[16] = 1;
+        rgba[39] = 2;
+        let (origin, egui::ImageData::Color(band)) =
+            changed_image(&mut scratch, size, &rgba).unwrap();
+        assert_eq!(origin, [0, 2]);
+        assert_eq!(band.size, [2, 3]);
+        assert_eq!(band.as_raw(), &rgba[16..40]);
+        assert!(changed_image(&mut scratch, size, &rgba).is_none());
+        rgba[0] = 3;
+        rgba[63] = 4;
+        let (_, egui::ImageData::Color(full)) = changed_image(&mut scratch, size, &rgba).unwrap();
+        assert_eq!(full.as_raw(), rgba);
+        rgba[63] = 5;
+        let (_, egui::ImageData::Color(pending)) =
+            changed_image(&mut scratch, size, &rgba).unwrap();
+        assert_eq!(pending.as_raw(), rgba);
+        assert_eq!(full.as_raw()[63], 4);
+    }
 
     #[test]
     fn video_upload_reuses_idle_storage_and_preserves_pending_images() {

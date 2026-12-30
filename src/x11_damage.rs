@@ -44,13 +44,23 @@ impl Changes {
         })
     }
 
+    // Only the capture thread reads this connection. A queued event can
+    // already be in x11rb even if the socket itself is no longer readable.
+    pub(super) fn wait(&self, timeout: Duration) -> bool {
+        match self.conn.poll_for_event() {
+            Ok(Some(_)) => true,
+            Ok(None) => readable(self.conn.stream(), timeout),
+            Err(_) => false,
+        }
+    }
+
     pub(super) fn next(&mut self, full: Rect) -> Result<Option<Rect>, x11rb::errors::ReplyError> {
+        while self.conn.poll_for_event()?.is_some() {}
         // Subtract before capture. Writes racing with the read are also
         // included in the next grab, so no update can fall between frames.
         let subtract = damage::subtract(&self.conn, self.damage, x11rb::NONE, self.region)?;
         let update = xfixes::fetch_region(&self.conn, self.region)?.reply()?;
         subtract.check()?;
-        while self.conn.poll_for_event()?.is_some() {}
         let rect = clip(full, update.extents);
         // Periodic full reads also pick up unreported drawing on older servers.
         if self.last_full.elapsed() >= Duration::from_millis(250)
@@ -61,6 +71,19 @@ impl Changes {
         }
         Ok(rect)
     }
+}
+
+fn readable(socket: &impl std::os::fd::AsRawFd, timeout: Duration) -> bool {
+    use crate::libc;
+    let mut fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+    // SAFETY: fd is a single valid pollfd, and socket stays borrowed for the call.
+    let ready = unsafe { libc::poll(&mut fd, 1, millis as i32) };
+    ready == 1 && fd.revents & libc::POLLIN != 0
 }
 
 fn area(r: Rect) -> u32 {
@@ -116,6 +139,16 @@ mod tests {
         w: 4,
         h: 3,
     };
+
+    #[test]
+    fn idle_capture_wakes_on_damage_without_consuming_the_event() {
+        use std::{io::Write, os::unix::net::UnixStream};
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        assert!(!readable(&reader, Duration::ZERO));
+        writer.write_all(b"change").unwrap();
+        assert!(readable(&reader, Duration::from_millis(20)));
+        assert!(readable(&reader, Duration::ZERO));
+    }
 
     #[test]
     fn clips_damage_to_a_single_offset_monitor() {

@@ -64,8 +64,21 @@ impl Tools {
                 }
             }
             ui.separator();
+            let option = |name: &str| api::session_get_option(id, name.into()).unwrap_or_default();
+            let selected =
+                engine::native::fps_preference(&option("directdesk-fps"), &option("custom-fps"));
+            if ui
+                .selectable_label(selected.is_none(), "自动帧率")
+                .clicked()
+            {
+                api::session_set_custom_fps(id, 0);
+                ui.close();
+            }
             for fps in [15, 30, 60] {
-                if ui.button(format!("{fps} FPS")).clicked() {
+                if ui
+                    .selectable_label(selected == Some(fps), format!("{fps} FPS"))
+                    .clicked()
+                {
                     api::session_set_custom_fps(id, fps);
                     ui.close();
                 }
