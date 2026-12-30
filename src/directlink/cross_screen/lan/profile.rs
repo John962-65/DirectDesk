@@ -174,6 +174,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_git_placeholder_allows_discovery_and_profile_reopen() -> ResultType<()> {
+        let home = tempfile::tempdir()?;
+        let marker = home.path().join(".git");
+        fs::create_dir(&marker)?;
+        let path = home.path().join(".config/directdesk/LanScreen");
+        let mut store = Store::open_in(path.clone())?;
+        store.save(Settings {
+            id: Some(Uuid::new_v4()),
+            enabled: true,
+            ..Settings::default()
+        })?;
+        drop(store);
+        assert!(Store::open_in(path)?.settings.enabled);
+        assert!(fs::read_dir(marker)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_repository_and_worktree_before_creating_a_profile() -> ResultType<()> {
+        let home = tempfile::tempdir()?;
+        let marker = home.path().join(".git");
+        let path = home.path().join(".config/directdesk/LanScreen");
+        fs::create_dir(&marker)?;
+        fs::write(marker.join("HEAD"), "ref: refs/heads/main")?;
+        assert!(Store::open_in(path.clone()).is_err());
+        assert!(!path.exists());
+        fs::remove_file(marker.join("HEAD"))?;
+        fs::remove_dir(&marker)?;
+        fs::write(marker, "gitdir: ../worktrees/desk")?;
+        assert!(Store::open_in(path.clone()).is_err());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
     fn restart_restores_direction_and_pin_but_no_address_or_private_key() -> ResultType<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("lan");

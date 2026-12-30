@@ -1,0 +1,32 @@
+diff --git a/crates/directlink-platform/src/lib.rs b/crates/directlink-platform/src/lib.rs
+--- a/crates/directlink-platform/src/lib.rs
++++ b/crates/directlink-platform/src/lib.rs
+@@ -40,6 +40,19 @@
+     )
+ }
+ 
++// An empty, ordinary .git directory can be a placeholder in the user's home.
++// Worktree files, symlinks and unreadable or nonempty markers stay protected.
++fn repository_marker(directory: &Path) -> bool {
++    let marker = directory.join(".git");
++    match marker.symlink_metadata() {
++        Ok(meta) if meta.is_dir() => {
++            !fs::read_dir(marker).is_ok_and(|mut entries| entries.next().is_none())
++        }
++        Ok(_) => true,
++        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
++    }
++}
++
+ pub fn private_dir(path: &Path) -> Result<PathBuf> {
+     let absolute = std::path::absolute(path)?;
+     let path = absolute.as_path();
+@@ -49,7 +62,7 @@
+     fs::create_dir_all(parent)?;
+     let parent = parent.canonicalize()?;
+     let path = parent.join(path.file_name().context("invalid profile directory")?);
+-    if path.ancestors().any(|p| p.join(".git").exists()) {
++    if path.ancestors().any(repository_marker) {
+         bail!("choose a private directory outside the source repository");
+     }
+     os::private_dir(&path)?;

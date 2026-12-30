@@ -34,6 +34,8 @@ impl Default for Lan {
 fn phase_label(phase: &str) -> &'static str {
     match phase {
         "idle" => "等待发现",
+        "port" => "局域网端口不可用",
+        "locked" => "等待桌面解锁",
         "starting" => "正在启动",
         "discovering" => "正在发现附近设备",
         "connecting" => "正在连接",
@@ -150,7 +152,7 @@ impl Lan {
             }
             theme::note(
                 ui,
-                "两台电脑接入同一局域网，分别开启此功能。完成首次核对后，可在登录桌面时自动重连。",
+                "两台电脑接入同一局域网并开启跨屏。用哪台电脑的鼠标，就在哪台电脑上发起配对。",
             );
             if let Some(name) = status["local"].as_str() {
                 ui.label(format!("本机 · {name}"));
@@ -163,6 +165,8 @@ impl Lan {
                         "login" => "请检查登录启动项权限",
                         "storage" => "无法保存跨屏设置",
                         "connect" => "连接失败，请检查局域网和防火墙",
+                        "declined" => "已拒绝配对，可在使用鼠标的一端重新发起。",
+                        "expired" => "配对请求已过期，请重新配对。",
                         _ => "暂时无法启动跨屏，请检查系统输入权限",
                     },
                 );
@@ -220,6 +224,7 @@ impl Lan {
                         theme::note(ui, format!("剩余 {left} 秒"));
                     }
                 });
+                theme::note(ui, "选择对方屏幕相对本机的位置，配对后用本机鼠标控制对方。");
                 theme::direction(ui, &mut self.edge);
                 for device in list(status, "nearby") {
                     ui.push_id(text(device, "id"), |ui| {
@@ -238,7 +243,16 @@ impl Lan {
                     });
                 }
                 if list(status, "nearby").is_empty() {
-                    theme::note(ui, "等待另一台电脑开启发现。");
+                    let hint = match phase {
+                        "idle" => "请在两端点击「重新发现」，每次搜索持续 120 秒。",
+                        "port" => "请检查 TCP 和 UDP 端口 45471 是否被占用。",
+                        "network" => "请将两台电脑连接到同一个局域网。",
+                        "discovering" => "等待对方开启发现。请确认两端的搜索倒计时都在进行。",
+                        _ => "",
+                    };
+                    if !hint.is_empty() {
+                        theme::note(ui, hint);
+                    }
                 }
             });
         }
@@ -297,9 +311,9 @@ impl Lan {
                 ui.label(format!("对方设备 · {}", text(pending, "name")));
                 ui.heading(text(pending, "code"));
                 let warning = if pending["edge"].is_null() {
-                    "确认后对方可控制本机鼠标，仅允许你信任的设备。"
+                    "对方的鼠标将控制本机。若想用本机鼠标，请拒绝并从本机发起配对。"
                 } else {
-                    "确认后本机可控制对方鼠标。"
+                    "本机的鼠标将控制对方。仅在两端验证码一致时确认。"
                 };
                 theme::note(ui, warning);
                 ui.checkbox(&mut self.login, "登录桌面后自动连接");

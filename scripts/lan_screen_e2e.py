@@ -42,6 +42,9 @@ def own_desktop(bundle, name):
     run(["mount", "-t", "tmpfs", "tmpfs", "/tmp"])
     home = Path("/tmp/desktop")
     home.mkdir()
+    if name == "desk":
+        # A home-directory placeholder must not block creation of LanScreen.
+        (home / ".git").mkdir()
     env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(home),
                XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
                XDG_SESSION_TYPE="x11", GDK_BACKEND="x11", LIBGL_ALWAYS_SOFTWARE="1",

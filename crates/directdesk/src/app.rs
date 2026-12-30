@@ -286,6 +286,9 @@ impl App {
                     "ssh" => Some("SSH 启动失败，请检查客户端和对端服务"),
                     "export_diagnostics" => Some("导出失败，请选择可写目录"),
                     "set_password" => Some("无法保存密码，请检查后台服务"),
+                    "lan_enable" => {
+                        Some("无法更新跨屏设置，请检查配置目录权限及其他 DirectDesk 窗口")
+                    }
                     "lan_confirm" | "lan_pair" => Some("跨屏请求已失效，请重新发现设备"),
                     "diagnose" => Some("体检失败，请检查隧道状态并重试"),
                     _ => Some("操作未完成，请检查权限、网络与设备状态"),
