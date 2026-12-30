@@ -79,7 +79,7 @@ diff --git a/webrtc/src/sctp_transport/mod.rs b/webrtc/src/sctp_transport/mod.rs
 diff --git a/sctp/src/timer/rtx_timer.rs b/sctp/src/timer/rtx_timer.rs
 --- a/sctp/src/timer/rtx_timer.rs
 +++ b/sctp/src/timer/rtx_timer.rs
-@@ -161,6 +161,34 @@
+@@ -161,6 +161,39 @@
      }
  }
  
@@ -90,10 +90,14 @@ diff --git a/sctp/src/timer/rtx_timer.rs b/sctp/src/timer/rtx_timer.rs
 +// original backoff. After the burst, resume exponential backoff.
 +fn desktop_interval(id: RtxTimerId, rto: u64, retries: usize) -> u64 {
 +    if matches!(id, RtxTimerId::T3RTX) && (RTO_MIN_NO_CC..=240).contains(&rto) {
-+        if retries < 6 {
-+            return calculate_next_timeout(rto, retries).min(240);
++        // Never retransmit sooner than the measured RTO. On a 100 ms
++        // path this gives another opportunity at 1.18 s, after a burst
++        // but before either endpoint can declare the path unavailable.
++        let cap = rto.max(180);
++        if retries < 8 {
++            return calculate_next_timeout(rto, retries).min(cap);
 +        }
-+        return calculate_next_timeout(240, retries - 5);
++        return calculate_next_timeout(cap, retries - 7);
 +    }
 +    calculate_next_timeout(rto, retries)
 +}
@@ -102,8 +106,9 @@ diff --git a/sctp/src/timer/rtx_timer.rs b/sctp/src/timer/rtx_timer.rs
 +#[test]
 +fn short_desktop_loss_gets_a_bounded_retry_before_standby() {
 +    use RtxTimerId::{T1Init, T3RTX};
-+    let schedule: Vec<_> = (0..8).map(|i| desktop_interval(T3RTX, 100, i)).collect();
-+    assert_eq!(schedule, [100, 200, 240, 240, 240, 240, 480, 960]);
++    let schedule: Vec<_> = (0..10).map(|i| desktop_interval(T3RTX, 100, i)).collect();
++    assert_eq!(schedule, [100, 180, 180, 180, 180, 180, 180, 180, 360, 720]);
++    assert_eq!(desktop_interval(T3RTX, 220, 7), 220);
 +    for (timer, rto) in [(T1Init, 100), (T3RTX, 400), (T3RTX, 500)] {
 +        for i in 0..12 {
 +            assert_eq!(desktop_interval(timer, rto, i), calculate_next_timeout(rto, i));
@@ -114,7 +119,7 @@ diff --git a/sctp/src/timer/rtx_timer.rs b/sctp/src/timer/rtx_timer.rs
  /// rtxTimerObserver is the interface to a timer observer.
  /// NOTE: Observers MUST NOT call start() or stop() method on rtxTimer
  /// from within these callbacks.
-@@ -224,6 +252,6 @@
+@@ -224,6 +257,6 @@
              let mut n_rtos = 0;
  
              loop {
