@@ -1987,6 +1987,12 @@ def main():
         "2",
     ]
     if args.id_mode in CLICK_MODES:
+        # Create the mount point inside a private /etc, including on fresh
+        # runners without a system DirectDesk installation.
+        cmd += ["--tmpfs", "/etc"]
+        for name in ("alternatives", "dbus-1", "fonts", "ld.so.cache", "machine-id",
+                     "nsswitch.conf", "passwd", "group", "hosts", "X11"):
+            cmd += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
         cmd += ["--tmpfs", "/etc/directdesk"]
     if args.id_mode in ("guest", "approval", *CLICK_MODES):
         # The connection manager serves both consent and file operations.

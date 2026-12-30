@@ -234,10 +234,10 @@ fn watch(
 }
 
 fn text_allowed(text: &str) -> bool {
-    !text.is_empty()
-        && !text.contains('\0')
-        && !text.contains("directlink://join")
-        && !(text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----"))
+    !(text.is_empty()
+        || text.contains('\0')
+        || text.contains("directlink://join")
+        || (text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----")))
 }
 
 fn read(board: &mut Clipboard) -> Result<Option<Update>> {

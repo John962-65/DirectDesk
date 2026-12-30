@@ -355,9 +355,8 @@ async fn start(
                         channel.send(Frame::Leave).await?;
                         state.borrow_mut().view.active = false;
                     }
-                    *source = Some(Source::start(*edge, *area, granted).map_err(|e| {
+                    *source = Some(Source::start(*edge, *area, granted).inspect_err(|_| {
                         issue(state, "busy");
-                        e
                     })?);
                 }
                 Desktop::Receiver(dest) if granted != with_keys => {

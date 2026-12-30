@@ -66,10 +66,7 @@ impl Changes {
                 }
                 Event::SelectionClear(_) => self.close_image(),
                 Event::SelectionRequest(req)
-                    if req.owner != self.window || req.selection != self.clipboard =>
-                {
-                    ()
-                }
+                    if req.owner != self.window || req.selection != self.clipboard => {}
                 other => {
                     if let Some(image) = &mut self.image {
                         image.handle(&self.conn, other)?;
