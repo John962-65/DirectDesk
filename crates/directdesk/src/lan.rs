@@ -77,6 +77,8 @@ impl Lan {
         let incoming = text(&files["transfer"], "stage") == "incoming";
         let prompt = if incoming {
             text(&files["transfer"], "id")
+        } else if files["copied"].is_array() {
+            text(files, "selection")
         } else {
             pending
         };
@@ -258,9 +260,50 @@ impl Lan {
         }
         if phase == "online" {
             let files = &status["files"];
+            let clip = &status["clipboard"];
+            theme::card(ui, |ui| {
+                let mut share = clip["enabled"] == true;
+                let available = clip["allowed"] == true && clip["peer"].is_boolean();
+                if ui
+                    .add_enabled(
+                        share || available,
+                        egui::Checkbox::new(&mut share, "共享剪贴板"),
+                    )
+                    .changed()
+                {
+                    backend.lan(
+                        "lan_clipboard",
+                        json!({"session":files["session"], "enabled":share}),
+                    );
+                }
+                let hint = if clip["allowed"] != true {
+                    "请先在「安全与访问」中允许剪贴板访问。"
+                } else if clip["peer"].is_null() {
+                    "等待对方支持剪贴板，请确认两端都已升级。"
+                } else if !share {
+                    "两端开启后，双向同步新复制的文字和截图。文件发送前需确认。"
+                } else if clip["peer"] != true {
+                    "等待对方开启共享剪贴板。"
+                } else if clip["active"] == true {
+                    "剪贴板已共享。文件复制后请确认发送，在对方选择「接收到剪贴板」后粘贴。"
+                } else {
+                    "正在连接系统剪贴板。"
+                };
+                theme::note(ui, hint);
+                if let Some(issue) = clip["notice"].as_str() {
+                    match issue {
+                        "skipped" => theme::note(ui, "内容过大或格式不支持，请用文件传输。"),
+                        "denied" => theme::note(ui, "请在两端的「安全与访问」中允许文件传输。"),
+                        "files" => theme::note(ui, "请等当前传输结束，再复制普通文件。"),
+                        "failed" => theme::note(ui, "系统剪贴板不可用，请重试或重新开启共享。"),
+                        _ => (),
+                    }
+                }
+            });
             theme::card(ui, |ui| {
                 theme::label(ui, "跨屏传文件");
-                let available = files["allowed"] == true
+                let available = clip["prompt"].is_null()
+                    && files["allowed"] == true
                     && files["transfer"].is_null()
                     && self.selection.is_none();
                 if ui
@@ -293,6 +336,10 @@ impl Lan {
                 if let Some(notice) = files["notice"].as_str() {
                     ui.label(match notice {
                         "received" => "文件已接收",
+                        "clipboard" if clip["notice"] == "pasted" => {
+                            "文件已就绪，可在文件管理器中粘贴。"
+                        }
+                        "clipboard" => "已接收文件",
                         "sent" => "文件已发送",
                         "cancelled" => "传输已取消",
                         _ => "传输中止，请重试",
@@ -344,6 +391,28 @@ impl Lan {
         if session.is_null() {
             return;
         }
+        let clip = &status["clipboard"];
+        if let Some(ticket) = clip["prompt"].as_str() {
+            egui::Modal::new("lan-clipboard".into()).show(ctx, |ui| {
+                theme::label(ui, &format!("与 {} 共享剪贴板", text(status, "peer")));
+                theme::note(
+                    ui,
+                    "双方开启后，新复制的文字和截图会自动发送给对方，可能包含密码等隐私。",
+                );
+                theme::note(ui, "仅对此配对生效，自动重连时继续共享。可随时取消勾选。");
+                ui.horizontal(|ui| {
+                    for (accept, label) in [(false, "取消"), (true, "允许共享剪贴板")] {
+                        if ui.button(label).clicked() {
+                            backend.lan(
+                                "lan_confirm_clipboard",
+                                json!({"session":session, "ticket":ticket, "accept":accept}),
+                            );
+                        }
+                    }
+                });
+            });
+            return;
+        }
         let transfer = &files["transfer"];
         if transfer["stage"] == "incoming" {
             egui::Modal::new("lan-receive".into()).show(ctx, |ui| {
@@ -362,6 +431,12 @@ impl Lan {
                             json!({"session":session,"id":transfer["id"]}),
                         );
                     }
+                    if clip["active"] == true && ui.button("接收到剪贴板").clicked() {
+                        backend.lan(
+                            "lan_accept_clipboard_files",
+                            json!({"session":session,"id":transfer["id"]}),
+                        );
+                    }
                     if theme::primary(ui, "保存到下载目录").clicked() {
                         backend.lan(
                             "lan_accept_files",
@@ -377,18 +452,33 @@ impl Lan {
                         }
                     }
                 });
+                if clip["active"] == true {
+                    theme::note(
+                        ui,
+                        "接收到剪贴板的文件为临时副本，请在再次复制或断开跨屏前粘贴。",
+                    );
+                }
             });
-        } else if let Some(paths) = self
-            .selection
-            .as_ref()
-            .filter(|_| !files["selection"].is_null())
+        } else if !files["selection"].is_null()
+            && (self.selection.is_some() || files["copied"].is_array())
         {
+            let paths = if files["copied"].is_array() {
+                &[][..]
+            } else {
+                self.selection.as_deref().unwrap_or_default()
+            };
             let mut sent = false;
             egui::Modal::new("lan-send".into()).show(ctx, |ui| {
                 theme::label(ui, &format!("发送至 {}", text(status, "peer")));
+                if files["copied"].is_array() {
+                    theme::note(ui, "已复制以下文件，确认后发送给对方。");
+                }
                 egui::ScrollArea::vertical()
                     .max_height(200.)
                     .show(ui, |ui| {
+                        for name in list(files, "copied").iter().filter_map(Value::as_str) {
+                            ui.label(name);
+                        }
                         for path in paths {
                             ui.label(
                                 path.file_name()
@@ -442,7 +532,8 @@ impl Lan {
         (files["allowed"] == true
             && self.selection.is_none()
             && files["transfer"].is_null()
-            && files["selection"].is_null())
+            && files["selection"].is_null()
+            && self.status["clipboard"]["prompt"].is_null())
         .then_some((
             crate::drop_zone::Destination::Lan(id),
             files["edge_drop"] == true,

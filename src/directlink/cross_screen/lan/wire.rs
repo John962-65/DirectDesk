@@ -39,6 +39,7 @@ pub enum Frame {
         files: bool,
     },
     Files(super::files::Message),
+    Clipboard(super::clipboard::Message),
     Leave,
     Mouse {
         mask: i32,

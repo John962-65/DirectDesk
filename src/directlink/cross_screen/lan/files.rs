@@ -36,7 +36,7 @@ pub struct Item {
     size: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::directlink) struct Selection {
     path: PathBuf,
@@ -137,6 +137,36 @@ struct Transfer {
     last: Instant,
 }
 
+// These paths exist only on the receiving computer. Clipboard pastes always
+// copy regular files from this private directory, never from a remote URI.
+pub(super) struct ClipboardFiles {
+    dir: tempfile::TempDir,
+    names: Vec<String>,
+}
+
+impl ClipboardFiles {
+    pub(super) fn new(names: Vec<String>) -> ResultType<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("DirectDesk-paste-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self {
+            dir: builder.tempdir()?,
+            names,
+        })
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.names
+            .iter()
+            .map(|name| self.dir.path().join(name).to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub struct Files {
     pub session: Option<Uuid>,
@@ -146,7 +176,12 @@ pub struct Files {
     // Local chooser and confirmation hold a short lease. A shared mouse may
     // open the picker but cannot select files or approve a transfer with it.
     selection: Option<(Uuid, Instant)>,
+    copied: Option<Vec<Selection>>,
+    // Close handles before dropping a temporary destination on disconnect.
     transfer: Option<Transfer>,
+    sending_clipboard: Option<Uuid>,
+    receiving_clipboard: Option<ClipboardFiles>,
+    ready_clipboard: Option<ClipboardFiles>,
     next: Option<Message>,
     notice: Option<&'static str>,
 }
@@ -165,6 +200,7 @@ impl Files {
             "session":self.session, "edge_drop":self.edge && available,
             "choose":self.choose && available,
             "selection":self.selection.map(|(ticket,_)|ticket),
+            "copied":self.copied.as_ref().map(|items| items.iter().filter_map(|s|s.path.file_name()?.to_str()).collect::<Vec<_>>()),
             "allowed":self.can_send, "notice":self.notice,
             "transfer":self.transfer.as_ref().map(|t|json!({
                 "id":t.id,"items":t.items,"done":t.done,"total":t.total,
@@ -203,6 +239,7 @@ impl Files {
     pub fn end_selection(&mut self, session: Uuid, ticket: Uuid) {
         if self.session == Some(session) && self.selection.is_some_and(|(id, _)| id == ticket) {
             self.selection = None;
+            self.copied = None;
         }
     }
 
@@ -223,6 +260,12 @@ impl Files {
                 && self.next.is_none(),
             "file sharing inactive"
         );
+        let selected = if let Some(copied) = &self.copied {
+            ensure!(selected.is_empty(), "clipboard selection changed");
+            copied.clone()
+        } else {
+            selected
+        };
         ensure!((1..=128).contains(&selected.len()), "invalid selection");
         let mut sources = VecDeque::new();
         let mut items = Vec::new();
@@ -274,6 +317,7 @@ impl Files {
             "file list too large"
         );
         self.selection = None;
+        self.sending_clipboard = self.copied.take().map(|_| id);
         self.next = Some(offer);
         self.notice = None;
         self.transfer = Some(Transfer {
@@ -285,6 +329,72 @@ impl Files {
             last: Instant::now(),
         });
         Ok(())
+    }
+
+    pub fn review_copy(&mut self, paths: Vec<String>) -> ResultType<()> {
+        ensure!((1..=128).contains(&paths.len()), "invalid count");
+        let mut items = Vec::new();
+        for path in paths {
+            let path = PathBuf::from(path);
+            ensure!(
+                local(&path)
+                    && path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(safe_name),
+                "local files required"
+            );
+            let meta = path.symlink_metadata()?;
+            ensure!(meta.is_file(), "regular files required");
+            items.push(Selection {
+                path,
+                size: meta.len(),
+            });
+        }
+        self.begin_selection(self.session.ok_or_else(|| anyhow!("offline"))?)?;
+        self.copied = Some(items);
+        Ok(())
+    }
+
+    pub fn accept_to_clipboard(&mut self, session: Uuid, id: Uuid) -> ResultType<()> {
+        let transfer = self
+            .transfer
+            .as_ref()
+            .filter(|t| t.id == id && matches!(t.stage, Stage::Incoming))
+            .ok_or_else(|| anyhow!("expired offer"))?;
+        let names = transfer
+            .items
+            .iter()
+            .map(|item| item.name.clone())
+            .collect();
+        let files = ClipboardFiles::new(names)?;
+        self.accept(session, id, Some(files.dir.path().to_owned()))?;
+        self.receiving_clipboard = Some(files);
+        Ok(())
+    }
+
+    pub fn take_clipboard(&mut self) -> Option<ClipboardFiles> {
+        self.ready_clipboard.take()
+    }
+
+    pub fn discard_copy(&mut self) {
+        if self.copied.take().is_some() {
+            self.selection = None;
+        }
+    }
+
+    pub fn stop_clipboard(&mut self) {
+        self.discard_copy();
+        let sending = self.sending_clipboard.take();
+        if self.receiving_clipboard.is_some()
+            || self
+                .transfer
+                .as_ref()
+                .is_some_and(|t| Some(t.id) == sending)
+        {
+            self.abort("cancelled");
+        }
+        self.ready_clipboard = None;
     }
 
     pub fn accept(
@@ -338,6 +448,8 @@ impl Files {
     fn abort(&mut self, notice: &'static str) {
         if let Some(t) = self.transfer.take() {
             self.next = Some(Message::Cancel(t.id));
+            drop(t);
+            self.receiving_clipboard = None;
             self.notice = Some(notice);
         }
     }
@@ -345,6 +457,7 @@ impl Files {
     pub fn maintain(&mut self) {
         if !allowed() {
             self.selection = None;
+            self.copied = None;
             self.abort("denied");
         }
         if self
@@ -352,6 +465,7 @@ impl Files {
             .is_some_and(|(_, since)| since.elapsed() >= DEADLINE)
         {
             self.selection = None;
+            self.copied = None;
         }
         if self
             .transfer
@@ -445,7 +559,12 @@ impl Files {
                 if t.finish().is_ok() {
                     self.transfer = None;
                     self.next = Some(Message::Received(id));
-                    self.notice = Some("received");
+                    self.ready_clipboard = self.receiving_clipboard.take();
+                    self.notice = Some(if self.ready_clipboard.is_some() {
+                        "clipboard"
+                    } else {
+                        "received"
+                    });
                 } else {
                     self.abort("failed");
                 }
@@ -456,6 +575,7 @@ impl Files {
             }
             Message::Cancel(id) if id == t.id => {
                 self.transfer = None;
+                self.receiving_clipboard = None;
                 self.notice = Some("cancelled");
             }
             _ => {} // In-flight records from a previously cancelled operation.
@@ -632,6 +752,53 @@ mod tests {
         files.selection = Some((ticket, Instant::now() - DEADLINE));
         files.maintain();
         assert!(!files.block_input());
+    }
+
+    #[test]
+    fn clipboard_requires_confirmation_and_revocation_cleans_both_stages() -> ResultType<()> {
+        let session = Uuid::new_v4();
+        let mut files = Files::new(session);
+        files.can_send = true;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("本机 #10%.txt");
+        std::fs::write(&path, b"example")?;
+        assert!(files
+            .review_copy(vec![dir.path().to_string_lossy().into_owned()])
+            .is_err());
+        files.review_copy(vec![path.to_string_lossy().into_owned()])?;
+        let ticket = files.selection.unwrap().0;
+        assert!(files.block_input() && !files.pending());
+        assert!(!files
+            .snapshot()
+            .to_string()
+            .contains(dir.path().to_string_lossy().as_ref()));
+        assert!(files.send(session, Uuid::new_v4(), vec![]).is_err());
+        files.send(session, ticket, vec![])?;
+        let Some(Frame::Files(offer)) = files.outbound() else {
+            panic!()
+        };
+        let mut receiver = Files::new(session);
+        receiver.inbound(offer)?;
+        let id = receiver.transfer.as_ref().unwrap().id;
+        assert!(receiver.accept_to_clipboard(Uuid::new_v4(), id).is_err());
+        receiver.accept_to_clipboard(session, id)?;
+        let staging = receiver
+            .receiving_clipboard
+            .as_ref()
+            .unwrap()
+            .dir
+            .path()
+            .to_owned();
+        assert!(staging.exists());
+        files.stop_clipboard();
+        receiver.stop_clipboard();
+        assert!(!staging.exists());
+        assert!(files.transfer.is_none() && receiver.transfer.is_none());
+        assert!(
+            matches!(files.outbound(), Some(Frame::Files(Message::Cancel(cancelled))) if cancelled == id)
+        );
+        assert_eq!(std::fs::read(path)?, b"example");
+        Ok(())
     }
 
     #[test]

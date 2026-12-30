@@ -1,5 +1,6 @@
 //! Local, consent-based pointer sharing. Only the interactive Flutter engine
 //! can configure this actor. Its commands are never forwarded to the service.
+mod clipboard;
 mod discovery;
 mod files;
 mod input;
@@ -56,6 +57,19 @@ pub(in crate::directlink) enum Request {
     },
     Direction {
         edge: Edge,
+    },
+    Clipboard {
+        session: Uuid,
+        enabled: bool,
+    },
+    ConfirmClipboard {
+        session: Uuid,
+        ticket: Uuid,
+        accept: bool,
+    },
+    AcceptClipboardFiles {
+        session: Uuid,
+        id: Uuid,
     },
     BeginSelection {
         session: Uuid,
@@ -118,6 +132,7 @@ struct View {
     pending: Option<Pending>,
     active: bool,
     files: files::Files,
+    clipboard: clipboard::Share,
 }
 
 impl View {
@@ -127,6 +142,11 @@ impl View {
         self.pending = None;
         self.active = false;
         self.files = files::Files::default();
+        self.clipboard = clipboard::Share::default();
+    }
+
+    fn block_input(&self) -> bool {
+        self.files.block_input() || self.clipboard.block_input()
     }
 
     fn discovering(&self) -> bool {
@@ -167,6 +187,7 @@ impl View {
             "discovery":self.discover_until.filter(|_|self.discovering()).map(remaining),
             "nearby":nearby,
             "files":self.files.snapshot(),
+            "clipboard":self.clipboard.snapshot(settings.clipboard),
             "pending":self.pending.as_ref().map(|p|json!({
                 "ticket":p.ticket,"code":p.code,"name":p.pair.peer.label(),
                 "edge":p.pair.edge,"seconds":remaining(p.until),"approved":p.decision==Some(true),
@@ -196,6 +217,7 @@ impl Model {
                 settings.enabled = enabled;
                 if !enabled {
                     settings.login = false;
+                    settings.clipboard = false;
                 }
                 self.store.save(settings)?;
                 if enabled && settings.pair.is_none() {
@@ -262,7 +284,52 @@ impl Model {
                 self.store.save(settings)?;
                 restart = true;
             }
-            Request::BeginSelection { session } => view.files.begin_selection(session)?,
+            Request::Clipboard { session, enabled } => {
+                ensure!(
+                    view.files.session == Some(session) && settings.pair.is_some(),
+                    "expired connection"
+                );
+                if enabled {
+                    ensure!(!settings.clipboard && !view.block_input(), "clipboard busy");
+                    view.clipboard.begin()?;
+                } else {
+                    view.clipboard.stop(&mut view.files);
+                    // A failed disk write must not restart clipboard sharing on the next tick.
+                    self.store.settings.clipboard = false;
+                    settings.clipboard = false;
+                    if self.store.save(settings).is_err() {
+                        view.issue = Some("storage");
+                        return Err(anyhow!("clipboard preference could not be saved"));
+                    }
+                }
+            }
+            Request::ConfirmClipboard {
+                session,
+                ticket,
+                accept,
+            } => {
+                ensure!(
+                    view.files.session == Some(session) && settings.pair.is_some(),
+                    "expired connection"
+                );
+                view.clipboard.confirm(ticket)?;
+                if accept {
+                    ensure!(clipboard::allowed(), "clipboard disabled");
+                    settings.clipboard = true;
+                    self.store.save(settings)?;
+                }
+            }
+            Request::AcceptClipboardFiles { session, id } => {
+                ensure!(
+                    settings.clipboard && view.clipboard.active(),
+                    "clipboard unavailable"
+                );
+                view.files.accept_to_clipboard(session, id)?;
+            }
+            Request::BeginSelection { session } => {
+                ensure!(!view.clipboard.block_input(), "pending consent");
+                view.files.begin_selection(session)?;
+            }
             Request::EndSelection { session, ticket } => view.files.end_selection(session, ticket),
             Request::SendFiles {
                 session,

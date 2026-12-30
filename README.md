@@ -104,6 +104,10 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 4. 从所选屏幕边缘停留约 180 毫秒跨过去，沿接缝移回。断网后释放鼠标，恢复同一网段后自动连接。可在任一端暂停或 **取消配对**。换控制方向或更换设备时，先在两端解除配对。
 5. 要传文件，在控制端按住文件拖向选定边缘，投放区出现后松手。也可以从任一端的 **鼠标跨屏 → 选择文件** 发起。核对文件名后点 **确认发送**。接收方在本机选择保存目录或点 **保存到下载目录**。Wayland 请使用文件选择按钮。单次最多 128 个普通文件，已有同名文件时需另选目录。文件选择和接收确认期间，共享鼠标暂停操作接收端，请用本机输入设备确认。
 
+6. 互通剪贴板时，两台电脑都升级后，在 **鼠标跨屏 → 共享剪贴板** 分别用本机鼠标确认。看到 **剪贴板已共享** 后，在任一端复制文字或截图，在另一端按 Ctrl+V（macOS 用 ⌘V）粘贴。仅同步开启后新复制的内容。文字上限 1 MiB，截图每边最多 8192 像素且解码后的 RGBA 数据最多 64 MiB。
+7. 在文件管理器复制普通文件，核对弹窗后点 **确认发送**，另一端点 **接收到剪贴板**。看到 **文件已就绪** 后，在目标文件夹粘贴。再次复制、关闭共享或断线会清理接收端的临时副本。需要保留时也可直接保存到目录。
+8. 共享默认关闭。两端同意后，仅对此配对自动恢复。复制的密码等隐私文本也可能同步，任何一端取消勾选即可停止。若一端仍为老版本，可继续使用鼠标跨屏和原有文件传输。
+
 仅在可互访、允许广播的同一 IPv4 本地网段使用，防火墙需允许 DirectDesk 在受信任局域网使用 UDP 和 TCP 45471。访客网络的设备隔离可能阻止发现。每次连接一对电脑。macOS 需要辅助功能权限，Linux Wayland 需要桌面门户授权，系统可能在重新登录后再次询问。
 
 ### 远控会话中的鼠标跨屏与文件传输
@@ -202,6 +206,8 @@ DirectDesk tries the private path for up to three seconds before login. If the f
 Cancelling login or closing the last session releases the temporary forward while preserving the port preference for next time. The tab reports the active path. A failed private check, an unavailable forward, a legacy host or a force-relay setting keeps the native ID session and its normal authentication. Native ID connections may use a relay. Use the paired device card to connect independently of the ID service or to restrict a request to the overlay.
 
 **Independent LAN mouse sharing.** Enable **鼠标跨屏** (LAN mouse) on both computers on the same local IPv4 subnet. Wired and wireless links can mix. On the computer with the mouse, select the other computer and its physical direction. Compare the ten digits on both displays and confirm on both within 60 seconds. Keep **登录桌面后自动连接** (Connect at login) enabled on both for a minimized launch and automatic reconnect after desktop login. Discovery lasts two minutes and can be restarted. Allow local UDP broadcasts and TCP on port 45471 on the trusted LAN. No ID server, private network membership or video session is required. Either user can pause or remove the pair. Only one controller and one receiving desktop are active. OS input permissions may require another prompt.
+
+With both desktops upgraded, enable **共享剪贴板** (Share clipboard) and confirm locally on each computer. Only new copies sync. After **剪贴板已共享** appears, copy text (up to 1 MiB) or a screenshot (up to 8192 pixels per side and 64 MiB of RGBA data) on either desktop and paste on the other. For regular files, confirm the list at the source, choose **接收到剪贴板** on the destination and paste in a file manager before copying again, disconnecting or disabling sharing. Clipboard sharing defaults to off. Both choices persist for this pair. Copied passwords may travel too. Either user can turn sharing off.
 
 Drag files to the chosen edge on the controlling desktop and release over the drop target. Either computer can also choose **选择文件** (Choose files). Confirm the list on the sender and choose a destination on the receiver using its own input devices. Each transfer accepts up to 128 regular files. Choose another directory if a file already exists. On Wayland, use the file picker.
 

@@ -1,5 +1,6 @@
 use super::super::Status;
 use super::{
+    clipboard,
     discovery::{self, Discovery, Endpoint},
     input::{PointerReceiver, Source, SILENCE},
     profile::{self, Device, Pair, Settings},
@@ -244,6 +245,7 @@ async fn authorize(
     );
     let next = Settings {
         pair: Some(pair),
+        clipboard: false,
         login: pending.login,
         ..settings
     };
@@ -316,10 +318,14 @@ async fn start(
     phase(state, "online");
     state.borrow_mut().view.files = super::files::Files::new(Uuid::new_v4());
     let mut last = Instant::now();
+    let mut advertised = None;
+    let mut clipboard_tick = interval(Duration::from_millis(35));
+    clipboard_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut checks = interval(Duration::from_millis(450));
     checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         let writing = state.borrow().view.files.pending();
+        let copying = state.borrow().view.clipboard.pending();
         tokio::select! {
             // Expired leases and interactive input take precedence over bulk data.
             biased;
@@ -340,7 +346,7 @@ async fn start(
                     }
                     Desktop::Receiver(dest) => {
                         dest.check()?;
-                        if state.borrow().view.files.block_input() {
+                        if state.borrow().view.block_input() {
                             timeout(SECOND, dest.pause()).await??;
                             state.borrow_mut().view.active = false;
                         }
@@ -352,6 +358,18 @@ async fn start(
                     return Ok(());
                 }
                 channel.send(Frame::Alive { files: super::files::allowed() }).await?;
+            }
+            _ = clipboard_tick.tick() => {
+                let sharing = state.borrow().store.settings.clipboard && clipboard::allowed();
+                {
+                    let view = &mut state.borrow_mut().view;
+                    view.clipboard.maintain(sharing, &mut view.files);
+                    view.clipboard.poll(&mut view.files);
+                }
+                if advertised != Some(sharing) {
+                    channel.send(clipboard::advertise(sharing)).await?;
+                    advertised = Some(sharing);
+                }
             }
             event = desktop.event() => {
                 let Some(frame) = event else {
@@ -374,9 +392,18 @@ async fn start(
                 if let Frame::Alive { files } = frame {
                     last = Instant::now();
                     state.borrow_mut().view.files.can_send = files && super::files::allowed();
+                } else if let Frame::Clipboard(message) = frame {
+                    state.borrow_mut().view.clipboard.inbound(message);
                 } else if let Frame::Files(message) = frame {
+                    if let super::files::Message::Progress {id,received} = &message {
+                        if id.is_nil() {
+                            let view = &mut state.borrow_mut().view;
+                            view.clipboard.set_peer(*received == 1, &mut view.files);
+                            continue;
+                        }
+                    }
                     state.borrow_mut().view.files.inbound(message)?;
-                    if state.borrow().view.files.block_input() {
+                    if state.borrow().view.block_input() {
                         if let Desktop::Receiver(dest) = &mut desktop {
                             timeout(SECOND, dest.pause()).await??;
                             state.borrow_mut().view.active = false;
@@ -386,11 +413,17 @@ async fn start(
                     ensure!(allowed(false), "input disabled");
                     // Approval must be performed locally. A sender cannot use
                     // the shared pointer to accept its own file offer.
-                    let blocked = state.borrow().view.files.block_input();
+                    let blocked = state.borrow().view.block_input();
                     let active = timeout(SECOND, dest.event(frame, blocked)).await??;
                     state.borrow_mut().view.active = active;
                 } else {
                     return Err(anyhow!("unexpected direction"));
+                }
+            }
+            _ = tokio::task::yield_now(), if copying => {
+                let frame = state.borrow_mut().view.clipboard.outbound();
+                if let Some(frame) = frame {
+                    channel.send(frame).await?;
                 }
             }
             _ = tokio::task::yield_now(), if writing => {

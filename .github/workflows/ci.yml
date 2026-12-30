@@ -183,6 +183,9 @@ jobs:
           features=$(python ../../scripts/build_backend.py --print-features)
           cargo test --locked --release --lib --features "$features" -- directlink:: native:: platform::gtk_sudo:: client::video_pipeline:: server::video_qos:: client::io_loop::tests:: client::login_method::
           cargo test --locked --release --lib -p directlink-core -p directlink-bridge -p directlink-platform
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cargo test --locked --release --lib --features "$features" -- --ignored --exact directlink::cross_screen::lan::clipboard::worker::tests::hosted_windows_clipboard_round_trip
+          fi
           if [[ "$RUNNER_OS" == Linux ]]; then
             cargo test --locked --release -p scrap --features hwcodec --lib -- video_locality:: x11::capturer::changes::
           fi

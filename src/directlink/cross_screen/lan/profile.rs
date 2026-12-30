@@ -60,6 +60,8 @@ pub struct Settings {
     pub pair: Option<Pair>,
     pub enabled: bool,
     pub login: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard: bool,
 }
 
 impl Settings {
@@ -107,6 +109,10 @@ impl Store {
             !(settings.enabled || settings.login || settings.pair.is_some())
                 || settings.id.is_some(),
             "missing device"
+        );
+        ensure!(
+            !settings.clipboard || settings.pair.is_some(),
+            "clipboard requires pairing"
         );
         Ok(Self {
             dir,
@@ -209,6 +215,18 @@ mod tests {
     }
 
     #[test]
+    fn old_profiles_keep_clipboard_disabled() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"id":null,"pair":null,"enabled":false,"login":false}"#)
+                .unwrap();
+        assert!(!settings.clipboard);
+        assert!(serde_json::to_value(settings)
+            .unwrap()
+            .get("clipboard")
+            .is_none());
+    }
+
+    #[test]
     fn restart_restores_direction_and_pin_but_no_address_or_private_key() -> ResultType<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("lan");
@@ -230,6 +248,7 @@ mod tests {
             pair: Some(pair),
             enabled: true,
             login: false,
+            clipboard: true,
         })?;
         drop(store);
         let bytes = platform::read_private(&dir.join("settings.json"))?;
@@ -238,6 +257,7 @@ mod tests {
             assert!(!text.contains(&format!("\"{key}\"")));
         }
         let store = Store::open_in(dir)?;
+        assert!(store.settings.clipboard);
         let pair = store.settings.pair.unwrap();
         assert_eq!(pair.edge, Some(Edge::Left));
         assert_eq!(pair.peer, peer);

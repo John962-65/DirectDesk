@@ -118,7 +118,7 @@ pub(super) fn read(id: SessionID) -> ResultType<String> {
 }
 
 #[cfg(not(windows))]
-fn copied() -> ResultType<Vec<String>> {
+pub(super) fn copied() -> ResultType<Vec<String>> {
     use arboard::{Clipboard, ClipboardData, ClipboardFormat};
     let values = Clipboard::new()
         .and_then(|mut c| c.get_formats(&[ClipboardFormat::FileUrl]))
@@ -133,7 +133,7 @@ fn copied() -> ResultType<Vec<String>> {
 }
 
 #[cfg(windows)]
-fn copied() -> ResultType<Vec<String>> {
+pub(super) fn copied() -> ResultType<Vec<String>> {
     use std::ptr::null_mut;
     use winapi::um::{
         shellapi::{DragQueryFileW, HDROP},

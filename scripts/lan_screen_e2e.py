@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -113,6 +114,125 @@ def digests(paths):
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 
 
+def selection(kind):
+    """Read only a synthetic selection inside this login's private X server."""
+    from PIL import Image
+    from urllib.parse import unquote, urlsplit
+    mime = {"text": "UTF8_STRING", "image": "image/png", "files": "text/uri-list"}[kind]
+    try:
+        data = run(["xclip", "-selection", "clipboard", "-out", "-target", mime])
+    except subprocess.CalledProcessError:
+        return False
+    if kind == "files":
+        paths = []
+        for line in data.decode().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            uri = urlsplit(line)
+            assert uri.scheme == "file" and not uri.netloc
+            path = Path(unquote(uri.path))
+            assert path.parent.name.startswith("DirectDesk-paste-")
+            assert path.parent.stat().st_mode & 0o077 == 0
+            paths.append(path)
+        return digests(paths)
+    if kind == "image":
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return False
+        data = Image.open(io.BytesIO(data)).convert("RGBA").tobytes()
+    return hashlib.sha256(data).hexdigest()
+
+
+def copy_selection(stack, kind):
+    from PIL import Image
+    if kind == "image":
+        pixels = secrets.token_bytes(320 * 190 * 4)
+        output = io.BytesIO()
+        Image.frombytes("RGBA", (320, 190), pixels).save(output, "PNG")
+        mime, data = "image/png", output.getvalue()
+        expected = hashlib.sha256(pixels).hexdigest()
+    elif kind == "files":
+        paths = []
+        for index, size in enumerate((0, 1024 * 128 + 7)):
+            path = Path.home() / f"剪贴板 {index} #100%.bin"
+            path.write_bytes(secrets.token_bytes(size))
+            paths.append(path)
+        mime = "text/uri-list"
+        data = "".join(p.as_uri() + "\r\n" for p in paths).encode()
+        expected = digests(paths)
+    else:
+        mime = "UTF8_STRING"
+        prefix = "directlink://join?" if kind == "invite" else "跨屏\n✓ "
+        data = (prefix + secrets.token_hex(20)).encode()
+        expected = hashlib.sha256(data).hexdigest()
+    source = Path.home() / "test-selection"
+    source.write_bytes(data)
+    background(stack, ["xclip", "-quiet", "-selection", "clipboard", "-target", mime, str(source)])
+    wait("local X11 copy", lambda: subprocess.run(
+        ["xclip", "-out", "-selection", "clipboard", "-target", mime],
+        capture_output=True, timeout=3).stdout == data, 5)
+    return expected
+
+
+def clipboard_test(desk, other):
+    for node in (desk, other):
+        node("see", "两端开启后")
+    original = other("copy", "text")
+    desk("click", "共享剪贴板", True)
+    desk("click", "取消", True)
+    desk("see", "两端开启后")
+    desk("click", "共享剪贴板", True)
+    desk("click", "允许共享剪贴板")
+    desk("see", "等待对方开启")
+    before = desk("copy", "text")
+    other("click", "共享剪贴板", True)
+    other("click", "允许共享剪贴板")
+    for node in (desk, other):
+        node("see", "剪贴板已共享")
+    time.sleep(.5)
+    assert other("paste", "text") == original and desk("paste", "text") == before
+    desk("copy", "invite")
+    time.sleep(.5)
+    assert other("paste", "text") == original
+    print("Clipboard consent on both sides, old selections and private invite excluded", flush=True)
+    for src, dst in ((desk, other), (other, desk)):
+        for kind in ("text", "image"):
+            expected = src("copy", kind)
+            wait(f"shared {kind}", lambda: dst("paste", kind) == expected, 10)
+            assert src("paste", kind) == expected
+    for _ in range(5):
+        latest = desk("copy", "text")
+    wait("last rapid copy wins", lambda: other("paste", "text") == latest, 6)
+    print("Bidirectional system clipboard, UTF-8, rapid copies and exact screenshot pixels passed", flush=True)
+
+    desk("copy", "files")
+    desk("see", "确认发送", True)
+    assert not other("visible", "拒绝接收")
+    desk("click", "确认发送", True)
+    other("click", "拒绝接收")
+    desk("see", "传输已取消")
+    assert not other("temp_files") and not other("downloads")
+    for src, dst in ((desk, other), (other, desk)):
+        expected = src("copy", "files")
+        src("click", "确认发送", True)
+        dst("click", "接收到剪贴板", True)
+        dst("see", "文件已就绪")
+        assert dst("paste", "files") == expected and not dst("downloads")
+        assert not dst("visible", "确认发送", True)
+        text = dst("copy", "text")
+        wait("file clipboard replaced", lambda: not dst("temp_files"), 5)
+        wait("text after file paste", lambda: src("paste", "text") == text, 5)
+    print("Local file refusal, two-way file clipboard, hashes and staging cleanup passed", flush=True)
+    other("click", "共享剪贴板", True)
+    desk("see", "等待对方开启")
+    local = other("copy", "text")
+    remote = desk("copy", "text")
+    time.sleep(.5)
+    assert other("paste", "text") == local and desk("paste", "text") == remote
+    desk("click", "共享剪贴板", True)
+    desk("see", "两端开启后")
+    print("Either side can stop clipboard sharing without breaking mouse input", flush=True)
+
+
 def desktop(bundle, side):
     isolated()
 
@@ -180,7 +300,7 @@ def desktop(bundle, side):
                     if files:
                         assert files[0].stat().st_mode & 0o077 == 0
                         profile = json.loads(files[0].read_text())
-                        assert not set(profile).difference({"enabled", "login", "pair", "id"})
+                        assert not set(profile).difference({"enabled", "login", "pair", "id", "clipboard"})
                         data = bool(profile["pair"])
                     else:
                         data = False
@@ -189,6 +309,12 @@ def desktop(bundle, side):
                              "正在验证","允许本地网络","局域网端口","等待桌面","已锁定","请连接",
                              "权限已禁用","已取消","正在读取","正在使用中","已失效","已过期"]
                     data = [word for word in known if screen.find(word)]
+                elif op == "copy":
+                    data = copy_selection(stack, *args)
+                elif op == "paste":
+                    data = selection(*args)
+                elif op == "temp_files":
+                    data = len(list(Path("/tmp").glob("DirectDesk-paste-*")))
                 elif op == "drop":
                     wins = run(["xdotool", "search", "--onlyvisible", "--pid",
                                 str(client.pid), "--name", ".+"]).splitlines()
@@ -355,10 +481,12 @@ def test(bundle):
         for node in (desk, other):
             node("open")
         ready()
+        clipboard_test(desk, other)
+
         def offer(case):
             expected = desk("drop", case)
             assert not other("visible", "拒绝接收")
-            desk("click", "确认发送")
+            desk("click", "确认发送", True)
             other("see", "拒绝接收")
             assert not other("downloads")
             return expected
