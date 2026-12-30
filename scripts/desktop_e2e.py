@@ -413,13 +413,31 @@ def check_file_clipboard(screen, win, remote_display, root):
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk
+import sys
 window = Gtk.Window(title="DirectDeskPaste")
 window.set_default_size(608, 440)
+# File managers advertise a URI list alongside a text representation.
+# A late text notification must not replace the received file selection.
+clip_atom = Gdk.SELECTION_CLIPBOARD
+Gtk.selection_add_target(window, clip_atom, Gdk.Atom.intern("text/uri-list", False), 0)
+Gtk.selection_add_target(window, clip_atom, Gdk.Atom.intern("UTF8_STRING", False), 1)
+def provide(widget, data, target, timestamp):
+    if target == 0:
+        data.set_uris([sys.argv[1]])
+    else:
+        data.set_text("file selection text fallback", -1)
+window.connect("selection-get", provide)
 def on_key(widget, event):
     if event.keyval in (Gdk.KEY_Control_L, Gdk.KEY_Control_R):
         return False
+    if event.keyval == Gdk.KEY_F6:
+        Gtk.selection_owner_set(window, clip_atom, Gdk.CURRENT_TIME)
+        print("local", flush=True)
+        return True
     if event.state & Gdk.ModifierType.CONTROL_MASK:
         if event.keyval in (Gdk.KEY_v, Gdk.KEY_c):
+            if event.keyval == Gdk.KEY_c:
+                Gtk.selection_owner_set(window, clip_atom, Gdk.CURRENT_TIME)
             print("paste" if event.keyval == Gdk.KEY_v else "copy", flush=True)
             return True
     print("other", flush=True)
@@ -466,16 +484,18 @@ Gtk.main()
             screen.wait("remote " + name, lambda: select.select([app.stdout], [], [], 0)[0], timeout=12)
             assert app.stdout.readline().strip() == name.encode(), "unexpected remote keystroke"
 
-        app = subprocess.Popen(["/usr/bin/python3", "-c", receiver], env=remote, stdout=subprocess.PIPE)
+        reverse = root / "反向传输.bin"
+        reverse.write_bytes(secrets.token_bytes(98431))
+        app = subprocess.Popen(["/usr/bin/python3", "-c", receiver, reverse.as_uri()],
+                               env=remote, stdout=subprocess.PIPE)
         scope.callback(app.wait, 5)
         scope.callback(app.terminate)
         window = run(["xdotool", "search", "--onlyvisible", "--sync", "--name",
                       "^DirectDeskPaste$"], env=remote).splitlines()[0]
         run(["xdotool", "windowfocus", "--sync", window.decode()], env=remote)
-        before, empty, reverse = root / "文件 #20%.bin", root / "empty.bin", root / "反向传输.bin"
+        before, empty = root / "文件 #20%.bin", root / "empty.bin"
         before.write_bytes(secrets.token_bytes(180037))
         empty.touch()
-        reverse.write_bytes(secrets.token_bytes(98431))
         use_files(scope, os.environ, [before, empty])
         screen.focus_editor(win, "工具")
         screen.focus_editor(win, "双向文件剪贴板")
@@ -488,11 +508,21 @@ Gtk.main()
         assert received, "paste fired before file publication"
         print("PASS viewer to host paste, Unicode list and empty file", flush=True)
 
+        # An independent host-side copy must not disclose its paths to
+        # the viewer through the ordinary text synchronization service.
+        run(["xdotool", "key", "--clearmodifiers", "F6"], env=remote)
+        expect_key("local")
+        time.sleep(1)
+        assert selection(os.environ) == [before, empty], "unsolicited file path text"
         run(["xdotool", "key", "--clearmodifiers", "--delay", "80", "ctrl+c"])
         expect_key("copy")
-        use_files(scope, remote, [reverse])
+        assert selection(remote) == [reverse]
+        assert run(["xclip", "-selection", "clipboard", "-t", "UTF8_STRING", "-o"],
+                   env=remote) == b"file selection text fallback"
         returned = screen.wait("host to viewer copy", lambda: verify(os.environ, [reverse]), timeout=12)
         screen.see("已复制到本机，可粘贴")
+        time.sleep(1)
+        assert verify(os.environ, [reverse]), "text sync replaced the received file list"
         screen.focus_editor(win, "工具")
         screen.focus_editor(win, "关闭剪贴板同步")
         screen.wait("temporary files cleared after revocation",

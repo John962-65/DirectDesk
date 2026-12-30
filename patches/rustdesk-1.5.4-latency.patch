@@ -645,3 +645,38 @@ diff --git a/src/server/video_service.rs b/src/server/video_service.rs
              {
                  deadline = Instant::now();
                  continue;
+diff --git a/src/clipboard.rs b/src/clipboard.rs
+--- a/src/clipboard.rs
++++ b/src/clipboard.rs
+@@ -65,7 +65,7 @@
+     ClipboardFormat::ImageRgba,
+     ClipboardFormat::ImagePng,
+     ClipboardFormat::ImageSvg,
+-    #[cfg(feature = "unix-file-copy-paste")]
++    #[cfg(any(feature = "unix-file-copy-paste", all(feature = "native", not(windows))))]
+     ClipboardFormat::FileUrl,
+     ClipboardFormat::Special(CLIPBOARD_FORMAT_EXCEL_XML_SPREADSHEET),
+     ClipboardFormat::Special(RUSTDESK_CLIPBOARD_OWNER_FORMAT),
+@@ -390,10 +390,19 @@
+     }
+ 
+     pub fn get(&mut self, side: ClipboardSide, force: bool) -> ResultType<Vec<ClipboardData>> {
++        // A file manager can advertise both files and plain text containing
++        // their paths. Text sync must never overwrite the staged files or
++        // leak a path when file sharing is disabled.
++        #[cfg(all(feature = "native", windows))]
++        {
++            use winapi::um::winuser::{IsClipboardFormatAvailable, CF_HDROP};
++            // SAFETY: the format query takes a constant, no clipboard handle.
++            if unsafe { IsClipboardFormatAvailable(CF_HDROP) } != 0 {
++                return Ok(vec![]);
++            }
++        }
+         let data = self.get_formats_filter(SUPPORTED_FORMATS, side, force)?;
+-        // We have a separate service named `file-clipboard` to handle file copy-paste.
+-        // We need to read the file urls because file copy may set the other clipboard formats such as text.
+-        #[cfg(feature = "unix-file-copy-paste")]
++        #[cfg(any(feature = "unix-file-copy-paste", all(feature = "native", not(windows))))]
+         {
+             if data.iter().any(|c| matches!(c, ClipboardData::FileUrl(_))) {
+                 return Ok(vec![]);
