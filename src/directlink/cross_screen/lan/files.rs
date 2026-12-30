@@ -117,12 +117,58 @@ struct Output {
     left: u64,
 }
 
+// The desktop clipboard also crosses high-RTT links. Sample one cumulative
+// acknowledgement per flight and expand only while the return delay stays
+// close to the unloaded offer/accept round trip. A slow receiver or a path
+// change must not fill the interactive channel with seconds of file data.
+// The standalone LAN channel keeps its original two-chunk limit.
+struct CopyWindow {
+    limit: u64,
+    min_rtt: Duration,
+    sample: Option<(u64, Instant)>,
+}
+
+impl CopyWindow {
+    const MAX: u64 = 16 * CHUNK as u64;
+
+    fn new(rtt: Duration) -> Self {
+        Self {
+            limit: WINDOW,
+            min_rtt: rtt,
+            sample: None,
+        }
+    }
+
+    fn sent(&mut self, end: u64, now: Instant) {
+        self.sample.get_or_insert((end, now));
+    }
+
+    fn acknowledge(&mut self, received: u64, now: Instant) {
+        let Some((end, sent)) = self.sample else {
+            return;
+        };
+        if received < end {
+            return;
+        }
+        self.sample = None;
+        let rtt = now.saturating_duration_since(sent);
+        self.min_rtt = self.min_rtt.min(rtt);
+        let queued = rtt - self.min_rtt;
+        if queued > Duration::from_millis(24) {
+            self.limit = (self.limit / 2).max(WINDOW);
+        } else if queued < Duration::from_millis(12) {
+            self.limit = (self.limit + WINDOW).min(Self::MAX);
+        }
+    }
+}
+
 enum Stage {
     Offered(VecDeque<Source>),
     Receiving(VecDeque<Output>),
     Sending {
         sources: VecDeque<Source>,
         acknowledged: u64,
+        flow: Option<CopyWindow>,
     },
     Incoming,
     Sent,
@@ -386,7 +432,7 @@ impl Files {
             let session = self.session.ok_or_else(|| anyhow!("offline"))?;
             self.accept_to_clipboard(session, id)
         } else {
-            self.inbound(message)
+            self.inbound_with_flow(message, true)
         }
     }
 
@@ -547,6 +593,10 @@ impl Files {
     }
 
     pub fn inbound(&mut self, message: Message) -> ResultType<()> {
+        self.inbound_with_flow(message, false)
+    }
+
+    fn inbound_with_flow(&mut self, message: Message, desktop: bool) -> ResultType<()> {
         if let Message::Offer { id, items } = message {
             ensure!(
                 !id.is_nil() && id != super::wire::KEYBOARD_ID,
@@ -592,6 +642,7 @@ impl Files {
                 t.stage = Stage::Sending {
                     sources: std::mem::take(files),
                     acknowledged: 0,
+                    flow: desktop.then(|| CopyWindow::new(t.last.elapsed())),
                 };
                 t.last = Instant::now();
             }
@@ -640,17 +691,25 @@ impl Files {
 
 impl Transfer {
     fn ready(&self) -> bool {
-        let Stage::Sending { acknowledged, .. } = self.stage else {
+        let Stage::Sending {
+            acknowledged,
+            ref flow,
+            ..
+        } = self.stage
+        else {
             return false;
         };
         if self.done == self.total {
             return acknowledged == self.done;
         }
-        self.done - acknowledged < WINDOW
+        self.done - acknowledged < flow.as_ref().map_or(WINDOW, |w| w.limit)
     }
 
     fn acknowledge(&mut self, received: u64) -> ResultType<()> {
-        let Stage::Sending { acknowledged, .. } = &mut self.stage else {
+        let Stage::Sending {
+            acknowledged, flow, ..
+        } = &mut self.stage
+        else {
             return Err(anyhow!("unexpected progress"));
         };
         ensure!(
@@ -659,6 +718,9 @@ impl Transfer {
         );
         *acknowledged = received;
         self.last = Instant::now();
+        if let Some(flow) = flow {
+            flow.acknowledge(received, self.last);
+        }
         Ok(())
     }
 
@@ -667,6 +729,7 @@ impl Transfer {
         let Stage::Sending {
             sources,
             acknowledged,
+            flow,
         } = &mut self.stage
         else {
             return Err(anyhow!("not sending"));
@@ -679,12 +742,15 @@ impl Transfer {
             self.stage = Stage::Sent;
             return Ok(Message::End(self.id));
         };
-        let remaining = WINDOW - (self.done - *acknowledged);
+        let remaining = flow.as_ref().map_or(WINDOW, |w| w.limit) - (self.done - *acknowledged);
         let n = source.left.min(CHUNK as u64).min(remaining) as usize;
         let mut data = vec![0; n];
         source.input.read_exact(&mut data)?;
         source.left -= n as u64;
         self.done += n as u64;
+        if let Some(flow) = flow {
+            flow.sent(self.done, Instant::now());
+        }
         Ok(Message::Chunk {
             id: self.id,
             data: STANDARD.encode(data),
@@ -885,6 +951,36 @@ mod tests {
     }
 
     #[test]
+    fn desktop_copy_grows_only_on_prompt_receipts_and_backs_off_on_delay() {
+        let rtt = Duration::from_millis(40);
+        let start = Instant::now();
+        let mut flow = CopyWindow::new(rtt);
+        assert_eq!(flow.limit, WINDOW);
+        flow.sent(10, start);
+        flow.sent(20, start + rtt);
+        flow.acknowledge(5, start + rtt);
+        assert_eq!(flow.limit, WINDOW);
+        flow.acknowledge(20, start + rtt);
+        assert_eq!(flow.limit, WINDOW * 2);
+        for i in 1..=20 {
+            flow.sent(20 + i, start);
+            flow.acknowledge(20 + i, start + rtt);
+        }
+        assert_eq!(flow.limit, CopyWindow::MAX);
+        flow.sent(41, start);
+        flow.acknowledge(41, start + rtt + Duration::from_millis(16));
+        assert_eq!(flow.limit, CopyWindow::MAX);
+        flow.sent(42, start);
+        flow.acknowledge(42, start + Duration::from_secs(1));
+        assert_eq!(flow.limit, CopyWindow::MAX / 2);
+        for i in 43..=48 {
+            flow.sent(i, start);
+            flow.acknowledge(i, start + Duration::from_millis(120));
+        }
+        assert_eq!(flow.limit, WINDOW);
+    }
+
+    #[test]
     fn slow_receiver_bounds_queued_file_data_and_drains_before_end() -> ResultType<()> {
         let mut file = tempfile::tempfile()?;
         let size = WINDOW + 7;
@@ -901,6 +997,7 @@ mod tests {
                 }]
                 .into(),
                 acknowledged: 0,
+                flow: None,
             },
             total: size,
             done: 0,
