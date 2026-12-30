@@ -773,6 +773,13 @@ struct Metrics {
 
 fn trial_status(status: &str, millis: &str) -> Option<String> {
     let name = match status {
+        "relay_forced" => "此设备已设置强制中继",
+        "relay_proxy" => "应用代理限制直连",
+        "relay_websocket" => "WebSocket 连接限制直连",
+        "relay_restricted" => "当前会话限制线路切换",
+        "relay_unverified" => "身份未验证，保留中继",
+        "relay_no_offer" => "对端未提供可用的直连通道",
+        "relay_webrtc_off" => "本机已关闭 WebRTC 打洞",
         "ice" => "正在尝试 ID 直连",
         "ice_failed" => "ID 打洞未成功，稍后重试",
         "ice_mapped" => "正在试测 IPv4 公网映射",
@@ -887,6 +894,18 @@ mod tests {
         metrics.update(&json!({"directdesk_trial":"","delay":"13"}));
         assert!(metrics.trial.is_none());
         assert_eq!(metrics.label(), "13 ms  60 FPS  H265");
+    }
+
+    #[test]
+    fn relay_reason_survives_quality_updates_until_the_route_changes() {
+        let mut metrics = Metrics::default();
+        metrics.update(&json!({"directdesk_trial":"relay_forced"}));
+        metrics.update(&json!({"delay":"91","fps":"{}"}));
+        assert_eq!(metrics.trial.as_deref(), Some("此设备已设置强制中继"));
+        metrics.update(&json!({"directdesk_trial":"ice"}));
+        assert_eq!(metrics.trial.as_deref(), Some("正在尝试 ID 直连"));
+        metrics.update(&json!({"directdesk_trial":""}));
+        assert!(metrics.trial.is_none());
     }
 
     #[test]

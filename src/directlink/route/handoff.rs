@@ -599,11 +599,6 @@ enum Status {
 
 impl Target {
     fn report(&self, status: Status) {
-        use crate::flutter::sessions::get_session_by_peer_id;
-        use hbb_common::rendezvous_proto::ConnType;
-        let Some(session) = get_session_by_peer_id(self.id.clone(), ConnType::DEFAULT_CONN) else {
-            return;
-        };
         let (label, ms) = match status {
             Status::Ice => ("ice", None),
             Status::Mapped => ("ice_mapped", None),
@@ -619,17 +614,27 @@ impl Target {
             Status::Retry => ("retry", None),
             Status::Clear => ("", None),
         };
-        log::info!("DirectDesk viewer trial stage={label} ms={ms:?}");
-        let delay = ms.map(|v| v.to_string()).unwrap_or_default();
-        session.push_event(
-            "update_quality_status",
-            &[
-                ("directdesk_trial", label),
-                ("directdesk_rtt", delay.as_str()),
-            ],
-            &[],
-        );
+        report(&self.id, label, ms);
     }
+}
+
+pub(super) fn report(id: &str, label: &'static str, ms: Option<u32>) {
+    use crate::flutter::sessions::get_session_by_peer_id;
+    use hbb_common::rendezvous_proto::ConnType;
+
+    log::info!("DirectDesk viewer trial stage={label} ms={ms:?}");
+    let Some(session) = get_session_by_peer_id(id.to_owned(), ConnType::DEFAULT_CONN) else {
+        return;
+    };
+    let delay = ms.map(|v| v.to_string()).unwrap_or_default();
+    session.push_event(
+        "update_quality_status",
+        &[
+            ("directdesk_trial", label),
+            ("directdesk_rtt", delay.as_str()),
+        ],
+        &[],
+    );
 }
 
 // Keep the future inside the session. Other select! branches can win any
@@ -881,7 +886,13 @@ impl Client {
                 target.report(Status::PreviewFailed(PreviewFailure::Declined));
             }
             Some(Step::Inactive) => {
-                self.cancel();
+                self.target = None;
+                let reason = if target.guest.is_some() && !crate::get_webrtc_enabled() {
+                    "relay_webrtc_off"
+                } else {
+                    "relay_no_offer"
+                };
+                report(&target.id, reason, None);
                 return Ok(None);
             }
             Some(Step::Slow(ms)) => {

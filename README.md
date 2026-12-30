@@ -41,7 +41,7 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 访客使用 ID 连接时，如果原生 UDP 和 TCP 打洞同时进行，先建立的加密中继会为直连留出最多 400 毫秒。直连只要在这段时间内完成加密握手并证明是同一台设备，就可优先使用。若直连超时或校验失败，继续通过已有中继登录。强制中继设置优先。
 
-新版访客通过 ID 登录后，若首帧来自中继，双方启用 WebRTC 且允许直连时，DirectDesk 会在原会话中再次尝试 UDP 打洞。访客只需通过原有的密码或点击确认。试连期间可以继续操作，成功后标签显示「直连」。两端都需升级。严格的 NAT、UDP 封锁或候选线路质量差时，会继续使用中继。
+新版访客通过 ID 登录后，若首帧来自中继，双方启用 WebRTC 且允许直连时，DirectDesk 会在原会话中再次尝试 UDP 打洞。普通「连接」支持输入密码或由对方点击接受。选择「更多方式 → 请求对方确认」时，需先由对方接受，收到首帧后才会尝试访客直连。试连期间可以继续操作，成功后标签显示「直连」。两端都需升级。严格的 NAT、UDP 封锁或候选线路质量差时，会继续使用中继。
 
 **直连后掉线怎么办？** 两端都支持线路恢复时，访客从加密 TCP 中继切到 WebRTC 后，画面和输入走直连，原中继保持待命。若直连停顿，或连续三次实测中继明显更快，应用会在原标签页恢复中继画面，补送尚未确认的操作，再试直连。单独失去备用中继时仍可继续使用直连。两条线路同时失效时需要重新连接。
 
@@ -175,7 +175,7 @@ When both updated devices share a private network and the host allows incoming c
 
 **Guest connections.** When native UDP and TCP attempts run together, an encrypted relay that finishes first allows up to 400 ms for the other attempt to establish a direct connection to the same verified host. If it fails or takes longer, login proceeds on the ready relay. Forced relay takes precedence.
 
-After a relayed first frame, compatible desktops with WebRTC enabled can retry direct UDP inside the authorized ID session. This works for unpaired guests. The existing relay carries video and input during the trial. A verified switch changes the badge to **Direct**. Restricted NAT, blocked UDP or poor trial quality can keep the session on the relay.
+After a relayed first frame, compatible desktops with WebRTC enabled can retry direct UDP inside the authorized ID session. This works for unpaired guests, including those using **更多方式 → 请求对方确认** (Request approval). The host must approve that request before a guest trial can begin. The existing relay carries video and input during the trial. A verified switch changes the badge to **Direct**. Restricted NAT, blocked UDP or poor trial quality can keep the session on the relay.
 
 **If the direct path stalls.** When both peers support recovery, a guest desktop switching from an encrypted TCP relay to WebRTC keeps the original relay on standby. Video and input travel directly. If the direct path stalls or the relay wins three consecutive latency comparisons by a clear margin, the same tab resumes on the relay, replays unacknowledged actions and retries direct connectivity. Losing only the standby leaves the direct desktop usable. Losing both paths requires reconnection.
 

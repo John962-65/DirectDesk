@@ -51,7 +51,8 @@ RACING_NAT_MODES = (*LIVE_NAT_MODES, *PROFILE_MODES, *MULTI_V6_MODES, "ice-nat-s
                     "ice-nat-dual", "ice-nat-v6", *HANDSHAKE_MODES, *BLOCK_MODES, *CAMPUS_MODES,
                     *ROUTER_MODES, *LEASE_MODES)
 NAT_MODES = ("ice-nat", "ice-nat-tun", "ice-nat-tcp-off", "ice-nat-alt", "ice-nat-campus-off", "ice-nat-uplink-off", *BLOCKED_LEASE_MODES, *RACING_NAT_MODES)
-ICE_MODES = ("ice", *NAT_MODES, "ice-blocked", "ice-forced")
+CLICK_MODES = ("ice-click", "ice-approval")
+ICE_MODES = ("ice", *CLICK_MODES, *NAT_MODES, "ice-blocked", "ice-forced")
 
 
 def run(args, **kwargs):
@@ -933,13 +934,22 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     servers += f",stun:{nat_lab.LOSSY_STUN}:3479"
                 elif id_mode in (*PROFILE_MODES, *CARRIER_MODES) and id_mode != "ice-nat-two-only":
                     servers += f",stun:{nat_lab.LOSSY_STUN}:3478"
-            if id_mode == "ice" or id_mode in RACING_NAT_MODES:
+            if id_mode in ("ice", *CLICK_MODES, *RACING_NAT_MODES):
                 # A fast local trial can finish between first paint and
                 # screenshot sampling. Hold just the candidate's preview.
                 display.call("fixture_hold_preview", enabled=True)
             if relay_delay_ms:
                 delay_checks = delay_id_relay(authority["relay"], relay_delay_ms, nat)
-            if ice:
+            if id_mode in CLICK_MODES:
+                # Exercise the managed-directory defaults shipped with Guest.
+                # Only the isolated mount can receive this ephemeral public key.
+                settings = Path("/etc/directdesk")
+                assert os.path.ismount(settings) and not list(settings.iterdir())
+                settings.chmod(0o755)
+                (settings / "id.json").write_text(json.dumps({
+                    "server": f'{directory}:{authority["port"]}', "key": authority["authority"],
+                }))
+            elif ice:
                 (client_config / "directdesk/DirectDesk_local.toml").write_text(
                     '[options]\nenable-webrtc = "Y"\n'
                     + ('allow-directdesk-id-uplink = "Y"\n' if id_mode in ("ice-nat-tun", "ice-nat-pmp", "ice-nat-tcp-only") else '')
@@ -952,11 +962,13 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 (client_config / "directdesk/DirectDesk_local.toml").write_text(
                     '[options]\nenable-udp-punch = "Y"\nenable-tcp-punch = "Y"\nenable-webrtc = "N"\n'
                 )
-            (client_config / "directdesk" / "DirectDesk2.toml").write_text(
-                f'[options]\ncustom-rendezvous-server = "{directory}:{authority["port"]}"\n'
-                f'key = "{authority["authority"]}"\n'
-                + (f'ice-servers = "{servers}"\n' if ice else '')
-            )
+            options = "[options]\n"
+            if id_mode not in CLICK_MODES:
+                options += (f'custom-rendezvous-server = "{directory}:{authority["port"]}"\n'
+                            f'key = "{authority["authority"]}"\n')
+            if ice:
+                options += f'ice-servers = "{servers}"\n'
+            (client_config / "directdesk" / "DirectDesk2.toml").write_text(options)
         if id_mode in ("forced", "native", "ice-forced"):
             peers = client_config / "directdesk/peers"
             peers.mkdir(exist_ok=True)
@@ -1139,17 +1151,21 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 screen.click(mapping_label)
                 screen.click("远程控制", exact=True)
                 screen.see("输入对方 ID")
-            if id_mode == "approval":
+            if id_mode in ("approval", *CLICK_MODES):
                 host_env = dict(env, DISPLAY=remote_display,
                                 XDG_CONFIG_HOME=str(host.dir / "config"),
                                 XDG_DATA_HOME=str(host.dir / "data"))
                 manager = background(stack, [app / "directdesk", "--cm"], host_env)
                 incoming = Screen(manager, display=remote_display)
                 incoming.see("等待连接请求")
-                connect_id(approval=True)
-                screen.see("等待对方确认")
+                request_approval = id_mode != "ice-click"
+                connect_id(approval=request_approval)
+                screen.see("等待对方确认" if request_approval else "输入访问密码")
                 incoming.see("请先核对对方身份")
-                assert not screen.find("输入访问密码")
+                if request_approval:
+                    assert not screen.find("输入访问密码")
+                assert not screen.find("正在尝试 ID 直连")
+                assert not screen.find("直连", exact=True)
                 assert frame_hits(screen.sample()[1], FRAME_COLORS[0]) < 50
                 incoming.click("接受", exact=True)
                 incoming.see("断开会话")
@@ -1167,7 +1183,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 print("PASS recent device selected without retyping its ID", flush=True)
             else:
                 connect_id()
-            if id_mode != "approval":
+            if id_mode not in ("approval", *CLICK_MODES):
                 password_login()
             screen.wait("guest desktop", lambda: frame_hits(screen.sample()[1], FRAME_COLORS[0]) > 250, timeout=90)
             assert windows() == [win] and not (root / "client.pid").exists()
@@ -1180,7 +1196,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                         assert any(q["kind"] == "netem" and q["packets"] > 0 for q in stats)
                     print(f"PASS signed relay carried desktop traffic with {relay_delay_ms} ms one-way delay", flush=True)
                 started = time.monotonic()
-                if id_mode == "ice" or id_mode in RACING_NAT_MODES:
+                if id_mode in ("ice", *CLICK_MODES, *RACING_NAT_MODES):
                     display.call("fixture_hold_preview", enabled=False)
                 if id_mode == "ice-blocked":
                     screen.wait("missing mappings leave relay active", lambda: screen.find("双方均无公网映射"), timeout=28)
@@ -1260,7 +1276,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     screen.see("直连")
                     print(f"PASS unpaired ID switched from relay to {protocol} in {time.monotonic() - started:.2f}s", flush=True)
                 else:
-                    screen.see("中继")
+                    screen.see("中继", exact=True)
+                    screen.see("此设备已设置强制中继")
                     time.sleep(5)
                     assert relay_active() and not screen.find("正在尝试 ID 直连")
                 if nat:
@@ -1969,7 +1986,9 @@ def main():
         "TOKIO_WORKER_THREADS",
         "2",
     ]
-    if args.id_mode in ("guest", "approval"):
+    if args.id_mode in CLICK_MODES:
+        cmd += ["--tmpfs", "/etc/directdesk"]
+    if args.id_mode in ("guest", "approval", *CLICK_MODES):
         # The connection manager serves both consent and file operations.
         # Give its loginctl lookup an active seat only inside this namespace.
         cmd += ["--ro-bind", str(HERE.parent / "fixtures/loginctl"), "/usr/bin/loginctl"]

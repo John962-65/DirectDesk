@@ -265,6 +265,16 @@ pub(super) struct Target {
     recovery: bool,
 }
 
+// A click-only login must stay on the original channel. The guest offer
+// can run after authorization and the first video frame. Never retain a
+// private hint for either a pre-login switch or a later private upgrade.
+fn private_hint(hash: &base::message_proto::Hash, approval: bool) -> Vec<u8> {
+    if approval || hash.directdesk_route.len() != HINT_SIZE {
+        return Vec::new();
+    }
+    hash.directdesk_route.to_vec()
+}
+
 pub(crate) async fn upgrade(
     client: &impl Interface,
     pk: Option<&[u8]>,
@@ -273,24 +283,49 @@ pub(crate) async fn upgrade(
     relay: bool,
     live: &mut handoff::Client,
 ) -> Option<(Route, Stream, BytesMut)> {
-    if !stream.is_secured() || client.is_force_relay() || !client.get_switch_code().is_empty() {
-        return None;
-    }
-    let key = sign::PublicKey::from_slice(pk?)?;
-    let hash = challenge(first)?;
-    let tag = hash.directdesk_route.to_vec();
-    let id = {
+    let (id, approval, peer_relay) = {
         let config = client.get_lch();
         let lc = config.read().ok()?;
         if lc.conn_type != ConnType::DEFAULT_CONN
-            || lc.skips_saved_password()
             || lc.other_server.is_some()
             || lc.get_id().starts_with("directlink-")
         {
             return None;
         }
-        lc.get_id().to_owned()
+        (
+            lc.get_id().to_owned(),
+            lc.skips_saved_password(),
+            lc.peer_relay,
+        )
     };
+    let blocked = |reason| {
+        if relay {
+            handoff::report(&id, reason, None);
+        }
+        None
+    };
+    if client.is_force_relay() {
+        return blocked(if peer_relay {
+            "relay_forced"
+        } else if hbb_common::config::use_ws() {
+            "relay_websocket"
+        } else {
+            "relay_proxy"
+        });
+    }
+    if !client.get_switch_code().is_empty() {
+        return blocked("relay_restricted");
+    }
+    let Some(key) = pk
+        .and_then(sign::PublicKey::from_slice)
+        .filter(|_| stream.is_secured())
+    else {
+        return blocked("relay_unverified");
+    };
+    let Some(hash) = challenge(first) else {
+        return blocked("relay_no_offer");
+    };
+    let tag = private_hint(&hash, approval);
     let connected = if tag.len() == HINT_SIZE {
         tokio::time::timeout(Duration::from_secs(3), connect(&id, key, &tag))
             .await
@@ -299,22 +334,24 @@ pub(crate) async fn upgrade(
     } else {
         None
     };
-    if connected.is_none() && relay && hash.directdesk_handoff {
-        let guest = handoff::guest_session(&hash.directdesk_guest);
-        if tag.len() == HINT_SIZE || guest.is_some() {
-            live.watch(Target {
-                id,
-                key,
-                tag,
-                guest,
-                trickle: hash.directdesk_trickle,
-                recovery: hash.directdesk_trickle
-                    && hash.directdesk_recovery
-                    && matches!(stream, Stream::Tcp(_)),
-            });
-        }
+    if connected.is_some() || !relay {
+        return connected;
     }
-    connected
+    let guest = handoff::guest_session(&hash.directdesk_guest);
+    if !hash.directdesk_handoff || (tag.is_empty() && guest.is_none()) {
+        return blocked("relay_no_offer");
+    }
+    live.watch(Target {
+        id,
+        key,
+        tag,
+        guest,
+        trickle: hash.directdesk_trickle,
+        recovery: hash.directdesk_trickle
+            && hash.directdesk_recovery
+            && matches!(stream, Stream::Tcp(_)),
+    });
+    None
 }
 
 #[cfg(test)]
@@ -323,6 +360,26 @@ mod tests {
     use base::message_proto::{Hash, SignedId};
     use directlink_bridge::{Link, PeerStatus};
     use hbb_common::rendezvous_proto::IdPk;
+
+    #[test]
+    fn approval_discards_the_private_hint_but_keeps_the_signed_guest_offer() -> ResultType<()> {
+        let guest = Uuid::new_v4();
+        let tag = hint(Uuid::new_v4(), Uuid::new_v4().as_bytes());
+        let mut msg = Message::new();
+        msg.set_hash(Hash {
+            salt: "salt".into(),
+            challenge: "challenge".into(),
+            directdesk_handoff: true,
+            directdesk_route: tag.clone().into(),
+            directdesk_guest: guest.as_bytes().to_vec().into(),
+            ..Default::default()
+        });
+        let hash = challenge(&msg.write_to_bytes()?).unwrap();
+        assert_eq!(private_hint(&hash, false), tag);
+        assert!(private_hint(&hash, true).is_empty());
+        assert_eq!(handoff::guest_session(&hash.directdesk_guest), Some(guest));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn quick_punch_never_contacts_the_backup() -> ResultType<()> {
