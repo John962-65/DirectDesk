@@ -241,6 +241,7 @@ class Screen:
                   "正在尝试 ID 直连", "直连协商未完成", "双方均无公网映射", "已有映射，直连未通",
                   "本机未获得公网映射", "未收到对端公网映射", "直连握手未完成", "直连身份验证未通过",
                   "鼠标跨屏", "开启跨屏", "跨屏已开启", "粘贴文件", "确认发送", "Keyboard Settings",
+                  "显示", "远端分辨率", "全屏", "剪贴板", "双向同步文字和图片",
                   "试帧往返", "画面传输较慢", "稍后重试直连", "隧道延迟")
         try:
             tree = []
@@ -405,6 +406,142 @@ Gtk.main()
     print("PASS remote keyboard text, tab, escape, navigation and editing", flush=True)
 
 
+def receiver_dimensions(remote_display):
+    text = run(["xrandr", "--query"], env=dict(os.environ, DISPLAY=remote_display))
+    match = re.search(rb"current (\d+) x (\d+)", text)
+    return tuple(map(int, match.groups()))
+
+
+def select_smaller_display(screen, win, remote_display):
+    screen.focus_editor(win, "显示")
+    screen.see("远端分辨率")
+    screen.focus_editor(win, "512 × 384")
+    screen.wait("receiver actually changes mode",
+                lambda: receiver_dimensions(remote_display) == (512, 384), timeout=12)
+    screen.wait("display change acknowledged", lambda: not screen.find("正在切换到"), timeout=12)
+
+
+def check_display_menu(screen, win, remote_display):
+    """Change only the receiver Xvfb, then check real input and the window manager."""
+    remote = dict(os.environ, DISPLAY=remote_display)
+
+    def fullscreen():
+        return b"_NET_WM_STATE_FULLSCREEN" in run(["xprop", "-id", win, "_NET_WM_STATE"])
+
+    def press(label):
+        screen.focus_editor(win, label)
+
+    assert receiver_dimensions(remote_display) == (640, 480)
+    select_smaller_display(screen, win, remote_display)
+    screen.click("640 × 480   初始", exact=True)
+    screen.wait("original receiver mode", lambda: receiver_dimensions(remote_display) == (640, 480), timeout=12)
+    screen.wait("receiver original acknowledged", lambda: not screen.find("正在切换到"), timeout=12)
+    press("原始大小")
+    screen.wait("zoom selected", lambda: not screen.find("远端分辨率"), timeout=4)
+    assert receiver_dimensions(remote_display) == (640, 480)
+
+    def move_exactly():
+        run(["xdotool", "mousemove", "--window", win, "710", "410"])
+        pos = run(["xdotool", "getmouselocation", "--shell"], env=remote)
+        return abs(int(re.search(rb"^X=(\d+)$", pos, re.M)[1]) - 480) <= 2
+
+    screen.wait("1:1 zoom pointer location", move_exactly, timeout=8)
+    press("显示")
+    press("适应窗口")
+    run(["xdotool", "key", "--clearmodifiers", "F11"])
+    screen.wait("fullscreen window", fullscreen, timeout=6)
+    run(["xdotool", "mousemove", "610", "410"])
+    screen.wait("fullscreen toolbar hides", lambda: not screen.find("退出全屏"), timeout=5)
+    assert not screen.find("首页", exact=True)
+    run(["xdotool", "mousemove", "600", "1"])
+    screen.see("退出全屏")
+    press("退出全屏")
+    screen.wait("exit fullscreen", lambda: not fullscreen(), timeout=6)
+    screen.see("首页", exact=True)
+    press("全屏")
+    screen.wait("fullscreen button", fullscreen, timeout=6)
+    run(["xdotool", "key", "--clearmodifiers", "F11"])
+    screen.wait("F11 exit", lambda: not fullscreen(), timeout=6)
+    screen.see("首页", exact=True)
+    print("PASS real resolution roundtrip, 1:1 input, fullscreen, auto hide and F11", flush=True)
+
+
+def check_shared_clipboard(screen, win, remote_display, root):
+    """Use two independent X servers. Compare fresh data, never print clipboard values."""
+    import io
+    from PIL import Image
+
+    remote = dict(os.environ, DISPLAY=remote_display)
+    local = os.environ
+
+    def selection(env, mime):
+        data = subprocess.run(["xclip", "-selection", "clipboard", "-t", mime, "-o"],
+                              env=env, capture_output=True, timeout=4).stdout
+        if mime == "image/png":
+            if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                return None
+            return Image.open(io.BytesIO(data)).convert("RGBA").tobytes()
+        return data
+
+    def copy(env, image=False, prefix="双向同步\n"):
+        if image:
+            mime = "image/png"
+            pixels = secrets.token_bytes(160 * 94 * 4)
+            stream = io.BytesIO()
+            Image.frombytes("RGBA", (160, 94), pixels).save(stream, "PNG")
+            data = stream.getvalue()
+            expected = pixels
+        else:
+            mime = "UTF8_STRING"
+            data = expected = (prefix + secrets.token_hex(20)).encode()
+        fixture = root / ("clip-" + secrets.token_hex(4))
+        fixture.write_bytes(data)
+        background(scope, ["xclip", "-quiet", "-selection", "clipboard", "-target", mime, str(fixture)], env)
+        screen.wait("X11 clipboard ownership", lambda: selection(env, mime) == expected, timeout=5)
+        return mime, expected
+
+    def expect_copy(source, target, image=False):
+        mime, expected = copy(source, image)
+        screen.wait("new " + mime + (" on host" if target is remote else " on viewer"),
+                    lambda: selection(target, mime) == expected, timeout=8)
+
+    with contextlib.ExitStack() as scope:
+        expect_copy(local, remote)
+        expect_copy(remote, local)
+        expect_copy(remote, local, True)
+        expect_copy(local, remote, True)
+        print("PASS real clipboard text and screenshot pixels in both directions", flush=True)
+        screen.focus_editor(win, "剪贴板")
+        screen.focus_editor(win, "双向同步文字和图片")
+        mime, skipped = copy(local)
+        time.sleep(0.7)
+        assert selection(remote, mime) != skipped, "disabled viewer copied"
+        _, other = copy(remote)
+        time.sleep(0.7)
+        assert selection(local, mime) == skipped, "disabled host copied"
+        screen.focus_editor(win, "双向同步文字和图片")
+        time.sleep(0.5)
+        assert selection(remote, mime) == other, "silent disclosure after enabling"
+        screen.focus_editor(win, "发送本机文字或图片")
+        screen.wait("explicit clipboard send", lambda: selection(remote, mime) == skipped, timeout=6)
+        screen.focus_editor(win, "剪贴板")
+        copy(local, prefix="directlink://join?")
+        time.sleep(0.7)
+        assert selection(remote, mime) == skipped, "invite leaked"
+        screen.click("首页", exact=True)
+        _, hidden = copy(local)
+        time.sleep(0.7)
+        assert selection(remote, mime) == skipped, "background viewer copied"
+        copy(remote)
+        time.sleep(0.7)
+        assert selection(local, mime) == hidden, "background host copied"
+        screen.click("123456789", exact=True)
+        screen.see("剪贴板", exact=True)
+        expect_copy(local, remote)
+        expect_copy(local, remote, True)
+        print("PASS disabled sharing, explicit send, protected invite and background isolation", flush=True)
+
+
 def check_file_clipboard(screen, win, remote_display, root):
     """Two X11 clipboards, real native key events, bidirectional bytes and revocation."""
     from urllib.parse import unquote, urlsplit
@@ -438,7 +575,10 @@ def on_key(widget, event):
         if event.keyval in (Gdk.KEY_v, Gdk.KEY_c):
             if event.keyval == Gdk.KEY_c:
                 Gtk.selection_owner_set(window, clip_atom, Gdk.CURRENT_TIME)
-            print("paste" if event.keyval == Gdk.KEY_v else "copy", flush=True)
+            if event.keyval == Gdk.KEY_v and Gtk.Clipboard.get(clip_atom).wait_is_image_available():
+                print("image", flush=True)
+            else:
+                print("paste" if event.keyval == Gdk.KEY_v else "copy", flush=True)
             return True
     print("other", flush=True)
     return False
@@ -493,11 +633,15 @@ Gtk.main()
         window = run(["xdotool", "search", "--onlyvisible", "--sync", "--name",
                       "^DirectDeskPaste$"], env=remote).splitlines()[0]
         run(["xdotool", "windowfocus", "--sync", window.decode()], env=remote)
+        focus()
+        run(["xdotool", "key", "--clearmodifiers", "--delay", "80", "ctrl+v"])
+        expect_key("image")
+        print("PASS screenshot paste with the physical Ctrl+V shortcut", flush=True)
         before, empty = root / "文件 #20%.bin", root / "empty.bin"
         before.write_bytes(secrets.token_bytes(180037))
         empty.touch()
         use_files(scope, os.environ, [before, empty])
-        screen.focus_editor(win, "工具")
+        screen.focus_editor(win, "剪贴板")
         screen.focus_editor(win, "双向文件剪贴板")
         screen.wait("file clipboard consent", lambda: screen.find("文件剪贴板已连接"), timeout=10)
         assert not selection(remote), "pre-existing selection disclosed"
@@ -523,15 +667,15 @@ Gtk.main()
         screen.see("已复制到本机，可粘贴")
         time.sleep(1)
         assert verify(os.environ, [reverse]), "text sync replaced the received file list"
-        screen.focus_editor(win, "工具")
-        screen.focus_editor(win, "关闭剪贴板同步")
+        screen.focus_editor(win, "剪贴板")
+        screen.focus_editor(win, "双向同步文字和图片")
         screen.wait("temporary files cleared after revocation",
                     lambda: not any(p.exists() for p in received + returned), timeout=6)
         assert selection(remote) == [reverse], "overwrote a newer selection"
         assert not selection(os.environ)
-        if not screen.find("关闭剪贴板同步"):
-            screen.focus_editor(win, "工具")
-        screen.focus_editor(win, "关闭剪贴板同步")
+        if not screen.find("双向同步文字和图片"):
+            screen.focus_editor(win, "剪贴板")
+        screen.focus_editor(win, "双向同步文字和图片")
         focus()
         assert not screen.find("文件剪贴板已连接"), "silently reopened file clipboard"
     print("PASS host to viewer copy, revoke, cleanup, no silent re-enable", flush=True)
@@ -963,6 +1107,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
             ],
         )
         wait("receiver display", lambda: Path("/tmp/.X11-unix/X70").exists())
+        if id_mode == "ice-nat-recovery":
+            # This display is an isolated Xvfb. Give it one additional real XRandR mode.
+            run(["xrandr", "--display", remote_display, "--newmode", "512x384",
+                 "20", "512", "536", "592", "672", "384", "385", "388", "405"])
+            run(["xrandr", "--display", remote_display, "--addmode", "screen", "512x384"])
         local_display = os.environ["DISPLAY"]
         os.environ["DISPLAY"] = remote_display
         try:
@@ -1672,6 +1821,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                     assert screen.find("直连", exact=True)
                     assert 0 <= standby_bytes() - idle <= 256, "brief outage moved media to relay"
                     print("PASS one-second interruption kept the direct route", flush=True)
+                    check_display_menu(screen, win, remote_display)
+                    check_shared_clipboard(screen, win, remote_display, root)
                     check_file_clipboard(screen, win, remote_display, root)
                     assert screen.find("直连", exact=True)
                     idle = standby_bytes()
@@ -1714,6 +1865,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                         print(f"PASS {side} outage, relay video confirmed in {elapsed:.2f}s, "
                               "return to direct without login", flush=True)
                 print(f"PASS {id_mode} keeps real video and mouse input in the original guest session", flush=True)
+                if id_mode == "ice-nat-recovery":
+                    select_smaller_display(screen, win, remote_display)
+                    screen.focus_editor(win, "显示")
+                    screen.click("×", exact=True)
+                    screen.see("输入对方 ID")
+                    screen.wait("last viewer restores remote display",
+                                lambda: receiver_dimensions(remote_display) == (640, 480), timeout=20)
+                    print("PASS last viewer close restores the initial mode", flush=True)
             elif id_mode == "native":
                 assert not relay_active(), "a faster relay displaced the signed direct connection"
                 assert run(["ss", "-Hnt", "state", "established", "sport", "=", f':{authority["direct"]}']).strip()

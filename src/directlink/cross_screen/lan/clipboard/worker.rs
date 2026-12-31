@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 pub(super) const OWNER: &str = "application/x-directdesk-lan-clipboard";
 pub(super) const DESKTOP_OWNER: &str = "dyn.com.rustdesk.owner";
-const PRIVATE: &[ClipboardFormat] = &[
+pub(super) const PRIVATE: &[ClipboardFormat] = &[
     ClipboardFormat::Special(OWNER),
     ClipboardFormat::Special(DESKTOP_OWNER),
     #[cfg(target_os = "linux")]
@@ -176,7 +176,7 @@ impl Listener {
 }
 
 #[cfg(target_os = "linux")]
-fn native_x11() -> bool {
+pub(super) fn native_x11() -> bool {
     crate::platform::linux::is_x11() && !crate::platform::linux::current_is_wayland()
 }
 
@@ -285,7 +285,7 @@ fn watch(
     Ok(())
 }
 
-fn text_allowed(text: &str) -> bool {
+pub(super) fn text_allowed(text: &str) -> bool {
     !(text.is_empty()
         || text.contains('\0')
         || text.contains("directlink://join")
@@ -428,7 +428,9 @@ fn write(
             ensure!(!stop.load(Ordering::Acquire), "closed");
             #[cfg(target_os = "linux")]
             let data = match listener {
-                Listener::X11(changes) => changes.prepare(data, stop)?,
+                Listener::X11(changes) => {
+                    changes.prepare(data, || !stop.load(Ordering::Acquire))?
+                }
                 Listener::Native { .. } => Some(data),
             };
             #[cfg(not(target_os = "linux"))]

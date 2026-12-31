@@ -161,6 +161,99 @@ pub fn refresh_drag_target() {
     }
 }
 
+// A clipboard read can span a tab switch, particularly for a large image.
+// Pin the destination before reading. Ignore queued pre-activation events.
+type Login = std::sync::RwLock<crate::client::LoginConfigHandler>;
+struct ClipboardOwner {
+    login: std::sync::Weak<Login>,
+    initial_generation: usize,
+}
+
+static CLIPBOARD_OWNER: Mutex<ClipboardOwner> = Mutex::new(ClipboardOwner {
+    login: std::sync::Weak::new(),
+    initial_generation: 0,
+});
+
+pub fn set_clipboard_session(id: Option<uuid::Uuid>) {
+    let session = id.and_then(|id| crate::flutter::sessions::get_session_by_session_id(&id));
+    bind_clipboard(session.as_ref().filter(|s| s.is_default()).map(|s| &s.lc));
+    crate::flutter::update_text_clipboard_required();
+}
+
+pub(crate) fn bind_clipboard(login: Option<&Arc<Login>>) {
+    let mut owner = CLIPBOARD_OWNER.lock().unwrap();
+    let next = login.map(Arc::downgrade).unwrap_or_default();
+    if !owner.login.ptr_eq(&next) {
+        CLIPBOARD_DELIVERY.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        owner.login = next;
+        owner.initial_generation = crate::clipboard::clipboard_listener::current_generation();
+    }
+}
+
+pub(crate) fn clipboard_active(login: &Arc<Login>) -> bool {
+    CLIPBOARD_OWNER
+        .lock()
+        .unwrap()
+        .login
+        .ptr_eq(&Arc::downgrade(login))
+}
+
+pub(crate) fn clipboard_copy_target() -> Option<crate::flutter::FlutterSession> {
+    use crate::flutter::{get_cur_session_id, sessions::get_session_by_session_id};
+    let session = get_session_by_session_id(&get_cur_session_id())?;
+    let owner = CLIPBOARD_OWNER.lock().unwrap();
+    (owner.login.ptr_eq(&Arc::downgrade(&session.lc))
+        && owner.initial_generation != crate::clipboard::clipboard_listener::current_generation())
+    .then_some(session)
+}
+
+// Decoding can finish out of order. Only the latest incoming selection may
+// replace the clipboard. Pin the source before the read leaves the IO loop.
+static CLIPBOARD_DELIVERY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn clipboard_delivery(source: Option<&Arc<Login>>) -> impl Fn() -> bool + 'static {
+    use crate::flutter::{get_cur_session_id, sessions::get_session_by_session_id};
+    use std::sync::atomic::Ordering;
+    let sequence = CLIPBOARD_DELIVERY
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let viewer = source.map(|login| {
+        get_session_by_session_id(&get_cur_session_id())
+            .filter(|s| Arc::ptr_eq(&s.lc, login))
+            .map(|s| Arc::downgrade(&s))
+            .unwrap_or_default()
+    });
+    move || {
+        CLIPBOARD_DELIVERY.load(Ordering::Acquire) == sequence
+            && viewer.as_ref().is_none_or(|session| {
+                session
+                    .upgrade()
+                    .is_some_and(|s| s.is_text_clipboard_required())
+            })
+    }
+}
+
+pub(crate) fn receive_clipboard(items: Vec<base::message_proto::Clipboard>, login: &Arc<Login>) {
+    use crate::clipboard::{update_clipboard_, ClipboardSide};
+    let current = clipboard_delivery(Some(login));
+    std::thread::spawn(move || update_clipboard_(items, ClipboardSide::Client, current));
+}
+
+/// An explicit click may send a selection made before the session started.
+/// The connection loop reads it off-thread and checks permissions again.
+pub fn send_clipboard(id: uuid::Uuid) -> bool {
+    use crate::{client::Data, flutter::sessions::get_session_by_session_id};
+    get_session_by_session_id(&id).is_some_and(|session| {
+        session.is_text_clipboard_required()
+            && session
+                .sender
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|tx| tx.send(Data::DirectDeskClipboard).is_ok())
+    })
+}
+
 /// Send the user's route choice to the same desktop that displayed the notice.
 pub fn restore_automatic_route(id: uuid::Uuid) -> bool {
     use crate::{client::Data, flutter::sessions::get_session_by_session_id};

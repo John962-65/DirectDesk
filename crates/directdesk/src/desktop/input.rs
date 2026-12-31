@@ -198,6 +198,7 @@ impl Input {
             key(id, &name, false, Modifiers::NONE);
         }
         self.last = None;
+        self.paste = PasteGesture::default();
     }
 
     fn shortcut(&self, id: Uuid, name: &str) {
@@ -347,8 +348,9 @@ impl Input {
                     modifiers,
                     ..
                 } if response.has_focus() && !self.keys.iter().any(|k| k == "VK_V") => {
-                    if self.paste.release(modifiers.command) {
-                        self.paste.send(clipboard, id);
+                    // Screenshots and rich selections may have no text event.
+                    if self.paste.release(modifiers.command) && !self.paste.send(clipboard, id) {
+                        self.shortcut(id, "VK_V");
                     }
                 }
                 Event::Key {
@@ -397,10 +399,13 @@ impl Input {
                     }
                     self.shortcut(id, name);
                 }
-                Event::Paste(value) if response.has_focus() => {
+                Event::Paste(_) if response.has_focus() => {
+                    // Let the remote application choose its native format.
+                    // Typing egui's fallback text would also disclose local
+                    // paths or clipboard contents after sharing was disabled.
                     self.paste.handled = true;
-                    if !self.paste.send(clipboard, id) && !value.is_empty() {
-                        api::session_input_string(id, value);
+                    if !self.paste.send(clipboard, id) {
+                        self.shortcut(id, "VK_V");
                     }
                 }
                 Event::Text(value) | Event::Ime(egui::ImeEvent::Commit(value))

@@ -1,0 +1,386 @@
+diff --git a/src/client.rs b/src/client.rs
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2186,7 +2186,12 @@
+             }
+ 
+             if check_text && self.is_text_required() {
++                #[cfg(feature = "native")]
++                let Some(viewer) = crate::native::clipboard_copy_target() else { return };
+                 if let Some(msg) = check_clipboard(&mut self.ctx, ClipboardSide::Client, false) {
++                    #[cfg(feature = "native")]
++                    crate::flutter::send_clipboard_msg_impl(msg, false, None, vec![viewer]);
++                    #[cfg(not(feature = "native"))]
+                     self.send_msg(msg, false);
+                 }
+             }
+@@ -2194,7 +2199,7 @@
+     }
+ 
+     #[inline]
+-    #[cfg(feature = "flutter")]
++    #[cfg(all(feature = "flutter", any(not(feature = "native"), feature = "unix-file-copy-paste")))]
+     fn send_msg(&self, msg: Message, _is_file: bool) {
+         crate::flutter::send_clipboard_msg(msg, _is_file);
+     }
+@@ -5177,6 +5182,8 @@
+     DirectDeskAutomaticRoute,
+     #[cfg(feature = "native")]
+     DesktopFiles(crate::directlink::file_clipboard::Command),
++    #[cfg(feature = "native")]
++    DirectDeskClipboard,
+     Close,
+     RejectInsecureConnection,
+     Login((String, String, String, bool)),
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -1,5 +1,7 @@
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-use crate::clipboard::{clipboard_listener, update_clipboard, ClipboardSide};
++use crate::clipboard::{clipboard_listener, ClipboardSide};
++#[cfg(all(not(feature = "native"), not(any(target_os = "android", target_os = "ios"))))]
++use crate::clipboard::update_clipboard;
+ #[cfg(not(any(target_os = "ios")))]
+ use crate::{audio_service, clipboard::CLIPBOARD_INTERVAL, ConnInner, CLIENT_SERVER};
+ use crate::{
+@@ -805,7 +807,7 @@
+                 crate::clipboard::get_current_clipboard_msg(
+                     &peer_version,
+                     &peer_platform,
+-                    crate::clipboard::ClipboardSide::Client,
++                    ClipboardSide::Client,
+                 )
+             } else {
+                 None
+@@ -901,6 +903,11 @@
+             }
+             #[cfg(not(any(target_os = "android", target_os = "ios")))]
+             Data::InitialClipboard(generation, msg) => {
++                #[cfg(feature = "native")]
++                if !self.desktop_clipboard_allowed(peer) {
++                    self.initial_clipboard_pending = false;
++                    return true;
++                }
+                 // A live update supersedes any initial snapshot still being prepared.
+                 if !self.initial_clipboard_pending {
+                     return true;
+@@ -918,6 +925,12 @@
+                 }
+                 if let Some(msg) = msg {
+                     allow_err!(peer.send(&msg).await);
++                }
++            }
++            #[cfg(feature = "native")]
++            Data::DirectDeskClipboard => {
++                if self.desktop_clipboard_allowed(peer) && !self.initial_clipboard_pending {
++                    self.start_initial_clipboard_sync();
+                 }
+             }
+             Data::Message(msg) => {
+@@ -942,6 +955,10 @@
+                     }
+                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                     Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)) => {
++                        #[cfg(feature = "native")]
++                        if !self.desktop_clipboard_allowed(peer) {
++                            return true;
++                        }
+                         self.initial_clipboard_pending = false;
+                     }
+                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+@@ -1819,9 +1836,15 @@
+     }
+ 
+     #[cfg(feature = "native")]
++    fn desktop_clipboard_allowed(&self, peer: &Stream) -> bool {
++        self.is_connected && peer.is_secured() && self.handler.is_text_clipboard_required()
++    }
++
++    #[cfg(feature = "native")]
+     fn desktop_files_allowed(&self, peer: &Stream) -> bool {
+         let session = &self.handler;
+-        self.first_frame && session.is_default() && peer.is_secured()
++        self.first_frame && crate::native::clipboard_active(&session.lc)
++            && session.is_default() && peer.is_secured()
+             && *session.server_keyboard_enabled.read().unwrap()
+             && *session.server_file_transfer_enabled.read().unwrap()
+             && *session.server_clipboard_enabled.read().unwrap()
+@@ -1952,7 +1975,7 @@
+                             // Reconnects create a new Remote. Refreshes after a generation change
+                             // use a separate entry point and are not blocked by this guard.
+                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-                            if !self.is_connected
++                            if !cfg!(feature = "native") && !self.is_connected
+                                 && self.handler.is_text_clipboard_required()
+                                 && self.handler.lc.read().unwrap().sync_init_clipboard.v
+                             {
+@@ -2002,6 +2025,9 @@
+                     self.handler.set_cursor_position(cp);
+                 }
+                 Some(message::Union::Clipboard(cb)) => {
++                    #[cfg(feature = "native")]
++                    let clipboard_allowed = self.desktop_clipboard_allowed(peer);
++                    #[cfg(not(feature = "native"))]
+                     let clipboard_allowed = {
+                         let lc = self.handler.lc.read().unwrap();
+                         !lc.disable_clipboard.v && !lc.view_only.v
+@@ -2009,6 +2035,7 @@
+                     if clipboard_allowed {
+                         #[cfg(all(
+                             feature = "flutter",
++                            not(feature = "native"),
+                             not(any(target_os = "android", target_os = "ios"))
+                         ))]
+                         if self.handler.is_text_clipboard_required()
+@@ -2022,6 +2049,9 @@
+                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                         {
+                             self.initial_clipboard_pending = false;
++                            #[cfg(feature = "native")]
++                            crate::native::receive_clipboard(vec![cb], &self.handler.lc);
++                            #[cfg(not(feature = "native"))]
+                             update_clipboard(vec![cb], ClipboardSide::Client);
+                         }
+                         #[cfg(target_os = "ios")]
+@@ -2040,6 +2070,9 @@
+                     }
+                 }
+                 Some(message::Union::MultiClipboards(_mcb)) => {
++                    #[cfg(feature = "native")]
++                    let clipboard_allowed = self.desktop_clipboard_allowed(peer);
++                    #[cfg(not(feature = "native"))]
+                     let clipboard_allowed = {
+                         let lc = self.handler.lc.read().unwrap();
+                         !lc.disable_clipboard.v && !lc.view_only.v
+@@ -2047,6 +2080,7 @@
+                     if clipboard_allowed {
+                         #[cfg(all(
+                             feature = "flutter",
++                            not(feature = "native"),
+                             not(any(target_os = "android", target_os = "ios"))
+                         ))]
+                         if self.handler.is_text_clipboard_required()
+@@ -2060,6 +2094,9 @@
+                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                         {
+                             self.initial_clipboard_pending = false;
++                            #[cfg(feature = "native")]
++                            crate::native::receive_clipboard(_mcb.clipboards, &self.handler.lc);
++                            #[cfg(not(feature = "native"))]
+                             update_clipboard(_mcb.clipboards, ClipboardSide::Client);
+                         }
+                         #[cfg(target_os = "ios")]
+@@ -3373,6 +3410,22 @@
+         assert!(arrives(&mut far).await, "the 2FA code was held back");
+ 
+         remote.is_connected = true;
++        #[cfg(feature = "native")]
++        {
++            assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
++            assert!(!arrives(&mut far).await, "clipboard on an untrusted stream");
++            let key = hbb_common::sodiumoxide::crypto::secretbox::gen_key();
++            peer.set_key(key.clone());
++            far.set_key(key);
++            *remote.handler.server_keyboard_enabled.write().unwrap() = true;
++            *remote.handler.server_clipboard_enabled.write().unwrap() = true;
++            assert!(!remote.desktop_clipboard_allowed(&peer), "background tab");
++            crate::native::bind_clipboard(Some(&remote.handler.lc));
++            assert!(remote.desktop_clipboard_allowed(&peer));
++            *remote.handler.server_clipboard_enabled.write().unwrap() = false;
++            assert!(!remote.desktop_clipboard_allowed(&peer), "revoked clipboard");
++            *remote.handler.server_clipboard_enabled.write().unwrap() = true;
++        }
+         assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
+         assert!(
+             arrives(&mut far).await,
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -447,6 +447,10 @@
+ 
+     #[cfg(not(target_os = "ios"))]
+     pub fn is_text_clipboard_required(&self) -> bool {
++        #[cfg(feature = "native")]
++        if !crate::native::clipboard_active(&self.lc) {
++            return false;
++        }
+         *self.server_clipboard_enabled.read().unwrap()
+             && *self.server_keyboard_enabled.read().unwrap()
+             && !self.lc.read().unwrap().disable_clipboard.v
+@@ -1615,7 +1619,10 @@
+     #[inline]
+     pub fn handle_peer_switch_display(&self, display: &SwitchDisplay) {
+         self.ui_handler.switch_display(display);
+-        self.set_custom_resolution(display);
++        // A native desktop request lasts only until the last viewer leaves.
++        if !cfg!(feature = "native") {
++            self.set_custom_resolution(display);
++        }
+     }
+ 
+     #[inline]
+@@ -1883,7 +1890,9 @@
+                 return;
+             }
+             if !self.is_view_camera() {
+-                self.try_change_init_resolution(pi.current_display);
++                if !cfg!(feature = "native") {
++                    self.try_change_init_resolution(pi.current_display);
++                }
+                 let p = self.lc.read().unwrap().should_auto_login();
+                 if !p.is_empty() {
+                     crate::client::auto_login(p, &pi, self.clone());
+diff --git a/src/clipboard.rs b/src/clipboard.rs
+--- a/src/clipboard.rs
++++ b/src/clipboard.rs
+@@ -247,11 +247,23 @@
+ }
+ 
+ #[cfg(not(target_os = "android"))]
+-fn update_clipboard_(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
++pub(crate) fn update_clipboard_(
++    multi_clipboards: Vec<Clipboard>,
++    side: ClipboardSide,
++    current: impl Fn() -> bool,
++) {
+     let to_update_data = proto::from_multi_clipboards(multi_clipboards);
+-    if to_update_data.is_empty() {
++    if to_update_data.is_empty() || !current() {
+         return;
+     }
++    #[cfg(all(feature = "native", target_os = "linux"))]
++    let to_update_data = {
++        let mut data = to_update_data;
++        match crate::directlink::file_clipboard::serve_image(&mut data, &current) {
++            Ok(false) if current() => data,
++            _ => return,
++        }
++    };
+     do_update_clipboard_(to_update_data, side);
+ }
+ 
+@@ -310,8 +322,12 @@
+ 
+ #[cfg(not(target_os = "android"))]
+ pub fn update_clipboard(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
++    #[cfg(feature = "native")]
++    let current = crate::native::clipboard_delivery(None);
++    #[cfg(not(feature = "native"))]
++    let current = || true;
+     std::thread::spawn(move || {
+-        update_clipboard_(multi_clipboards, side);
++        update_clipboard_(multi_clipboards, side, current);
+     });
+ }
+ 
+@@ -401,7 +417,15 @@
+                 return Ok(vec![]);
+             }
+         }
++        #[cfg(feature = "native")]
++        if !crate::directlink::file_clipboard::shareable_selection(|markers| self.get_formats(markers))? {
++            return Ok(vec![]);
++        }
+         let data = self.get_formats_filter(SUPPORTED_FORMATS, side, force)?;
++        #[cfg(feature = "native")]
++        if crate::directlink::file_clipboard::protected_text(&data) {
++            return Ok(vec![]);
++        }
+         #[cfg(any(feature = "unix-file-copy-paste", all(feature = "native", not(windows))))]
+         {
+             if data.iter().any(|c| matches!(c, ClipboardData::FileUrl(_))) {
+@@ -929,7 +953,8 @@
+ // https://github.com/rustdesk-org/clipboard-master/blob/4fb62e5b62fb6350d82b571ec7ba94b3cd466695/src/master/x11.rs#L226
+ #[cfg(not(target_os = "android"))]
+ pub mod clipboard_listener {
+-    use clipboard_master::{CallbackResult, ClipboardHandler, Master, Shutdown};
++    use clipboard_master::{CallbackResult, ClipboardHandler, Master};
++    type StopListener = Box<dyn FnOnce() + Send>;
+     #[cfg(target_os = "linux")]
+     use hbb_common::tokio::sync::watch;
+     use hbb_common::{bail, log, ResultType};
+@@ -995,6 +1020,11 @@
+     }
+ 
+     impl ClipboardHandler for Handler {
++        #[cfg(all(feature = "native", target_os = "macos"))]
++        fn sleep_interval(&self) -> std::time::Duration {
++            std::time::Duration::from_millis(50)
++        }
++
+         #[cfg(target_os = "linux")]
+         fn on_clipboard_ready(&mut self) {
+             // A restart must invalidate older snapshots, including on X11 or an empty selection.
+@@ -1049,7 +1079,7 @@
+     #[derive(Default)]
+     pub struct ClipboardListener {
+         subscribers: Arc<Mutex<HashMap<String, Sender<ClipboardEvent>>>>,
+-        handle: Option<(Shutdown, JoinHandle<()>)>,
++        handle: Option<(StopListener, JoinHandle<()>)>,
+         #[cfg(target_os = "linux")]
+         ready: Option<watch::Receiver<bool>>,
+     }
+@@ -1129,7 +1159,7 @@
+         if is_empty {
+             if let Some((shutdown, h)) = listener_lock.handle.take() {
+                 log::info!("Stop clipboard listener thread");
+-                shutdown.signal();
++                shutdown();
+                 h.join().ok();
+                 log::info!("Clipboard listener thread stopped");
+             }
+@@ -1139,13 +1169,20 @@
+ 
+     fn start_clipboard_master_thread(
+         handler: impl ClipboardHandler + Send + 'static,
+-        tx_start_res: Sender<(Option<Shutdown>, String)>,
++        tx_start_res: Sender<(Option<StopListener>, String)>,
+     ) -> JoinHandle<()> {
++        #[cfg(all(feature = "native", target_os = "linux"))]
++        if let Some(changes) = crate::directlink::file_clipboard::watch_x11() {
++            let (stop, cancelled) = channel::<()>();
++            let _ = tx_start_res.send((Some(Box::new(move || drop(stop))), String::new()));
++            return std::thread::spawn(move || changes(handler, cancelled));
++        }
+         // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmessage#:~:text=The%20window%20must%20belong%20to%20the%20current%20thread.
+         let h = std::thread::spawn(move || match Master::new(handler) {
+             Ok(mut master) => {
++                let shutdown = master.shutdown_channel();
+                 tx_start_res
+-                    .send((Some(master.shutdown_channel()), "".to_owned()))
++                    .send((Some(Box::new(move || shutdown.signal())), String::new()))
+                     .ok();
+                 log::debug!("Clipboard listener started");
+                 if let Err(err) = master.run() {
+diff --git a/src/flutter.rs b/src/flutter.rs
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -1500,18 +1500,23 @@
+ 
+ #[cfg(not(target_os = "ios"))]
+ pub fn send_clipboard_msg(msg: Message, _is_file: bool) {
+-    send_clipboard_msg_impl(msg, _is_file, None);
++    send_clipboard_msg_impl(msg, _is_file, None, sessions::get_sessions());
+ }
+ 
+ // `except_session_id` is the session the content came from, to avoid sending it back.
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+ pub fn send_clipboard_msg_to_other_sessions(msg: Message, except_session_id: u64) {
+-    send_clipboard_msg_impl(msg, false, Some(except_session_id));
++    send_clipboard_msg_impl(msg, false, Some(except_session_id), sessions::get_sessions());
+ }
+ 
+ #[cfg(not(target_os = "ios"))]
+-fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Option<u64>) {
+-    for s in sessions::get_sessions() {
++pub(crate) fn send_clipboard_msg_impl(
++    msg: Message,
++    _is_file: bool,
++    except_session_id: Option<u64>,
++    recipients: Vec<FlutterSession>,
++) {
++    for s in recipients {
+         if !s.is_default() {
+             continue;
+         }

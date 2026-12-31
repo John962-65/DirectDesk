@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 const VERTEX: &str = r#"
 out vec2 uv;
+uniform vec4 crop;
 void main() {
     vec2 p = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0);
     gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-    uv = vec2(p.x, 1.0 - p.y);
+    uv = crop.xy + vec2(p.x, 1.0 - p.y) * crop.zw;
 }"#;
 
 // Match the limited-range BT.601 conversion used by libyuv's NV12ToABGR.
@@ -34,6 +35,7 @@ pub(super) struct Renderer {
     vao: Option<glow::VertexArray>,
     textures: Vec<glow::Texture>,
     size: [usize; 2],
+    crop: Option<glow::UniformLocation>,
 }
 
 impl Renderer {
@@ -60,6 +62,7 @@ impl Renderer {
                 vao: None,
                 textures: Vec::with_capacity(2),
                 size: [0, 0],
+                crop: None,
             };
             for (kind, body) in [
                 (glow::VERTEX_SHADER, VERTEX),
@@ -82,6 +85,7 @@ impl Renderer {
                 return None;
             }
             renderer.vao = Some(gl.create_vertex_array().ok()?);
+            renderer.crop = Some(gl.get_uniform_location(renderer.program, "crop")?);
             for name in ["luma", "chroma"] {
                 let location = gl.get_uniform_location(renderer.program, name)?;
                 let texture = gl.create_texture().ok()?;
@@ -161,6 +165,15 @@ impl Renderer {
     }
 
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect) {
+        // egui clamps callback viewports to the framebuffer. Crop the UVs
+        // to the visible region as well, otherwise 1:1 zoom stretches video.
+        let visible = rect.intersect(ui.clip_rect());
+        if !visible.is_positive() {
+            return;
+        }
+        let offset = (visible.min - rect.min) / rect.size();
+        let extent = visible.size() / rect.size();
+        let crop = self.crop;
         let program = self.program;
         let vao = self.vao;
         let textures = [self.textures[0], self.textures[1]];
@@ -170,6 +183,7 @@ impl Renderer {
             // setting the canvas viewport and restoring its own pipeline.
             unsafe {
                 gl.use_program(Some(program));
+                gl.uniform_4_f32(crop.as_ref(), offset.x, offset.y, extent.x, extent.y);
                 gl.bind_vertex_array(vao);
                 for (unit, texture) in textures.iter().enumerate() {
                     gl.active_texture(glow::TEXTURE0 + unit as u32);
@@ -184,7 +198,7 @@ impl Renderer {
             }
         });
         ui.painter().add(egui::PaintCallback {
-            rect,
+            rect: visible,
             callback: Arc::new(draw),
         });
     }

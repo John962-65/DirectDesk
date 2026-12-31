@@ -124,10 +124,17 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 - 把鼠标移到指定的本机屏幕外边缘，停留约 180 毫秒。沿相邻边移回本机。四角各留出 24 像素，拖动远端窗口时先松开鼠标再跨回。切换到同一设备的文件标签可继续投放。切回首页、切换设备、断线或撤销控制权限会停止跨屏。远端连续约 3 秒没有响应时，鼠标自动返回本机。重连后请重新开启跨屏。
 - Windows、macOS 和 Linux X11 上，把文件拖到所选屏幕边缘，停留约半秒，看到 DirectDesk 投放区后松开。远控窗口最小化时也能用。所有桌面端均可把文件拖到远控画面。文件窗口通过身份验证后，选择远端目录并点 **发送拖入的文件**，核对接收设备、目标目录和文件清单后确认。切换设备、重新连接或重新开启跨屏后，请重新拖入并确认。待选文件列表仅保存在本机内存，限同一台设备领取一次，90 秒后过期。
-- 两端升级后，在已加密的远控窗口开启 **工具 → 双向文件剪贴板**。等待「文件剪贴板已连接」。在本机文件管理器复制文件，再在远端文件夹内按粘贴快捷键。反向操作时，在远控画面内选中文件并按复制快捷键，等「已复制到本机，可粘贴」后切回本机文件夹粘贴。Windows 和 Linux 使用 Ctrl+C / Ctrl+V，macOS 使用 ⌘C / ⌘V。
+- 在远控工具栏打开 **剪贴板 → 双向同步文字和图片**。本机和远端可以互相复制文字、截图，再用 Ctrl+V 或 ⌘V 粘贴。只有当前远控标签同步新内容。连接前复制的内容可点 **发送本机文字或图片**。关闭同步后，粘贴使用远端现有内容。
+- 两端升级后，在已加密的远控窗口开启 **剪贴板 → 双向文件剪贴板**。等待「文件剪贴板已连接」。在本机文件管理器复制文件，再在远端文件夹内按粘贴快捷键。反向操作时，在远控画面内选中文件并按复制快捷键，等「已复制到本机，可粘贴」后切回本机文件夹粘贴。Windows 和 Linux 使用 Ctrl+C / Ctrl+V，macOS 使用 ⌘C / ⌘V。
 - 每次最多 128 个普通文件，合计 256 MiB。传输期间保持目标窗口聚焦。大文件若等待较久，请在文件到达后使用目标文件夹的右键粘贴。该功能需要键鼠、剪贴板和文件传输权限，限当前会话。切换标签、关闭共享或断线会清除临时副本，请先完成粘贴。
 - 也可点工具栏的 **传输文件**，把本机文件拖入远端目录，或在本机文件管理器中复制后点 **粘贴文件**。每次最多 128 个普通文件。反向传输时选中远端文件，使用下载按钮。
 - Windows、macOS 和 Linux X11 支持 **Esc** 返回与 **Shift** 加边缘打开文件传输。macOS 需要辅助功能权限。Linux Wayland 需要桌面支持并授权 InputCapture 和 EIS，仅申请鼠标权限。沿原边移回或静止 30 秒即可返回。缺少该接口时可用文件窗口传输，或登录 X11 桌面。相对鼠标模式与跨屏互斥。
+
+### 调整显示
+
+- 点 **全屏** 或按 **F11**。工具栏自动隐藏，鼠标移到顶部中央可唤回。点 **退出全屏** 或再按一次 **F11** 返回窗口。
+- 在 **显示 → 本地缩放** 中选择适应窗口、原始大小（1∶1）、125% 或 150%。放大后可拖动滚动条查看边缘。鼠标滚轮仍交给远端应用。
+- **显示 → 远端分辨率** 列出当前屏幕支持的模式，需要远端授予控制权限。更改会影响对方屏幕，标有「初始」的选项可切回原分辨率。最后一位控制端断开时，接收端会尝试恢复。部分显示器和桌面系统仅支持本地缩放。
 
 ### 弱网和画面流畅度
 
@@ -172,6 +179,8 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 **Running alongside RustDesk.** Each application has its own service, password and settings. Standalone RustDesk can keep TCP 21118 and UDP 21119. DirectDesk uses loopback port 21128 by default when incoming control is enabled, and DirectLink uses UDP 41109 for LAN discovery. Upgrade both ends together when moving from a build that used 21118. DirectDesk migrates the default port on startup and retains pairing, the control setting and stable local forwards. Keep custom ports consistent on both ends.
 
 **Recovery.** Updated Linux x64 peers in self-hosted mode can switch an active UDP session to an already connected gateway after three missed probes. Two successful probes let the original link resume. The isolated test allows two seconds to decode a fresh frame. Internet performance depends on both routes, loss and relay load.
+
+**Display.** Toggle fullscreen with **F11** or **全屏**. Move the pointer to the top center to reveal the toolbar. In **显示**, choose fit, actual pixels, 125% or 150% for local viewing. Drag the scrollbars to pan. The wheel controls the remote app. With control permission, choose an advertised resolution to change the remote screen. **初始** marks the original mode. The remote desktop attempts to restore it when the last viewer disconnects.
 
 **Video.** In **画质**, choose smooth, balanced or high quality independently of automatic, 15, 30 or 60 FPS. All presets support automatic 60 FPS on direct paths. Automatic mode limits relayed sessions to 30 FPS and re-evaluates on a live upgrade. Manual targets persist per peer. Check actual decoded and submitted frames, queue, decode and render wait times in the same menu. Static screens use on-demand frames. Congestion, public relay policy, capture rate, codecs and display speed affect the delivered rate. Supported hardware paths upload NV12 directly with RGBA fallback.
 
@@ -233,7 +242,9 @@ Drag files to the chosen edge on the controlling desktop and release over the dr
 
 **Platform controls.** Windows, macOS and Linux X11 support **Esc** to return and **Shift** at the edge to open the file window. Grant Accessibility permission on macOS. On Wayland, allow pointer capture through a desktop with InputCapture and EIS. Move back through the seam or let the pointer rest for 30 seconds. The file window also works without the portal.
 
-**Two-way file clipboard.** Update both desktops. In an encrypted remote session select **工具 → 双向文件剪贴板** and wait for the connected indicator. Copy files locally and paste in a focused remote folder, or copy inside the remote view and paste locally after the confirmation. Use Ctrl+C / Ctrl+V (⌘C / ⌘V on macOS). For a slow transfer use the target folder’s Paste menu after delivery. Each selection supports up to 128 regular files totaling 256 MiB. Complete the paste before changing tabs, disabling sharing or disconnecting. The feature needs keyboard, file and clipboard permissions.
+**Shared clipboard.** In the remote toolbar, **剪贴板 → 双向同步文字和图片** synchronizes new text and screenshots in the selected desktop tab. Paste with Ctrl+V or ⌘V. Use **发送本机文字或图片** for a selection made before connection. After disabling sync, Paste uses the remote computer’s clipboard.
+
+**Two-way file clipboard.** Update both desktops. In an encrypted remote session select **剪贴板 → 双向文件剪贴板** and wait for the connected indicator. Copy files locally and paste in a focused remote folder, or copy inside the remote view and paste locally after the confirmation. Use Ctrl+C / Ctrl+V (⌘C / ⌘V on macOS). For a slow transfer use the target folder’s Paste menu after delivery. Each selection supports up to 128 regular files totaling 256 MiB. Complete the paste before changing tabs, disabling sharing or disconnecting. The feature needs keyboard, file and clipboard permissions.
 
 **Move files between computers.** On Windows, macOS and Linux X11, drag files to the selected edge and pause for half a second. Release them over the DirectDesk drop target. This also works with the remote window minimized. On all desktops, you can drop files directly onto the remote view with sharing enabled. Choose a destination in the authenticated file window, select **发送拖入的文件** (Send dropped files), review the device, folder and file list, then confirm. After switching devices, reconnecting or restarting sharing, drop the files again. The list is kept in local memory for one use by the matching peer and expires in 90 seconds. You can also select **传输文件** (Transfer files), drop files into the remote folder or copy them locally and select **粘贴文件** (Paste files). Send up to 128 regular files per operation. Use the download action for the reverse direction.
 

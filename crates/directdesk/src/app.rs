@@ -1,6 +1,6 @@
 use crate::{
     backend::{device_id, event_data, text, Action, Backend},
-    desktop::{Kind, Session},
+    desktop::{Fullscreen, Kind, Session},
     devices::Devices,
     diagnostics::Diagnostics,
     lan::Lan,
@@ -139,6 +139,7 @@ struct App {
     diagnostics: Diagnostics,
     sessions: Vec<Session>,
     active: Option<usize>,
+    fullscreen: Fullscreen,
     next_refresh: Instant,
     next_lan: Instant,
     notice: Option<(String, Instant)>,
@@ -158,6 +159,7 @@ impl App {
             diagnostics: Diagnostics::default(),
             sessions: Vec::new(),
             active: None,
+            fullscreen: Fullscreen::default(),
             next_refresh: Instant::now(),
             next_lan: Instant::now(),
             notice: None,
@@ -178,13 +180,12 @@ impl App {
             .and_then(|i| self.sessions.get(i))
             .map(|s| (s.peer.clone(), s.kind));
         for (index, session) in self.sessions.iter_mut().enumerate() {
-            if self.active == Some(index) {
-                session.release_input();
-            }
             if !selected.as_ref().is_some_and(|(peer, kind)| {
                 *peer == session.peer && matches!(kind, Kind::Desktop | Kind::Files)
             }) {
                 session.deactivate();
+            } else if self.active == Some(index) {
+                session.release_input();
             }
         }
         self.active = target;
@@ -214,6 +215,11 @@ impl App {
             .map(|i| self.sessions[i].id)
             .unwrap_or_default();
         engine::flutter::set_cur_session_id(id);
+        let desktop = self
+            .active
+            .and_then(|index| self.sessions.get(index))
+            .filter(|session| session.kind == Kind::Desktop);
+        engine::native::set_clipboard_session(desktop.map(|session| session.id));
     }
 
     fn open(&mut self, ctx: &egui::Context, target: String, kind: Kind, approval: bool) {
@@ -397,28 +403,34 @@ impl App {
         }
         let mut close = None;
         let mut select = self.active;
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            egui::ScrollArea::horizontal().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(self.active.is_none(), "首页").clicked() {
-                        select = None;
-                    }
-                    for (index, session) in self.sessions.iter().enumerate() {
-                        ui.push_id(session.id, |ui| {
-                            if ui
-                                .selectable_label(self.active == Some(index), &session.label)
-                                .clicked()
-                            {
-                                select = Some(index);
-                            }
-                            if ui.small_button("×").on_hover_text("结束会话").clicked() {
-                                close = Some(index);
-                            }
-                        });
-                    }
+        egui::TopBottomPanel::top("tabs")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(self.active.is_none(), "首页").clicked() {
+                            select = None;
+                        }
+                        for (index, session) in self.sessions.iter().enumerate() {
+                            ui.push_id(session.id, |ui| {
+                                if ui
+                                    .selectable_label(self.active == Some(index), &session.label)
+                                    .clicked()
+                                {
+                                    select = Some(index);
+                                }
+                                if ui.small_button("×").on_hover_text("结束会话").clicked() {
+                                    close = Some(index);
+                                }
+                            });
+                        }
+                    });
                 });
             });
-        });
         self.activate(select);
         if let Some(index) = close {
             self.close(index);
@@ -427,34 +439,21 @@ impl App {
 
     fn dashboard(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("navigation")
-            .exact_width(188.)
+            .exact_width(202.)
             .resizable(false)
             .frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(16))
             .show(ctx, |ui| {
-                ui.add_space(9.);
+                ui.add_space(12.);
                 theme::brand(ui);
-                ui.add_space(22.);
+                ui.add_space(23.);
+                ui.spacing_mut().item_spacing.y = 5.;
                 for (index, (page, title)) in NAV.into_iter().enumerate() {
                     if index == 3 {
                         ui.add_space(6.);
                         ui.separator();
                         ui.add_space(6.);
                     }
-                    let selected = self.page == page;
-                    let text = RichText::new(title).size(16.).color(if selected {
-                        theme::ACCENT
-                    } else {
-                        theme::MUTED
-                    });
-                    let button = egui::Button::new(text)
-                        .fill(if selected {
-                            theme::TINT
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(8);
-                    if ui.add_sized([ui.available_width(), 42.], button).clicked() {
+                    if theme::navigation(ui, page, title, self.page == page).clicked() {
                         self.navigate(page);
                     }
                 }
@@ -468,7 +467,15 @@ impl App {
                         },
                     );
                     theme::badge(ui, self.devices.phase_label(), self.devices.online());
-                    ui.hyperlink_to("项目源码", source_url());
+                    ui.horizontal(|ui| {
+                        ui.hyperlink_to("项目源码", source_url());
+                        if let Some(version) =
+                            option_env!("DIRECTDESK_RELEASE_TAG").filter(|v| !v.is_empty())
+                        {
+                            ui.small(RichText::new(version).color(theme::MUTED));
+                        }
+                    });
+                    ui.separator();
                 });
             });
         let mut target = None;
@@ -497,6 +504,7 @@ impl App {
                             );
                         });
                         ui.add_space(8.);
+                        ui.spacing_mut().item_spacing.y = 13.;
                         match self.page {
                             Page::Home => {
                                 target = self.home.show(ui, &mut self.backend);
@@ -534,6 +542,7 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        engine::native::set_clipboard_session(None);
         self.sessions.clear();
     }
 
@@ -543,7 +552,13 @@ impl eframe::App for App {
             self.home.hide_password();
             self.devices.hide_invite();
         }
-        self.tabs(ctx);
+        let video = self
+            .active
+            .and_then(|index| self.sessions[index].video_id());
+        self.fullscreen.sync(ctx, video);
+        if !self.fullscreen.active() {
+            self.tabs(ctx);
+        }
         let mut open = None;
         for (index, session) in self.sessions.iter_mut().enumerate() {
             session.update(ctx, self.active == Some(index), frame.gl());
@@ -568,6 +583,7 @@ impl eframe::App for App {
             let session = &mut self.sessions[index];
             if let Some(kind) = session.show(
                 ctx,
+                &mut self.fullscreen,
                 &mut self.backend,
                 session
                     .private_alias()
@@ -686,15 +702,15 @@ impl Home {
     }
     fn show(&mut self, ui: &mut Ui, backend: &mut Backend) -> Option<(String, Kind, bool)> {
         let mut connect = None;
-        theme::card(ui, |ui| {
+        theme::connect_panel(ui, |ui| {
             theme::label(ui, "连接远程设备");
             ui.horizontal(|ui| {
                 let input = ui.add(
                     egui::TextEdit::singleline(&mut self.peer)
-                        .hint_text("输入对方 ID")
+                        .hint_text(RichText::new("输入对方 ID").color(theme::MUTED))
                         .font(egui::FontId::proportional(21.))
                         .char_limit(32)
-                        .desired_width((ui.available_width() - 258.).max(140.))
+                        .desired_width((ui.available_width() - 224.).max(140.))
                         .margin(egui::Margin::symmetric(12, 9)),
                 );
                 theme::accessible_name(&input, "输入对方 ID");
@@ -730,9 +746,10 @@ impl Home {
                     }
                 });
             });
-            theme::note(ui, "输入设备 ID 后，由对方确认或输入访问密码。");
+            theme::note(ui, "对方确认或验证访问密码后，即可控制远程桌面。");
         });
         theme::card(ui, |ui| {
+            theme::screens(ui);
             ui.horizontal(|ui| {
                 theme::label(ui, "本机 ID");
                 theme::badge(
@@ -752,7 +769,8 @@ impl Home {
                     } else {
                         &self.id
                     })
-                    .size(27.)
+                    .size(30.)
+                    .color(theme::ACCENT)
                     .strong(),
                 );
                 if ui
@@ -762,7 +780,7 @@ impl Home {
                     ui.ctx().copy_text(self.id.clone());
                 }
             });
-            ui.separator();
+            ui.add_space(1.);
             if self
                 .password
                 .as_ref()
@@ -807,7 +825,7 @@ impl Home {
         });
         if !self.recent.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.label("最近连接");
+                theme::label(ui, "最近连接");
                 for id in self.recent.iter().take(6) {
                     if ui.button(id).clicked() {
                         self.peer = id.clone();

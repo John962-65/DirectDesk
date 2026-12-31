@@ -14,7 +14,6 @@ use screen_x11::{
     },
     CURRENT_TIME, NONE,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     thread,
     time::{Duration, Instant},
@@ -96,24 +95,25 @@ impl Changes {
     pub(super) fn prepare(
         &mut self,
         data: ClipboardData,
-        stop: &AtomicBool,
+        current: impl Fn() -> bool,
     ) -> Result<Option<ClipboardData>> {
         use image::{codecs::png::PngEncoder, ColorType, ImageEncoder};
-        let ClipboardData::Image(ImageData::Rgba(image)) = data else {
-            return Ok(Some(data));
-        };
         let generation = self.generation;
-        let mut png = Zeroizing::new(Vec::new());
-        PngEncoder::new(&mut *png).write_image(
-            &image.bytes,
-            image.width as u32,
-            image.height as u32,
-            ColorType::Rgba8,
-        )?;
-        ensure!(
-            self.generation()? == generation && !stop.load(Ordering::Acquire),
-            "superseded"
-        );
+        let mut png = match data {
+            ClipboardData::Image(ImageData::Png(bytes)) => Zeroizing::new(bytes.into_owned()),
+            ClipboardData::Image(ImageData::Rgba(image)) => {
+                let mut png = Zeroizing::new(Vec::new());
+                PngEncoder::new(&mut *png).write_image(
+                    &image.bytes,
+                    image.width as u32,
+                    image.height as u32,
+                    ColorType::Rgba8,
+                )?;
+                png
+            }
+            _ => return Ok(Some(data)),
+        };
+        ensure!(self.generation()? == generation && current(), "superseded");
         if png.len() <= property_limit(&self.conn) {
             return Ok(Some(ClipboardData::Image(ImageData::png(
                 std::mem::take(&mut *png).into(),
@@ -134,6 +134,17 @@ impl Changes {
         self.close_image();
         self.image = Some(image);
         Ok(None)
+    }
+
+    /// A remote clipboard update already runs on a worker. When the server
+    /// requires INCR, keep that worker alive until a new copy takes ownership.
+    #[cfg(feature = "native")]
+    pub(super) fn serve(mut self) -> Result<()> {
+        while self.image.is_some() {
+            self.generation()?;
+            thread::sleep(Duration::from_millis(if self.busy() { 1 } else { 16 }));
+        }
+        Ok(())
     }
 }
 

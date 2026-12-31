@@ -7,6 +7,10 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct Tools {
     pub show_chat: bool,
+    pub secure: bool,
+    clipboard_denied: bool,
+    files_denied: bool,
+    clipboard_notice: Option<&'static str>,
     pub clipboard: engine::native::FileClipboard,
     pub playback: super::video::Playback,
     messages: Vec<String>,
@@ -103,6 +107,111 @@ impl Tools {
             });
     }
 
+    pub fn permissions(&mut self, id: Uuid, event: &Value) {
+        if event.get("clipboard").is_some() {
+            self.clipboard_denied = text(event, "clipboard") != "true";
+        }
+        if event.get("file").is_some() {
+            self.files_denied = text(event, "file") != "true";
+        }
+        if self.clipboard_denied || self.files_denied {
+            self.clipboard.enable(id, false);
+        }
+    }
+
+    pub fn clipboard_menu(&mut self, ui: &mut Ui, id: Uuid, control: bool) {
+        let permitted = self.secure && control && !self.clipboard_denied;
+        let mut enabled = permitted
+            && !api::session_get_toggle_option(id, "disable-clipboard".into()).unwrap_or(true);
+        let button = ui
+            .add(egui::Button::selectable(enabled, "剪贴板"))
+            .on_hover_text(if enabled {
+                "正在共享文字和图片"
+            } else {
+                "剪贴板同步已暂停"
+            });
+        let menu = egui::Popup::menu(&button);
+        if !menu.is_open() {
+            self.clipboard_notice = None;
+        }
+        menu.width(296.)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.spacing_mut().item_spacing.y = 7.;
+                theme::label(ui, "共享剪贴板");
+                if !permitted {
+                    theme::note(
+                        ui,
+                        if self.secure {
+                            "需要对方允许键鼠控制和剪贴板访问。"
+                        } else {
+                            "共享剪贴板需要加密连接。"
+                        },
+                    );
+                    return;
+                }
+                if ui.checkbox(&mut enabled, "双向同步文字和图片").changed() {
+                    if !enabled {
+                        self.clipboard.enable(id, false);
+                    }
+                    self.clipboard_notice = None;
+                    api::session_toggle_option(id, "disable-clipboard".into());
+                }
+                theme::note(
+                    ui,
+                    if enabled {
+                        "仅当前远控标签同步新复制的内容。"
+                    } else {
+                        "已暂停共享，粘贴使用远端自己的剪贴板。"
+                    },
+                );
+                if ui
+                    .add_enabled(enabled, egui::Button::new("发送本机文字或图片"))
+                    .on_hover_text("把连接前复制的文字或图片放到对方剪贴板")
+                    .clicked()
+                {
+                    self.clipboard_notice = Some(if engine::native::send_clipboard(id) {
+                        "已请求同步，受保护的内容会自动跳过。"
+                    } else {
+                        "无法同步，请检查权限后重试。"
+                    });
+                }
+                if let Some(message) = self.clipboard_notice {
+                    theme::note(ui, message);
+                }
+                ui.separator();
+                let mut share = self.clipboard.state().active();
+                if ui
+                    .add_enabled(
+                        enabled && !self.files_denied,
+                        egui::Checkbox::new(&mut share, "双向文件剪贴板"),
+                    )
+                    .changed()
+                {
+                    self.clipboard.enable(id, share);
+                }
+                theme::note(
+                    ui,
+                    if self.files_denied {
+                        "对方尚未允许文件传输。"
+                    } else {
+                        "文件共享仅限本次会话。每次最多 128 个普通文件，合计 256 MiB。"
+                    },
+                );
+                if share
+                    && ui
+                        .add_enabled(
+                            !self.clipboard.state().busy(),
+                            egui::Button::new("发送剪贴板文件"),
+                        )
+                        .clicked()
+                {
+                    self.clipboard.paste(id);
+                    ui.close();
+                }
+            });
+    }
+
     pub fn toolbar(
         &mut self,
         ui: &mut Ui,
@@ -113,17 +222,6 @@ impl Tools {
     ) {
         self.quality(ui, id, decoded);
         ui.menu_button("工具", |ui| {
-            let mut share = self.clipboard.state().active();
-            if ui.checkbox(&mut share, "双向文件剪贴板")
-                .on_hover_text("仅在当前会话生效。在文件管理器中复制，到另一端粘贴。每次最多 128 个普通文件、256 MiB。")
-                .changed() {
-                self.clipboard.enable(id, share);
-            }
-            if share && ui.button("发送剪贴板文件").clicked() {
-                self.clipboard.paste(id);
-                ui.close();
-            }
-            ui.separator();
             if ui.button("刷新画面").clicked() {
                 api::session_refresh(id, current);
                 ui.close();
@@ -136,14 +234,10 @@ impl Tools {
                 api::session_lock_screen(id);
                 ui.close();
             }
-            for (key, label) in [
-                ("disable-audio", "静音"),
-                ("disable-clipboard", "关闭剪贴板同步"),
-            ] {
-                let mut enabled = api::session_get_toggle_option(id, key.into()).unwrap_or(false);
-                if ui.checkbox(&mut enabled, label).changed() {
-                    api::session_toggle_option(id, key.into());
-                }
+            let mut muted =
+                api::session_get_toggle_option(id, "disable-audio".into()).unwrap_or(false);
+            if ui.checkbox(&mut muted, "静音").changed() {
+                api::session_toggle_option(id, "disable-audio".into());
             }
             if ui.checkbox(&mut cursor.remote, "显示远端光标").changed() {
                 api::session_toggle_option(id, "show-remote-cursor".into());

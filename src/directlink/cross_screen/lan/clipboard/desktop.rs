@@ -19,6 +19,99 @@ use std::{
 };
 use uuid::Uuid;
 
+/// The general X11 watcher re-registers after each notification. A copy
+/// during that interval can be missed, especially just after a remote paste.
+/// Keep our existing XFixes subscription until the last session unsubscribes.
+#[cfg(target_os = "linux")]
+pub(crate) fn watch_x11<H: clipboard_master::ClipboardHandler>(
+) -> Option<impl FnOnce(H, std::sync::mpsc::Receiver<()>)> {
+    use clipboard_master::CallbackResult;
+    use std::sync::mpsc::RecvTimeoutError;
+    if !worker::native_x11() {
+        return None;
+    }
+    let mut changes = super::x11::Changes::new().ok()?;
+    Some(
+        move |mut handler: H, cancelled: std::sync::mpsc::Receiver<()>| {
+            let mut generation = 0;
+            handler.on_clipboard_ready();
+            while let Err(RecvTimeoutError::Timeout) =
+                cancelled.recv_timeout(Duration::from_millis(16))
+            {
+                match changes.generation() {
+                    Ok(next) if next != generation => {
+                        generation = next;
+                        if !matches!(handler.on_clipboard_change(), CallbackResult::Next) {
+                            break;
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(error) => {
+                        let _ = handler.on_clipboard_error(std::io::Error::other(error));
+                        break;
+                    }
+                }
+            }
+        },
+    )
+}
+
+/// X11 applications can request the same bitmap as both PNG and RGBA. Use
+/// a single PNG and fall back to ICCCM INCR above the server's request size.
+/// Returns true when this worker has already served the selection.
+#[cfg(target_os = "linux")]
+pub(crate) fn serve_image(
+    data: &mut Vec<arboard::ClipboardData>,
+    current: impl Fn() -> bool,
+) -> ResultType<bool> {
+    use arboard::{ClipboardData::Image, ImageData};
+    let bitmap = |item: &arboard::ClipboardData| {
+        matches!(item, Image(ImageData::Png(_) | ImageData::Rgba(_)))
+    };
+    let Some(index) = data
+        .iter()
+        .position(|c| matches!(c, Image(ImageData::Png(_))))
+        .or_else(|| data.iter().position(bitmap))
+    else {
+        return Ok(false);
+    };
+    if !worker::native_x11() {
+        return Ok(false);
+    }
+    let mut changes = super::x11::Changes::new()?;
+    let image = data.remove(index);
+    data.retain(|c| !bitmap(c));
+    match changes.prepare(image, current)? {
+        Some(small) => {
+            data.push(small);
+            Ok(false)
+        }
+        None => {
+            changes.serve()?;
+            Ok(true)
+        }
+    }
+}
+
+// Some X11 owners return the selection even for unadvertised targets.
+// Query TARGETS before trying any private or file format.
+pub(crate) fn shareable_selection(
+    read: impl FnOnce(&[arboard::ClipboardFormat]) -> ResultType<Vec<arboard::ClipboardData>>,
+) -> ResultType<bool> {
+    #[cfg(target_os = "linux")]
+    if worker::native_x11() {
+        use super::x11::{target, Target};
+        return Ok(matches!(target(), Ok(Target::Text | Target::Png)));
+    }
+    Ok(read(worker::PRIVATE)?.is_empty())
+}
+
+pub(crate) fn protected_text(data: &[arboard::ClipboardData]) -> bool {
+    data.iter().any(
+        |item| matches!(item, arboard::ClipboardData::Text(text) if !worker::text_allowed(text)),
+    )
+}
+
 const COPY_TIMEOUT: Duration = Duration::from_secs(3);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_BYTES: u64 = 256 * 1024 * 1024;

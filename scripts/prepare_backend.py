@@ -143,7 +143,7 @@ def main():
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-desktop.patch"))
     # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
     desktop_patches = [ROOT / f"patches/rustdesk-1.5.4-{name}.patch"
-                       for name in ("directlink", "cross-screen", "lan-screen", "native", "recovery", "motion", "latency")]
+                       for name in ("directlink", "cross-screen", "lan-screen", "native", "recovery", "motion", "latency", "workspace")]
     paths = sorted({line.split(" b/", 1)[1] for patch in desktop_patches
                     for line in patch.read_text(encoding="utf-8").splitlines()
                     if line.startswith("diff --git ")})

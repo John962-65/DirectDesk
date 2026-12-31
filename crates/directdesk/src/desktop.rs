@@ -3,6 +3,8 @@ pub(crate) mod files;
 mod input;
 mod tools;
 mod video;
+mod view;
+pub(crate) use view::Fullscreen;
 
 use crate::{
     backend::{event_data, text, Backend},
@@ -87,6 +89,7 @@ pub struct Session {
     disable_nv12: bool,
     upload: Option<Arc<egui::ColorImage>>,
     displays: Vec<Display>,
+    view: view::View,
     current: usize,
     input: Input,
     cursor: cursor::Cursor,
@@ -173,6 +176,7 @@ impl Session {
             disable_nv12: false,
             upload: None,
             displays: Vec::new(),
+            view: view::View::default(),
             current: 0,
             input: Input::default(),
             cursor: Default::default(),
@@ -205,6 +209,7 @@ impl Session {
         let name = text(&event, "name");
         match name {
             "connection_ready" => {
+                self.tools.secure = text(&event, "secure") == "true";
                 self.route = if text(&event, "direct") == "true" {
                     "直连".into()
                 } else {
@@ -261,6 +266,9 @@ impl Session {
                         api::session_get_toggle_option(self.id, "show-remote-cursor".into())
                             .unwrap_or(false);
                     self.input.mac = text(&event, "platform").eq_ignore_ascii_case("mac os");
+                    self.input_enabled &=
+                        !api::session_get_toggle_option(self.id, "view-only".into())
+                            .unwrap_or_default();
                     self.state = State::Ready;
                     self.last_refresh = Instant::now();
                     self.files.windows = text(&event, "platform").eq_ignore_ascii_case("windows");
@@ -273,6 +281,7 @@ impl Session {
                         Kind::Tunnel => {}
                     }
                 }
+                self.view.observe(&event, self.current, self.display());
             }
             "switch_display" | "follow_current_display" => {
                 let key = if name == "switch_display" {
@@ -287,13 +296,22 @@ impl Session {
                     display.width = text(&event, "width").parse().unwrap_or(display.width);
                     display.height = text(&event, "height").parse().unwrap_or(display.height);
                 }
+                self.view.observe(&event, self.current, self.display());
+                if let Some(embedded) = event.get("cursor_embedded") {
+                    self.cursor.embedded = embedded == "1" || embedded == "true";
+                }
                 self.stop_sharing();
             }
-            "permission" if event.get("keyboard").is_some() => {
-                self.input_enabled = text(&event, "keyboard") == "true";
-                if !self.input_enabled {
-                    self.deactivate();
+            "permission" => {
+                if event.get("keyboard").is_some() {
+                    self.input_enabled = text(&event, "keyboard") == "true"
+                        && !api::session_get_toggle_option(self.id, "view-only".into())
+                            .unwrap_or_default();
+                    if !self.input_enabled {
+                        self.deactivate();
+                    }
                 }
+                self.tools.permissions(self.id, &event);
             }
             "cursor_position" => {
                 self.cursor.position = text(&event, "x")
@@ -349,6 +367,9 @@ impl Session {
         }
         if active && matches!(self.state, State::Ready) {
             self.update_video(ctx, gl);
+        }
+        if self.video_id().is_none() && active && self.kind == Kind::Desktop {
+            self.tools.clipboard.enable(self.id, false);
         }
         if let Some(display) = self.display().filter(|_| self.sharing.is_some()) {
             // A physical grab warps the pointer into the canvas. Read the
@@ -478,12 +499,12 @@ impl Session {
 
     pub fn release_input(&mut self) {
         self.input.release(self.id);
+        self.tools.clipboard.enable(self.id, false);
     }
 
     pub fn deactivate(&mut self) {
         self.upload = None;
-        self.tools.clipboard.enable(self.id, false);
-        self.input.release(self.id);
+        self.release_input();
         self.stop_sharing();
     }
 
@@ -495,6 +516,7 @@ impl Session {
         self.files = Default::default();
         self.tools = Default::default();
         self.displays.clear();
+        self.view = view::View::default();
         self.metrics = Default::default();
         self.cursor = Default::default();
         self.route = "协商线路中".into();
@@ -504,7 +526,37 @@ impl Session {
         api::session_reconnect(self.id, false);
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, backend: &mut Backend, path: Option<&Value>) {
+    pub fn video_id(&self) -> Option<Uuid> {
+        (matches!(self.kind, Kind::Desktop | Kind::Camera) && matches!(self.state, State::Ready))
+            .then_some(self.id)
+    }
+
+    fn display_menu(&mut self, ui: &mut Ui, fullscreen: &mut Fullscreen) {
+        let full = fullscreen.active();
+        if ui
+            .button(if full { "退出全屏" } else { "全屏" })
+            .on_hover_text("F11 切换全屏 · 移至顶部中央显示工具栏")
+            .clicked()
+        {
+            fullscreen.toggle(ui.ctx(), self.id);
+        }
+        self.view.menu(
+            ui,
+            self.id,
+            self.current,
+            self.input_enabled && self.kind == Kind::Desktop,
+        );
+    }
+
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        backend: &mut Backend,
+        path: Option<&Value>,
+        fullscreen: &mut Fullscreen,
+    ) {
+        ui.spacing_mut().item_spacing = egui::vec2(6., 4.);
+        ui.spacing_mut().button_padding = egui::vec2(9., 5.);
         ui.horizontal_wrapped(|ui| {
             if let Some(peer) = path {
                 theme::badge(
@@ -514,9 +566,6 @@ impl Session {
                 );
             } else {
                 theme::badge(ui, &self.route, self.route == "直连");
-            }
-            if let Some(trial) = &self.metrics.trial {
-                theme::note(ui, trial);
             }
             if self.metrics.saved_relay
                 && matches!(self.state, State::Ready)
@@ -535,8 +584,14 @@ impl Session {
                 self.reconnect();
             }
             if !matches!(self.state, State::Ready) {
+                if let Some(trial) = &self.metrics.trial {
+                    theme::note(ui, trial);
+                }
                 theme::note(ui, self.metrics.label());
                 return;
+            }
+            if self.video_id().is_some() {
+                self.display_menu(ui, fullscreen);
             }
             if self.displays.len() > 1 {
                 ui.menu_button("显示器", |ui| {
@@ -553,6 +608,7 @@ impl Session {
                 });
             }
             if self.kind == Kind::Desktop {
+                self.tools.clipboard_menu(ui, self.id, self.input_enabled);
                 if ui.button("传输文件").clicked() {
                     self.request_files = true;
                 }
@@ -597,6 +653,9 @@ impl Session {
                 );
             }
             // Changing metrics must not shift a button between press and release.
+            if let Some(trial) = &self.metrics.trial {
+                theme::note(ui, trial);
+            }
             theme::note(ui, self.metrics.label());
         });
     }
@@ -614,11 +673,27 @@ impl Session {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
             return;
         }
-        let available = ui.available_rect_before_wrap();
         let size = egui::vec2(self.frame.width as f32, self.frame.height as f32);
-        let scale = (available.width() / size.x).min(available.height() / size.y);
-        let rect = egui::Rect::from_center_size(available.center(), size * scale);
-        ui.painter().rect_filled(available, 0, Color32::BLACK);
+        let zoomed = self
+            .view
+            .size(size, ui.available_size(), ui.ctx().pixels_per_point());
+        egui::ScrollArea::both()
+            .id_salt(("zoom", self.id, self.current))
+            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let area = ui.available_rect_before_wrap();
+                let content = egui::Rect::from_min_size(area.min, zoomed.max(area.size()));
+                ui.allocate_rect(content, egui::Sense::hover());
+                let rect = egui::Rect::from_center_size(content.center(), zoomed);
+                self.draw_frame(ui, rect);
+            });
+        if self.sharing.is_some() {
+            self.offer_files(ui.ctx(), files::dropped(ui.ctx()), true, backend);
+        }
+    }
+
+    fn draw_frame(&mut self, ui: &mut Ui, rect: egui::Rect) {
         if let Some(renderer) = &self.renderer {
             renderer.paint(ui, rect);
         } else if let Some(texture) = &self.texture {
@@ -641,7 +716,10 @@ impl Session {
                 width: self.frame.width as i32,
                 height: self.frame.height as i32,
             });
-            let control = self.input_enabled && !self.tools.show_chat && !self.edge_captured;
+            let control = self.input_enabled
+                && !self.tools.show_chat
+                && !self.edge_captured
+                && !egui::Popup::is_any_open(ui.ctx());
             if control {
                 self.input
                     .send(self.id, &response, display, &self.tools.clipboard);
@@ -649,9 +727,6 @@ impl Session {
                 self.input.release(self.id);
             }
             self.cursor.draw(ui, &response, display, control);
-        }
-        if self.sharing.is_some() {
-            self.offer_files(ui.ctx(), files::dropped(ui.ctx()), true, backend);
         }
     }
 
@@ -719,13 +794,41 @@ impl Session {
     pub fn show(
         &mut self,
         ctx: &Context,
+        fullscreen: &mut Fullscreen,
         backend: &mut Backend,
         path: Option<&Value>,
     ) -> Option<Kind> {
-        egui::TopBottomPanel::top(egui::Id::new(("remote-tools", self.id)))
-            .show(ctx, |ui| self.toolbar(ui, backend, path));
+        if fullscreen.active() {
+            if fullscreen.show_bar(ctx) {
+                let bar = egui::Area::new(egui::Id::new(("fullscreen-tools", self.id)))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_TOP, [0., 0.])
+                    .movable(false)
+                    .show(ctx, |ui| {
+                        let width = (ctx.content_rect().width() - 32.).min(1050.);
+                        ui.set_max_width(width);
+                        egui::Frame::popup(ui.style())
+                            .inner_margin(egui::Margin::symmetric(12, 7))
+                            .corner_radius(12)
+                            .show(ui, |ui| self.toolbar(ui, backend, path, fullscreen));
+                    });
+                fullscreen.remember_bar(bar.response.rect);
+            }
+        } else {
+            egui::TopBottomPanel::top(egui::Id::new(("remote-tools", self.id)))
+                .frame(
+                    egui::Frame::new()
+                        .fill(Color32::WHITE)
+                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                )
+                .show(ctx, |ui| self.toolbar(ui, backend, path, fullscreen));
+        }
         self.tools.chat(ctx, self.id);
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let mut panel = egui::CentralPanel::default();
+        if self.video_id().is_some() {
+            panel = panel.frame(egui::Frame::new().fill(theme::CANVAS));
+        }
+        panel.show(ctx, |ui| {
             if matches!(self.state, State::Ready) {
                 match self.kind {
                     Kind::Desktop | Kind::Camera => self.canvas(ui, backend),
