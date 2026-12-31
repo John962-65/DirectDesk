@@ -29,11 +29,24 @@ void main() {
                  y + 2.017 * c.x, 1.0);
 }"#;
 
+// Keep the extra driver allocation within one DCI 4K NV12 frame. Larger
+// desktops can still upload both planes directly from the decoder's slices.
+const MAX_UNPACK_BYTES: usize = 4096 * 2160 * 3 / 2;
+
+fn nv12_length(width: usize, height: usize) -> Option<usize> {
+    let valid = (2..=16384).contains(&width)
+        && (2..=16384).contains(&height)
+        && width % 2 == 0
+        && height % 2 == 0;
+    valid.then(|| width * height * 3 / 2)
+}
+
 pub(super) struct Renderer {
     gl: Arc<glow::Context>,
     program: glow::Program,
     vao: Option<glow::VertexArray>,
     textures: Vec<glow::Texture>,
+    unpack: Option<glow::Buffer>,
     size: [usize; 2],
     crop: Option<glow::UniformLocation>,
 }
@@ -61,6 +74,7 @@ impl Renderer {
                 program: gl.create_program().ok()?,
                 vao: None,
                 textures: Vec::with_capacity(2),
+                unpack: None,
                 size: [0, 0],
                 crop: None,
             };
@@ -102,66 +116,132 @@ impl Renderer {
                 }
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
-            (gl.get_error() == glow::NO_ERROR).then_some(renderer)
+            if gl.get_error() != glow::NO_ERROR {
+                return None;
+            }
+            // Mapped unpack buffers help desktop NVIDIA drivers. Mesa Intel
+            // copies these through a slower path, so keep host uploads there.
+            if !version.is_embedded && gl.get_parameter_string(glow::VENDOR) == "NVIDIA Corporation"
+            {
+                renderer.unpack = gl.create_buffer().ok();
+            }
+            Some(renderer)
         }
     }
 
     pub fn upload(&mut self, frame: &Frame) -> bool {
         let (width, height) = (frame.width, frame.height);
-        if !frame.nv12
-            || !(2..=16384).contains(&width)
-            || !(2..=16384).contains(&height)
-            || width % 2 != 0
-            || height % 2 != 0
-            || frame.pixels.len() != width * height * 3 / 2
-        {
+        if !frame.nv12 || nv12_length(width, height) != Some(frame.pixels.len()) {
             return false;
         }
-        let (y, uv) = frame.pixels.split_at(width * height);
         let gl = &self.gl;
-        // SAFETY: dimensions and byte lengths match both unpadded planes.
-        // The caller uses the same GL context for all uploads and draws.
+        // SAFETY: the owning window's GL context is current for the whole upload.
+        // A bound unpack buffer changes the meaning of every texture data pointer.
         unsafe {
             gl.active_texture(glow::TEXTURE0);
+            let alignment = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
+            let previous = gl.get_parameter_buffer(glow::PIXEL_UNPACK_BUFFER_BINDING);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            for (texture, plane, scale, internal, format) in [
-                (self.textures[0], y, 1, glow::R8, glow::RED),
-                (self.textures[1], uv, 2, glow::RG8, glow::RG),
-            ] {
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                let w = width as i32 / scale;
-                let h = height as i32 / scale;
-                let data = glow::PixelUnpackData::Slice(Some(plane));
-                if self.size == [width, height] {
-                    gl.tex_sub_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        w,
-                        h,
-                        format,
-                        glow::UNSIGNED_BYTE,
-                        data,
-                    );
-                } else {
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        internal as i32,
-                        w,
-                        h,
-                        0,
-                        format,
-                        glow::UNSIGNED_BYTE,
-                        data,
-                    );
+            let mut uploaded = false;
+            if let Some(buffer) = self
+                .unpack
+                .filter(|_| frame.pixels.len() <= MAX_UNPACK_BYTES)
+            {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer));
+                uploaded = self.stage_frame(frame) && self.upload_planes(frame, true);
+                if !uploaded {
+                    // Retry this frame with host slices and retire the failed buffer.
+                    gl.delete_buffer(buffer);
+                    self.unpack = None;
                 }
             }
+            if !uploaded {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                uploaded = self.upload_planes(frame, false);
+            }
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, previous);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, alignment);
             gl.bind_texture(glow::TEXTURE_2D, None);
-            self.size = [width, height];
-            gl.get_error() == glow::NO_ERROR
+            if uploaded {
+                self.size = [width, height];
+            }
+            uploaded
         }
+    }
+
+    // SAFETY: upload() bound our pixel unpack buffer and checked the packed
+    // frame length. The largest allowed frame fits GL's signed size argument.
+    unsafe fn stage_frame(&self, frame: &Frame) -> bool {
+        let gl = &self.gl;
+        let length = frame.pixels.len() as i32;
+        if self.size != [frame.width, frame.height] {
+            gl.buffer_data_size(glow::PIXEL_UNPACK_BUFFER, length, glow::STREAM_DRAW);
+            if gl.get_error() != glow::NO_ERROR {
+                return false;
+            }
+        }
+        // Invalidate the old contents so GL can reuse or rename the storage
+        // while the preceding draw is still reading from it.
+        let mapped = gl.map_buffer_range(
+            glow::PIXEL_UNPACK_BUFFER,
+            0,
+            length,
+            glow::MAP_WRITE_BIT | glow::MAP_INVALIDATE_BUFFER_BIT,
+        );
+        if mapped.is_null() {
+            gl.get_error();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(frame.pixels.as_ptr(), mapped, frame.pixels.len());
+        gl.unmap_buffer(glow::PIXEL_UNPACK_BUFFER);
+        gl.get_error() == glow::NO_ERROR
+    }
+
+    // SAFETY: upload() validated the plane dimensions and selected matching
+    // unpack state. The chroma plane immediately follows the luma plane.
+    unsafe fn upload_planes(&self, frame: &Frame, buffered: bool) -> bool {
+        let (width, height) = (frame.width, frame.height);
+        let (y, uv) = frame.pixels.split_at(width * height);
+        let gl = &self.gl;
+        for (texture, plane, offset, scale, internal, format) in [
+            (self.textures[0], y, 0, 1, glow::R8, glow::RED),
+            (self.textures[1], uv, y.len(), 2, glow::RG8, glow::RG),
+        ] {
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            let w = width as i32 / scale;
+            let h = height as i32 / scale;
+            let data = if buffered {
+                glow::PixelUnpackData::BufferOffset(offset as u32)
+            } else {
+                glow::PixelUnpackData::Slice(Some(plane))
+            };
+            if self.size == [width, height] {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w,
+                    h,
+                    format,
+                    glow::UNSIGNED_BYTE,
+                    data,
+                );
+            } else {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    internal as i32,
+                    w,
+                    h,
+                    0,
+                    format,
+                    glow::UNSIGNED_BYTE,
+                    data,
+                );
+            }
+        }
+        gl.get_error() == glow::NO_ERROR
     }
 
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect) {
@@ -213,6 +293,9 @@ impl Drop for Renderer {
         // SAFETY: sessions release resources during update or on_exit,
         // before eframe tears down the owning window's GL context.
         unsafe {
+            if let Some(buffer) = self.unpack {
+                self.gl.delete_buffer(buffer);
+            }
             for &texture in &self.textures {
                 self.gl.delete_texture(texture);
             }
@@ -294,6 +377,18 @@ impl Playback {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn nv12_layout_is_bounded_before_computing_buffer_offsets() {
+        for (width, height) in [(0, 2), (2, 1), (5, 2), (2, 5), (2, 16386), (usize::MAX, 2)] {
+            assert_eq!(nv12_length(width, height), None);
+        }
+        assert_eq!(nv12_length(2, 2), Some(6));
+        assert_eq!(nv12_length(3840, 2160), Some(12_441_600));
+        assert_eq!(nv12_length(2160, 4096), Some(MAX_UNPACK_BYTES));
+        assert!(nv12_length(7680, 4320).unwrap() > MAX_UNPACK_BYTES);
+        assert!(nv12_length(16384, 16384).unwrap() <= i32::MAX as usize);
+    }
 
     #[test]
     fn playback_counts_recent_submissions_without_idle_repaints() {

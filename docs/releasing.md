@@ -41,6 +41,8 @@ The first command uses the VA-API render node. The second uses NVIDIA. Compare b
 
 By default the viewer fits the source into an 1100 × 800 window. Add `--video-fullscreen` to either command for a second measurement at native resolution. After the windowed picture preset checks, the script enters fullscreen with F11, verifies the viewer dimensions and hidden toolbar, samples a moving scanline for eight seconds, then measures input-to-visible latency and returns to the original direct session. The `FULLSCREEN` counts are observed changes per second. Xvfb uses software OpenGL for the viewer even with hardware video codecs. Reading pixels can stall drawing or miss updates. Measure physical refresh separately on a real panel.
 
+On native desktop OpenGL with an NVIDIA driver, the viewer stages packed NV12 in one reusable pixel unpack buffer up to 12.66 MiB per active renderer. Check playback after switching between 1080p, 4K and a rotated display. A failed mapping retries the current frame with direct plane uploads. Intel, software OpenGL and OpenGL ES use direct plane uploads. The Xvfb checks exercise the software path. For NVIDIA performance measurements, verify the viewer's OpenGL renderer as well as the video codec.
+
 The fullscreen check leaves a live video tab in the background and closes the application with Alt+F4. The viewer must exit successfully within eight seconds and release its standby connection. Use the following variant to exercise the private UDP path with NVDEC. It checks the same exit while a decoder is active and waits for both EasyTier processes by their own PID handles. The regular device-card check covers leaving and rejoining a network.
 
 ```sh
