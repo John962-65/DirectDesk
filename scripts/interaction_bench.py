@@ -4,9 +4,10 @@ import json
 import math
 import os
 import statistics
+import subprocess
 import time
 
-from video_bench import animation
+from video_bench import animation, scanline_rates
 
 
 def report(label, samples):
@@ -90,7 +91,32 @@ def quality_controls(screen, host, remote, resolution, window, check_standby, ta
     return slow
 
 
-def interaction(screen, host, remote, resolution, window, check_standby, target_fps):
+def toggle_fullscreen(screen, window, enabled, width, height):
+    def command(*args):
+        return subprocess.check_output(args, timeout=5)
+
+    def applied():
+        state = command("xprop", "-id", window, "_NET_WM_STATE")
+        return (b"_NET_WM_STATE_FULLSCREEN" in state) == enabled
+
+    def matched_size():
+        geometry = command("xdotool", "getwindowgeometry", "--shell", window)
+        fields = dict(line.split("=", 1) for line in geometry.decode().splitlines())
+        return (int(fields["WIDTH"]), int(fields["HEIGHT"])) == (width, height)
+
+    command("xdotool", "key", "--clearmodifiers", "F11")
+    screen.wait("window manager fullscreen state", applied, timeout=6)
+    if enabled:
+        screen.wait("unscaled fullscreen geometry", matched_size, timeout=6)
+        command("xdotool", "mousemove", "--window", window, str(width // 2), str(height // 2))
+        screen.wait("hidden fullscreen toolbar", lambda: not screen.find("退出全屏"), timeout=5)
+        assert not screen.find("首页", exact=True)
+    else:
+        screen.see("首页", exact=True)
+        screen.see("直连", exact=True)
+
+
+def interaction(screen, host, remote, resolution, window, check_standby, target_fps, *, fullscreen=False):
     """Change a patch only when the *receiver* sees the new input.
 
     A single monotonic clock covers both ends. The final sample is taken
@@ -101,6 +127,8 @@ def interaction(screen, host, remote, resolution, window, check_standby, target_
     assert str(os.stat("/proc/self/ns/net").st_ino) != os.environ["DIRECTDESK_LAB_PARENT_NET"]
     assert remote == ":70" and os.environ["DISPLAY"] != remote
     width, height = map(int, resolution.split("x"))
+    # The default 1100 x 800 window has a tab strip and a toolbar above the canvas.
+    center_x, center_y = (width // 2, height // 2) if fullscreen else (550, 430)
     lib = ct.CDLL("libX11.so.6")
     ptr, number, xid = ct.c_void_p, ct.c_int, ct.c_ulong
 
@@ -147,8 +175,7 @@ def interaction(screen, host, remote, resolution, window, check_standby, target_
         return time.monotonic()
 
     def matches(red):
-        # Both the test window size and its 16:9 canvas are fixed in this fixture.
-        image = grab(viewer, int(window), 550, 430, 1, 1, -1, 2)
+        image = grab(viewer, int(window), center_x, center_y, 1, 1, -1, 2)
         assert image
         color = pixel(image, 0, 0)
         free(image)
@@ -172,7 +199,7 @@ def interaction(screen, host, remote, resolution, window, check_standby, target_
                 set_pressed(red)
                 arrived = wait_for(lambda: state()[1] == red, "button state")
             else:
-                move(viewer, 0, int(window), 0, 0, 0, 0, 550 + direction * 140, 430)
+                move(viewer, 0, int(window), 0, 0, 0, 0, center_x + direction * 140, center_y)
                 flush(viewer)
                 arrived = wait_for(lambda: direction * (state()[0] - width // 2) > 20, "motion")
                 assert state()[1] == (mode == "drag"), "lost mouse button state"
@@ -189,13 +216,21 @@ def interaction(screen, host, remote, resolution, window, check_standby, target_
         screen.see("FPS")
         assert screen.hardware_codec() == "H264"
         slow = quality_controls(screen, host, remote, resolution, window, check_standby, target_fps)
+        if fullscreen:
+            toggle_fullscreen(screen, window, True, width, height)
         with animation(width, height, display=remote, hz=target_fps * 1.5):
             time.sleep(3)
             print("INTERACTION capture_fps", host.call("fixture_qos")["fps"], flush=True)
+            if fullscreen:
+                updates = list(scanline_rates(lib, viewer, int(window), 0, center_y + 10, width,
+                                              8, interval=0.0015))
+                print("FULLSCREEN", json.dumps({"resolution": resolution, "target": target_fps,
+                                                 "scanline_changes": updates}), flush=True)
+                assert min(updates) > 0, "fullscreen desktop stopped updating"
         samples("hover")
-        check_standby()
+        check_standby(toolbar=not fullscreen)
         samples("click")
-        check_standby()
+        check_standby(toolbar=not fullscreen)
         set_pressed(True)
         wait_for(lambda: state()[1], "begin drag")
         # Keep a moving background above the response patch so prefetch
@@ -205,6 +240,8 @@ def interaction(screen, host, remote, resolution, window, check_standby, target_
             samples("drag")
         set_pressed(False)
         wait_for(lambda: not state()[1], "end drag")
+        if fullscreen:
+            toggle_fullscreen(screen, window, False, width, height)
         print("PASS visible hover, click, drag and remote release", flush=True)
         assert not slow, f"decode or paint stalled at 30 FPS or below for {slow}"
         print(f"PASS quality selection and FPS changes through {target_fps} on the live desktop", flush=True)

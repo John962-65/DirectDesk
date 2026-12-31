@@ -844,7 +844,8 @@ impl Session {
         self.tools.chat(ctx, self.id);
         let mut panel = egui::CentralPanel::default();
         if self.video_id().is_some() {
-            panel = panel.frame(egui::Frame::new().fill(theme::CANVAS));
+            // App::clear_color already covers the canvas and its margins.
+            panel = panel.frame(egui::Frame::NONE);
         }
         panel.show(ctx, |ui| {
             if matches!(self.state, State::Ready) {

@@ -541,6 +541,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Use the framebuffer clear for the letterbox around the remote desktop.
+        theme::CANVAS.to_normalized_gamma_f32()
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         engine::native::set_clipboard_session(None);
         self.sessions.clear();

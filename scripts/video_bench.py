@@ -3,6 +3,7 @@ import contextlib
 import ctypes
 import json
 import threading
+import time
 
 
 @contextlib.contextmanager
@@ -83,11 +84,31 @@ def measure(host, client, bins, wait, resolution, minimum):
     host.call("set_controlled", enabled=False)
 
 
+def scanline_rates(x11, display, window, x, y, width, seconds, interval=0.003):
+    """Count changes visible to X11. A sample may miss frames, especially on a busy GPU."""
+    previous = None
+    started = time.monotonic()
+    for second in range(1, seconds + 1):
+        count = 0
+        while time.monotonic() < started + second:
+            image = x11.XGetImage(display, window, x, y, width, 1, -1, 2)
+            assert image
+            try:
+                pixels = tuple(x11.XGetPixel(image, offset, 0)
+                               for offset in range(0, width, max(1, width // 75)))
+            finally:
+                x11.XDestroyImage(image)
+            if previous is not None and previous != pixels:
+                count += 1
+            previous = pixels
+            time.sleep(interval)
+        yield count
+
+
 def window_rates(screen, display, resolution):
     """Measure session throughput and visible changes separately on two private X servers."""
     import os
     import re
-    import time
 
     width, height = map(int, resolution.split("x"))
     assert display == ":70" and os.environ["DISPLAY"] != display
@@ -117,21 +138,7 @@ def window_rates(screen, display, resolution):
     try:
         with animation(width, height, display=display):
             time.sleep(9)
-            previous = None
-            started = time.monotonic()
-            for second in range(1, 21):
-                count = 0
-                while time.monotonic() < started + second:
-                    image = x11.XGetImage(window, root, 134, 530, 925, 1, -1, 2)
-                    assert image
-                    try:
-                        pixels = tuple(x11.XGetPixel(image, x, 0) for x in range(0, 925, 12))
-                    finally:
-                        x11.XDestroyImage(image)
-                    if previous is not None and previous != pixels:
-                        count += 1
-                    previous = pixels
-                    time.sleep(0.003)
+            for count in scanline_rates(x11, window, root, 134, 530, 925, 20):
                 # The egui toolbar replaces its accessibility node as the
                 # live measurements change. Read this second's label.
                 monitor = screen.see("FPS")

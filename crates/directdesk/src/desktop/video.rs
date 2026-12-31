@@ -189,7 +189,11 @@ impl Renderer {
                     gl.active_texture(glow::TEXTURE0 + unit as u32);
                     gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
                 }
+                // The NV12 shader always emits opaque pixels. Avoid reading the
+                // destination for every pixel, then restore blending for egui.
+                gl.disable(glow::BLEND);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                gl.enable(glow::BLEND);
                 gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, None);
