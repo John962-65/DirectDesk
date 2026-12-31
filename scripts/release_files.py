@@ -42,6 +42,7 @@ def licenses():
         "rustdesk-1.5.4-latency.patch": ROOT / "patches/rustdesk-1.5.4-latency.patch",
         "hbb-common-desktop.patch": ROOT / "patches/hbb-common-desktop.patch",
         "rustdesk-1.5.4-motion.patch": ROOT / "patches/rustdesk-1.5.4-motion.patch",
+        "rustdesk-1.5.4-workspace.patch": ROOT / "patches/rustdesk-1.5.4-workspace.patch",
         "hwcodec-0.8.0-low-latency.patch": ROOT / "patches/hwcodec-0.8.0-low-latency.patch",
         "hbb-common-direct-ice.patch": ROOT / "patches/hbb-common-direct-ice.patch",
         "webrtc-util-udp-device.patch": ROOT / "patches/webrtc-util-udp-device.patch",
