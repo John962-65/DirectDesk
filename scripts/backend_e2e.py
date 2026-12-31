@@ -44,7 +44,8 @@ MANUAL_ROUTES = 'sed -i -e \'s/^need_p2p = true$/need_p2p = false/\' -e \'/^\\[f
 
 
 class Instance:
-    def __init__(self, stack, root, label, binary, bins, role="standalone", uid=None, *, manual_routes=False, nat=False):
+    def __init__(self, stack, root, label, binary, bins, role="standalone", uid=None, *,
+                 manual_routes=False, nat=False, clock_steps=False):
         self.prefix = ["ip", "netns", "exec", label] if nat else []
         self.dir = root / label
         self.dir.mkdir(mode=0o700)
@@ -79,6 +80,13 @@ class Instance:
                    XDG_CONFIG_HOME=str(self.dir / "config"), XDG_DATA_HOME=str(self.dir / "data"),
                    XDG_SESSION_TYPE="x11",
                    TOKIO_WORKER_THREADS="2", RUST_BACKTRACE="1")
+        if clock_steps:
+            assert nat and label == "host"
+            # Scope the fake clock to this isolated test process tree.
+            self.clock_file = self.dir / "wall-clock"
+            self.clock_file.write_text("+0\n")
+            env.update(LD_PRELOAD="/tmp/fixture-clock.so", FAKETIME_NO_CACHE="1",
+                       FAKETIME_DONT_FAKE_MONOTONIC="1", FAKETIME_TIMESTAMP_FILE=str(self.clock_file))
         credentials = {}
         if uid is not None:
             os.chown(self.dir, uid, uid)
@@ -162,8 +170,9 @@ class Instance:
 
     def exit(self):
         self.call("fixture_exit")
-        if self.child.wait(timeout=20):
-            raise RuntimeError("test instance did not exit cleanly")
+        code = self.child.wait(timeout=20)
+        if code:
+            raise RuntimeError(f"test instance exited with status {code}")
 
 
 def release_check(fd, timeout=10):

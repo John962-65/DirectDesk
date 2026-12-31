@@ -39,7 +39,7 @@ PRESET_MAPPING = {"ice-nat-lease", "ice-nat-pcp", "ice-nat-pmp-lease", "ice-nat-
 ROUTER_MODES = ("ice-nat-uplink", "ice-nat-pmp")
 HANDSHAKE_MODES = {"ice-nat-dtls": "v6", "ice-nat-dtls4": "v4"}
 LOSS_MODES = {"ice-nat-loss": (19, "3"), "ice-nat-burst": (31, "3-4")}
-LIVE_NAT_MODES = (*LOSS_MODES, "ice-nat-recovery", "ice-nat-quality", "ice-nat-no-backup", "ice-nat-early-cut")
+LIVE_NAT_MODES = (*LOSS_MODES, "ice-nat-clock", "ice-nat-recovery", "ice-nat-quality", "ice-nat-no-backup", "ice-nat-early-cut")
 STRIDE_MODES = ("ice-nat-stride", "ice-nat-wide", "ice-nat-shift", "ice-nat-skip")
 ALIAS_MODES = {"ice-nat-alias": "client", "ice-nat-host-alias": "host", "ice-nat-two": "client",
                "ice-nat-two-only": "host"}
@@ -918,6 +918,34 @@ def delay_id_relay(port, one_way_ms, nat):
     return checks
 
 
+def exercise_clock_steps(screen, remote_display, host):
+    """Step CLOCK_REALTIME while a real desktop has outstanding SCTP data."""
+    from video_bench import animation
+
+    origin = host.call("fixture_clock_offset")
+    def step(offset):
+        staged = host.clock_file.with_suffix(".new")
+        staged.write_text(f"{offset / 1000:+.3f}\n")
+        staged.replace(host.clock_file)
+        measured = host.call("fixture_clock_offset") - origin
+        assert abs(measured - offset) < 60, f"clock step ineffective ({measured} ms)"
+
+    with animation(640, 480, display=remote_display):
+        # Roll back 407, 498 and 808 ms while SCTP is waiting for acknowledgements.
+        for offset in (-407, -905, -1713, 1500):
+            time.sleep(0.45)
+            step(offset)
+        # Cross ICE's idle deadline repeatedly so a successful incoming packet
+        # between the clock change and one connectivity check cannot hide a bug.
+        for n in range(1, 160):
+            time.sleep(0.025)
+            step(n * 45_000)
+        step(0)
+    run(["xsetroot", "-display", remote_display, "-solid", "#415ae2"])
+    screen.wait("fresh video after clock steps",
+                lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 250, timeout=6)
+
+
 def exercise_packet_loss(screen, remote_display, root, mode):
     """Drop single packets or pairs of large datagrams on the isolated video path."""
     from PIL import Image
@@ -1001,7 +1029,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             nat_lab.desktop_network(stack, client_tun=id_mode in ("ice-nat-tun", "ice-nat-pmp"),
                                     backup=id_mode in ("ice-nat-backup", *EGRESS_MODES),
                                     profile=id_mode in PROFILE_MODES, tcp=id_mode in (*TCP_MODES, "ice-nat-tcp-off"))
-            if (id_mode == "ice-nat-quality" and video) or id_mode == "ice-nat-recovery":
+            if (id_mode == "ice-nat-quality" and video) or id_mode in ("ice-nat-clock", "ice-nat-recovery"):
                 rtt_ms = video_rtt_ms if video else 40
                 print("LAB simulated direct RTT (ms)", rtt_ms, flush=True)
                 for side in ("host", "client"):
@@ -1131,7 +1159,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                 host = Instance(stack, root, "host", binary, bins, "receiver-service")
                 display = Instance(stack, root, "display", binary, bins, "receiver-agent")
             else:
-                host = display = Instance(stack, root, "host", binary, bins, manual_routes=outage, nat=nat)
+                host = display = Instance(stack, root, "host", binary, bins, manual_routes=outage,
+                                          nat=nat, clock_steps=id_mode == "ice-nat-clock")
             run(["xsetroot", "-solid", "#cc269c"])
         finally:
             os.environ["DISPLAY"] = local_display
@@ -1736,6 +1765,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                     assert not screen.find("恢复自动选路")
                     check_pointer()
                     print("PASS recent device returns to direct after reopening the desktop", flush=True)
+                if id_mode == "ice-nat-clock":
+                    exercise_clock_steps(screen, remote_display, host)
+                    check_pointer("clock recovery")
+                    assert screen.find("直连", exact=True)
+                    assert 0 <= standby_bytes() - idle <= 256, "clock correction caused fallback"
+                    print("PASS wall-clock steps preserved direct video and input", flush=True)
                 if id_mode in LOSS_MODES:
                     exercise_packet_loss(screen, remote_display, root, id_mode)
                     check_keyboard(screen, win, remote_display)
@@ -2491,6 +2526,11 @@ def main():
                 "--setenv", "DIRECTDESK_LAB_PARENT_NET", str(os.stat("/proc/self/ns/net").st_ino)]
     if args.id_mode in NAT_MODES:
         cmd += ["--cap-add", "CAP_SYS_ADMIN"]
+    if args.id_mode == "ice-nat-clock":
+        library = Path(os.environ.get("DIRECTDESK_LAB_FAKETIME", "/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1"))
+        if not library.is_file():
+            p.error("ice-nat-clock requires libfaketime or DIRECTDESK_LAB_FAKETIME")
+        cmd += ["--ro-bind", str(library.resolve()), "/tmp/fixture-clock.so"]
     if args.vaapi:
         node = "/dev/dri/renderD128"
         cmd += ["--dev-bind", node, node, "--setenv", "DIRECTDESK_LAB_REQUIRE_HW", "1"]

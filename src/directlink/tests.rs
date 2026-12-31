@@ -428,7 +428,11 @@ mod isolated {
     // Exercise the real signed-ID exchange inside the private desktop fixture.
     // In the native race the relay connects first. Only then release
     // the other, signed TCP result from the same ID service.
-    fn id_service(race: bool, nat: bool, override_relay: bool) -> ResultType<Value> {
+    fn id_service(
+        race: bool,
+        nat: bool,
+        override_relay: bool,
+    ) -> ResultType<(Value, tokio::runtime::Runtime)> {
         use hbb_common::{
             config::Config,
             rendezvous_proto::{IdPk, RelayResponse, RendezvousMessage},
@@ -466,15 +470,17 @@ mod isolated {
         response.set_pk(sign::sign(&identity.write_to_bytes()?, &sk).into());
         let mut reply = RendezvousMessage::new();
         reply.set_relay_response(response);
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(serve_ids(directory, relay, reply, race.then_some(direct)))
-        });
-        Ok(
+        // The fixture owns this runtime. Dropping it releases the last Server
+        // handles and joins video services before process-wide codec teardown.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.spawn(serve_ids(directory, relay, reply, race.then_some(direct)));
+        Ok((
             json!({"port":port, "relay":endpoint.port(), "direct": direct_port, "authority":crate::encode64(pk.0)}),
-        )
+            runtime,
+        ))
     }
 
     async fn serve_ids(
@@ -645,6 +651,9 @@ mod isolated {
         let mut lines = BufReader::new(stream.try_clone()?).lines();
         let mut held = None;
         let mut ice = None;
+        let mut directory_runtime = None;
+        let wall_start = std::time::SystemTime::now();
+        let monotonic_start = std::time::Instant::now();
         while let Some(line) = lines.next().transpose()? {
             let q: Value = serde_json::from_str(&line)?;
             let result: ResultType<Value> = (|| match q["op"].as_str() {
@@ -662,6 +671,15 @@ mod isolated {
                     )
                     .await?
                 }),
+                Some("fixture_clock_offset") => {
+                    let wall_ms = match std::time::SystemTime::now().duration_since(wall_start) {
+                        Ok(delta) => delta.as_millis() as i64,
+                        Err(error) => -(error.duration().as_millis() as i64),
+                    };
+                    Ok(json!(
+                        wall_ms - monotonic_start.elapsed().as_millis() as i64
+                    ))
+                }
                 Some("fixture_encoder") => Ok(crate::server::video_service::encoder_sample()),
                 Some("fixture_qos") => {
                     let mut qos = crate::server::video_service::VIDEO_QOS.lock().unwrap();
@@ -759,8 +777,9 @@ mod isolated {
                     } else {
                         LocalConfig::set_option("enable-webrtc".into(), "N".into());
                     }
-                    let directory =
+                    let (directory, runtime) =
                         id_service(q["race"] == true, nat, q["override_relay"] == true)?;
+                    directory_runtime = Some(runtime);
                     if nat && q["tcp_observer"] == true {
                         let port = directory["port"].as_u64().context("directory port")?;
                         Config::set_option(
@@ -835,6 +854,7 @@ mod isolated {
                 break;
             }
         }
+        drop(directory_runtime);
         worker::shutdown();
         Ok(())
     }

@@ -129,7 +129,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get -qq update
-          sudo apt-get install -yqq clang cmake ninja-build nasm bubblewrap iproute2 nftables xvfb xauth gnome-keyring dbus-x11 openbox xdotool xclip x11-utils x11-xserver-utils at-spi2-core python3-pyatspi python3-pil python3-gi gir1.2-gtk-3.0 libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libxkbcommon-dev libxkbcommon-x11-0 libegl1-mesa-dev libx11-dev fonts-noto-cjk libclang-dev libgtk-3-dev libasound2-dev libpulse-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xtest0-dev libxdo-dev libxfixes-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev libva-dev libdrm-dev libvdpau-dev libwayland-dev wayland-protocols
+          sudo apt-get install -yqq clang cmake ninja-build nasm bubblewrap iproute2 nftables libfaketime xvfb xauth gnome-keyring dbus-x11 openbox xdotool xclip x11-utils x11-xserver-utils at-spi2-core python3-pyatspi python3-pil python3-gi gir1.2-gtk-3.0 libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libxkbcommon-dev libxkbcommon-x11-0 libegl1-mesa-dev libx11-dev fonts-noto-cjk libclang-dev libgtk-3-dev libasound2-dev libpulse-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xtest0-dev libxdo-dev libxfixes-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev libva-dev libdrm-dev libvdpau-dev libwayland-dev wayland-protocols
       - name: macOS NASM 2.16.03
         if: runner.os == 'macOS' && runner.arch == 'X64'
         run: |
@@ -227,7 +227,7 @@ jobs:
           for mode in ice-nat-alt ice-nat-dual ice-nat-v6 ice-nat-multi ice-nat-v6-backup ice-nat-dtls ice-nat-dtls4 \
               ice-nat-stride ice-nat-wide ice-nat-shift ice-nat-skip ice-nat-alias ice-nat-host-alias ice-nat-two ice-nat-two-only \
               ice-nat-pool ice-nat-rotate ice-nat-tcp ice-nat-tcp-only ice-nat-tcp-observed ice-nat-tcp-mixed ice-nat-tcp6 ice-nat-tcp-off \
-              ice-nat-early-cut ice-nat-recovery ice-nat-loss ice-nat-burst ice-nat-quality ice-nat-no-backup \
+              ice-nat-early-cut ice-nat-clock ice-nat-recovery ice-nat-loss ice-nat-burst ice-nat-quality ice-nat-no-backup \
               ice-nat-sync ice-nat-blocks ice-nat-backup ice-nat-cold ice-nat-campus ice-nat-campus-local \
               ice-nat-split ice-nat-egress ice-nat-egress-missing ice-nat-carrier ice-nat-cgnat ice-nat-random \
               ice-nat-lease ice-nat-host-lease ice-nat-hotspot ice-nat-lease-off ice-nat-occupied \

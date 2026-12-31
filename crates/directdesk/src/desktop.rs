@@ -109,6 +109,13 @@ pub struct Session {
     edge_captured: bool,
 }
 
+fn request_video_repaint(ctx: &Context) {
+    // egui 0.33 schedules a second pass for zero-delay requests. The smallest
+    // positive delay requests a single pass, due now after egui subtracts
+    // the predicted frame time. VideoOutput already wakes us for each new frame.
+    ctx.request_repaint_after(Duration::from_nanos(1));
+}
+
 impl Session {
     pub fn open(
         ctx: &Context,
@@ -146,7 +153,7 @@ impl Session {
         // Video is coalesced separately. Never discard an authentication or close event.
         let (send, events) = mpsc::channel();
         let window = ctx.clone();
-        let video = VideoOutput::new(move || window.request_repaint());
+        let video = VideoOutput::new(move || request_video_repaint(&window));
         let window = ctx.clone();
         let sink = StreamSink::new(move |event| {
             let ok = send.send(event).is_ok();
@@ -1083,6 +1090,28 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_wakes_the_window_immediately_for_one_pass() {
+        let ctx = Context::default();
+        let draw = || {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        };
+        // Drain the initial layout passes before a real decoder would start.
+        draw();
+        draw();
+        assert!(!ctx.has_requested_repaint());
+
+        let (send, wakes) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |request| send.send(request.delay).unwrap());
+        for _ in 0..3 {
+            request_video_repaint(&ctx);
+            assert_eq!(wakes.try_recv(), Ok(Duration::ZERO));
+            draw();
+            assert!(!ctx.has_requested_repaint());
+            assert!(wakes.try_recv().is_err());
+        }
+    }
 
     #[test]
     fn changed_rows_include_gaps_and_identical_frames_need_no_upload() {

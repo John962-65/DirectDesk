@@ -68,8 +68,10 @@ def prepare_webrtc():
         raise RuntimeError("Unexpected WebRTC source")
     git(source, "restore", "--source=HEAD", "--", "util/Cargo.toml", "util/src/vnet/net.rs",
         "ice/Cargo.toml", "ice/src/agent/agent_gather.rs", "ice/src/agent/agent_internal.rs",
+        "ice/src/agent/mod.rs", "ice/src/candidate/candidate_base.rs",
         "ice/src/agent/agent_selector.rs", "ice/src/candidate/mod.rs", "ice/src/util/mod.rs",
-        "sctp/src/timer/rtx_timer.rs",
+        "sctp/src/association/association_internal.rs", "sctp/src/association/mod.rs",
+        "sctp/src/chunk/chunk_payload_data.rs", "sctp/src/timer/rtx_timer.rs",
         "webrtc/Cargo.toml", "webrtc/src/api/setting_engine/mod.rs", "webrtc/src/sctp_transport/mod.rs")
     for patch in ("webrtc-util-udp-device.patch", "webrtc-ice-stun.patch", "webrtc-direct-repair.patch"):
         git(source, "apply", "--whitespace=nowarn", str(ROOT / "patches" / patch))

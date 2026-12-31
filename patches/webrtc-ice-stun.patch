@@ -16,7 +16,7 @@ index 18324538..9e912965 100644
  arc-swap = "1"
  async-trait = "0.1"
 diff --git a/ice/src/agent/agent_gather.rs b/ice/src/agent/agent_gather.rs
-index 899908ad..c9b55711 100644
+index 899908ad..26480359 100644
 --- a/ice/src/agent/agent_gather.rs
 +++ b/ice/src/agent/agent_gather.rs
 @@ -2,6 +2,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
@@ -476,7 +476,7 @@ index 899908ad..c9b55711 100644
                      }
  
 diff --git a/ice/src/agent/agent_internal.rs b/ice/src/agent/agent_internal.rs
-index 6532f7f7..d8d50097 100644
+index 6532f7f7..fada4d19 100644
 --- a/ice/src/agent/agent_internal.rs
 +++ b/ice/src/agent/agent_internal.rs
 @@ -2,6 +2,7 @@ use portable_atomic::{AtomicBool, AtomicU64};
@@ -783,7 +783,37 @@ index 6532f7f7..d8d50097 100644
          log::trace!("[{}]: pinging all candidates", self.get_name(),);
  
          let mut pairs: Vec<(
-@@ -512,7 +738,7 @@ impl AgentInternal {
+@@ -442,12 +668,7 @@ impl AgentInternal {
+             let selected_pair = self.agent_conn.selected_pair.load();
+             (*selected_pair).as_ref().map_or_else(
+                 || (false, Duration::from_secs(0)),
+-                |selected_pair| {
+-                    let disconnected_time = SystemTime::now()
+-                        .duration_since(selected_pair.remote.last_received())
+-                        .unwrap_or_else(|_| Duration::from_secs(0));
+-                    (true, disconnected_time)
+-                },
++                |selected_pair| (true, selected_pair.remote.idle_for(false)),
+             )
+         };
+ 
+@@ -493,13 +714,8 @@ impl AgentInternal {
+         };
+ 
+         if let (Some(local), Some(remote)) = (local, remote) {
+-            let last_sent = SystemTime::now()
+-                .duration_since(local.last_sent())
+-                .unwrap_or_else(|_| Duration::from_secs(0));
+-
+-            let last_received = SystemTime::now()
+-                .duration_since(remote.last_received())
+-                .unwrap_or_else(|_| Duration::from_secs(0));
++            let last_sent = local.idle_for(true);
++            let last_received = remote.idle_for(false);
+ 
+             if (self.keepalive_interval != Duration::from_secs(0))
+                 && ((last_sent > self.keepalive_interval)
+@@ -512,7 +728,7 @@ impl AgentInternal {
          }
      }
  
@@ -792,7 +822,7 @@ index 6532f7f7..d8d50097 100644
          let _ = self.force_candidate_contact_tx.try_send(true);
      }
  
-@@ -566,6 +792,12 @@ impl AgentInternal {
+@@ -566,6 +782,12 @@ impl AgentInternal {
          let network_type = c.network_type();
          {
              let mut local_candidates = self.local_candidates.lock().await;
@@ -805,7 +835,7 @@ index 6532f7f7..d8d50097 100644
              if let Some(cands) = local_candidates.get(&network_type) {
                  for cand in cands {
                      if cand.equal(&**c) {
-@@ -619,6 +851,9 @@ impl AgentInternal {
+@@ -619,6 +841,9 @@ impl AgentInternal {
                  return Err(Error::ErrClosed);
              }
              done_tx.take();
@@ -815,7 +845,7 @@ index 6532f7f7..d8d50097 100644
          };
          self.delete_all_candidates().await;
          {
-@@ -653,6 +888,9 @@ impl AgentInternal {
+@@ -653,6 +878,9 @@ impl AgentInternal {
      ///
      /// This is used for restarts, failures and on close.
      pub(crate) async fn delete_all_candidates(&self) {
@@ -825,7 +855,7 @@ index 6532f7f7..d8d50097 100644
          {
              let mut local_candidates = self.local_candidates.lock().await;
              for cs in local_candidates.values_mut() {
-@@ -922,7 +1160,7 @@ impl AgentInternal {
+@@ -922,7 +1150,7 @@ impl AgentInternal {
              }
  
              if remote_candidate.is_none() {
@@ -835,7 +865,7 @@ index 6532f7f7..d8d50097 100644
                  let prflx_candidate_config = CandidatePeerReflexiveConfig {
                      base_config: CandidateBaseConfig {
 diff --git a/ice/src/agent/agent_selector.rs b/ice/src/agent/agent_selector.rs
-index 72ba1c5f..da54bd2c 100644
+index 72ba1c5f..758484d9 100644
 --- a/ice/src/agent/agent_selector.rs
 +++ b/ice/src/agent/agent_selector.rs
 @@ -107,6 +107,39 @@ impl AgentInternal {
@@ -961,11 +991,124 @@ index 72ba1c5f..da54bd2c 100644
          }
      }
  }
+diff --git a/ice/src/agent/mod.rs b/ice/src/agent/mod.rs
+index 6e4111bf..dd41f3cb 100644
+--- a/ice/src/agent/mod.rs
++++ b/ice/src/agent/mod.rs
+@@ -20,7 +20,6 @@ use std::net::{Ipv4Addr, SocketAddr};
+ use std::pin::Pin;
+ use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+-use std::time::SystemTime;
+ 
+ use agent_config::*;
+ use agent_internal::*;
+diff --git a/ice/src/candidate/candidate_base.rs b/ice/src/candidate/candidate_base.rs
+index 08125672..20c2d563 100644
+--- a/ice/src/candidate/candidate_base.rs
++++ b/ice/src/candidate/candidate_base.rs
+@@ -2,7 +2,7 @@ use std::fmt;
+ use std::ops::Add;
+ use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+-use std::time::{Duration, SystemTime, UNIX_EPOCH};
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ 
+ use async_trait::async_trait;
+ use crc::{Crc, CRC_32_ISCSI};
+@@ -46,6 +46,11 @@ pub struct CandidateBase {
+ 
+     pub(crate) last_sent: AtomicU64,
+     pub(crate) last_received: AtomicU64,
++    // Preserve wall timestamps for statistics. ICE deadlines use offsets
++    // from this candidate's creation, with zero reserved for unseen traffic.
++    pub(crate) created: Instant,
++    pub(crate) sent_tick: AtomicU64,
++    pub(crate) received_tick: AtomicU64,
+ 
+     pub(crate) conn: Option<Arc<dyn util::Conn + Send + Sync>>,
+     pub(crate) closed_ch: Arc<Mutex<Option<broadcast::Sender<()>>>>,
+@@ -76,6 +81,9 @@ impl Default for CandidateBase {
+ 
+             last_sent: AtomicU64::new(0),
+             last_received: AtomicU64::new(0),
++            created: Instant::now(),
++            sent_tick: AtomicU64::new(0),
++            received_tick: AtomicU64::new(0),
+ 
+             conn: None,
+             closed_ch: Arc::new(Mutex::new(None)),
+@@ -157,6 +165,21 @@ impl Candidate for CandidateBase {
+         UNIX_EPOCH.add(Duration::from_nanos(self.last_sent.load(Ordering::SeqCst)))
+     }
+ 
++    fn idle_for(&self, outbound: bool) -> Duration {
++        let tick = if outbound {
++            &self.sent_tick
++        } else {
++            &self.received_tick
++        };
++        match tick.load(Ordering::Relaxed) {
++            0 => Duration::MAX,
++            t => self
++                .created
++                .elapsed()
++                .saturating_sub(Duration::from_micros(t - 1)),
++        }
++    }
++
+     /// Returns candidate NetworkType.
+     fn network_type(&self) -> NetworkType {
+         NetworkType::from(self.network_type.load(Ordering::SeqCst))
+@@ -257,13 +280,16 @@ impl Candidate for CandidateBase {
+     }
+ 
+     fn seen(&self, outbound: bool) {
++        let tick = self.created.elapsed().as_micros() as u64 + 1;
+         let d = SystemTime::now()
+             .duration_since(UNIX_EPOCH)
+             .unwrap_or_else(|_| Duration::from_secs(0));
+ 
+         if outbound {
++            self.sent_tick.fetch_max(tick, Ordering::Relaxed);
+             self.set_last_sent(d);
+         } else {
++            self.received_tick.fetch_max(tick, Ordering::Relaxed);
+             self.set_last_received(d);
+         }
+     }
 diff --git a/ice/src/candidate/mod.rs b/ice/src/candidate/mod.rs
-index dbc814d6..d1bee49e 100644
+index dbc814d6..c4aba2cb 100644
 --- a/ice/src/candidate/mod.rs
 +++ b/ice/src/candidate/mod.rs
-@@ -232,6 +232,11 @@ pub struct CandidatePair {
+@@ -17,7 +17,7 @@ use std::fmt;
+ use std::net::{IpAddr, SocketAddr};
+ use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+-use std::time::SystemTime;
++use std::time::{Duration, SystemTime};
+ 
+ use async_trait::async_trait;
+ use candidate_base::*;
+@@ -61,6 +61,17 @@ pub trait Candidate: fmt::Display {
+     /// The last time this candidate sent traffic
+     fn last_sent(&self) -> SystemTime;
+ 
++    /// Age of the last packet in this direction. Implementations with a
++    /// monotonic source can keep ICE timers independent of clock corrections.
++    fn idle_for(&self, outbound: bool) -> Duration {
++        let last = if outbound {
++            self.last_sent()
++        } else {
++            self.last_received()
++        };
++        last.elapsed().unwrap_or_default()
++    }
++
+     fn network_type(&self) -> NetworkType;
+     fn address(&self) -> String;
+     fn port(&self) -> u16;
+@@ -232,6 +243,11 @@ pub struct CandidatePair {
      pub remote: Arc<dyn Candidate + Send + Sync>,
      pub local: Arc<dyn Candidate + Send + Sync>,
      pub(crate) binding_request_count: AtomicU16,
@@ -977,7 +1120,7 @@ index dbc814d6..d1bee49e 100644
      pub(crate) state: AtomicU8, // convert it to CandidatePairState,
      pub(crate) nominated: AtomicBool,
      pub(crate) nominate_on_binding_success: AtomicBool,
-@@ -245,6 +250,11 @@ impl Default for CandidatePair {
+@@ -245,6 +261,11 @@ impl Default for CandidatePair {
              local: Arc::new(CandidateBase::default()),
              state: AtomicU8::new(CandidatePairState::Waiting as u8),
              binding_request_count: AtomicU16::new(0),
@@ -989,7 +1132,7 @@ index dbc814d6..d1bee49e 100644
              nominated: AtomicBool::new(false),
              nominate_on_binding_success: AtomicBool::new(false),
          }
-@@ -285,6 +295,54 @@ impl PartialEq for CandidatePair {
+@@ -285,6 +306,54 @@ impl PartialEq for CandidatePair {
      }
  }
  
@@ -1044,7 +1187,7 @@ index dbc814d6..d1bee49e 100644
  impl CandidatePair {
      #[must_use]
      pub fn new(
-@@ -293,11 +351,16 @@ impl CandidatePair {
+@@ -293,11 +362,16 @@ impl CandidatePair {
          controlling: bool,
      ) -> Self {
          Self {

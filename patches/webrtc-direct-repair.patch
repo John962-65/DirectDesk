@@ -127,3 +127,127 @@ diff --git a/sctp/src/timer/rtx_timer.rs b/sctp/src/timer/rtx_timer.rs
 +                let interval = desktop_interval(id, rto, n_rtos);
                  let timer = tokio::time::sleep(Duration::from_millis(interval));
                  tokio::pin!(timer);
+diff --git a/sctp/src/association/association_internal.rs b/sctp/src/association/association_internal.rs
+index bb624d01..9c662caa 100644
+--- a/sctp/src/association/association_internal.rs
++++ b/sctp/src/association/association_internal.rs
+@@ -1227,10 +1227,7 @@ impl AssociationInternal {
+                     //        chunk or for a later instance)
+                     if c.nsent == 1 && sna32gte(c.tsn, self.min_tsn2measure_rtt) {
+                         self.min_tsn2measure_rtt = self.my_next_tsn;
+-                        let rtt = match SystemTime::now().duration_since(c.since) {
+-                            Ok(rtt) => rtt,
+-                            Err(_) => return Err(Error::ErrInvalidSystemTime),
+-                        };
++                        let rtt = c.first_sent_at.elapsed();
+                         let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
+                         log::trace!(
+                             "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
+@@ -1287,10 +1284,7 @@ impl AssociationInternal {
+ 
+                         if c.nsent == 1 {
+                             self.min_tsn2measure_rtt = self.my_next_tsn;
+-                            let rtt = match SystemTime::now().duration_since(c.since) {
+-                                Ok(rtt) => rtt,
+-                                Err(_) => return Err(Error::ErrInvalidSystemTime),
+-                            };
++                            let rtt = c.first_sent_at.elapsed();
+                             let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
+                             log::trace!(
+                                 "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
+@@ -2099,10 +2093,10 @@ impl AssociationInternal {
+             // Assign TSN
+             c.tsn = self.generate_next_tsn();
+ 
+-            c.since = SystemTime::now(); // use to calculate RTT and also for maxPacketLifeTime
++            c.first_sent_at = Instant::now();
+             c.nsent = 1; // being sent for the first time
+             c.sent_seq = self.send_seq;
+-            c.sent_at = Instant::now();
++            c.sent_at = c.first_sent_at;
+             self.send_seq += 1;
+             // RFC 7053: ask for the SACK at once. With no congestion window the RTO floors are
+             // sized for a peer that answers within an RTT, not one holding a delayed ack for
+@@ -2287,17 +2281,16 @@ impl AssociationInternal {
+                     );
+                 }
+             } else if reliability_type == ReliabilityType::Timed {
+-                if let Ok(elapsed) = SystemTime::now().duration_since(c.since) {
+-                    if elapsed.as_millis() as u32 >= reliability_value {
+-                        c.set_abandoned(true);
+-                        log::trace!(
+-                            "[{}] marked as abandoned: tsn={} ppi={} (timed: {:?})",
+-                            self.name,
+-                            c.tsn,
+-                            c.payload_type,
+-                            elapsed
+-                        );
+-                    }
++                let elapsed = c.first_sent_at.elapsed();
++                if elapsed >= Duration::from_millis(u64::from(reliability_value)) {
++                    c.set_abandoned(true);
++                    log::trace!(
++                        "[{}] marked as abandoned: tsn={} ppi={} (timed: {:?})",
++                        self.name,
++                        c.tsn,
++                        c.payload_type,
++                        elapsed
++                    );
+                 }
+             }
+         } else {
+diff --git a/sctp/src/association/mod.rs b/sctp/src/association/mod.rs
+index bc588e7c..0c0f842c 100644
+--- a/sctp/src/association/mod.rs
++++ b/sctp/src/association/mod.rs
+@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
+ use std::fmt;
+ use std::sync::atomic::Ordering;
+ use std::sync::Arc;
++#[cfg(test)]
+ use std::time::SystemTime;
+ 
+ use association_internal::*;
+diff --git a/sctp/src/chunk/chunk_payload_data.rs b/sctp/src/chunk/chunk_payload_data.rs
+index 7b3d77ff..ff9b1b66 100644
+--- a/sctp/src/chunk/chunk_payload_data.rs
++++ b/sctp/src/chunk/chunk_payload_data.rs
+@@ -1,7 +1,7 @@
+ use std::fmt;
+ use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+-use std::time::{Instant, SystemTime};
++use std::time::Instant;
+ 
+ use bytes::{Buf, BufMut, Bytes, BytesMut};
+ use portable_atomic::AtomicBool;
+@@ -109,8 +109,9 @@ pub struct ChunkPayloadData {
+     pub(crate) acked: bool,
+     pub(crate) miss_indicator: u32,
+ 
+-    /// Partial-reliability parameters used only by sender
+-    pub(crate) since: SystemTime,
++    /// Original transmission time for RTT and timed reliability. Wall clock
++    /// corrections must never invalidate a SACK or expire in-flight data.
++    pub(crate) first_sent_at: Instant,
+     /// number of transmission made for this chunk
+     pub(crate) nsent: u32,
+     /// Place of this chunk's latest transmission in the association's send order; an ack for
+@@ -144,7 +145,7 @@ impl Default for ChunkPayloadData {
+             user_data: Bytes::new(),
+             acked: false,
+             miss_indicator: 0,
+-            since: SystemTime::now(),
++            first_sent_at: Instant::now(),
+             nsent: 0,
+             sent_seq: 0,
+             sent_at: Instant::now(),
+@@ -225,7 +226,7 @@ impl Chunk for ChunkPayloadData {
+             user_data,
+             acked: false,
+             miss_indicator: 0,
+-            since: SystemTime::now(),
++            first_sent_at: Instant::now(),
+             nsent: 0,
+             sent_seq: 0,
+             sent_at: Instant::now(),
