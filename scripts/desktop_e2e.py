@@ -923,12 +923,13 @@ def exercise_clock_steps(screen, remote_display, host):
     from video_bench import animation
 
     origin = host.call("fixture_clock_offset")
+
     def step(offset):
         staged = host.clock_file.with_suffix(".new")
         staged.write_text(f"{offset / 1000:+.3f}\n")
         staged.replace(host.clock_file)
         measured = host.call("fixture_clock_offset") - origin
-        assert abs(measured - offset) < 60, f"clock step ineffective ({measured} ms)"
+        assert abs(measured - offset) < 60, f"clock step {offset} ms measured {measured} ms"
 
     with animation(640, 480, display=remote_display):
         # Roll back 407, 498 and 808 ms while SCTP is waiting for acknowledgements.
@@ -2527,7 +2528,9 @@ def main():
     if args.id_mode in NAT_MODES:
         cmd += ["--cap-add", "CAP_SYS_ADMIN"]
     if args.id_mode == "ice-nat-clock":
-        library = Path(os.environ.get("DIRECTDESK_LAB_FAKETIME", "/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1"))
+        # Multiple SCTP, ICE and video threads reload the same timestamp file.
+        # Serialize reloads to avoid briefly seeing the unadjusted wall clock.
+        library = Path(os.environ.get("DIRECTDESK_LAB_FAKETIME", "/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1"))
         if not library.is_file():
             p.error("ice-nat-clock requires libfaketime or DIRECTDESK_LAB_FAKETIME")
         cmd += ["--ro-bind", str(library.resolve()), "/tmp/fixture-clock.so"]
