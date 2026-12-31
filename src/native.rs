@@ -1,8 +1,10 @@
 //! In-process desktop transport. Only mobile uses the generated Dart bridge.
+use crate::client::{MediaData, MediaSender};
 pub use crate::directlink::directory::Directory;
 pub use crate::directlink::file_clipboard::{ClipboardState, FileClipboard};
 use crate::flutter_ffi::EventToUI;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub struct SyncReturn<T>(pub T);
@@ -308,7 +310,70 @@ impl crate::client::LoginConfigHandler {
     }
 }
 
+struct Decoder {
+    // Only the owning display keeps the channel alive. Closing a tab still
+    // disconnects an idle decoder immediately, even while other tabs run.
+    wake: Weak<MediaSender>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+pub(crate) struct DecoderThreads {
+    threads: Mutex<Vec<Decoder>>,
+    stopping: AtomicBool,
+}
+
+pub(crate) static DECODERS: DecoderThreads = DecoderThreads::new();
+
+impl DecoderThreads {
+    const fn new() -> Self {
+        Self {
+            threads: Mutex::new(Vec::new()),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn spawn(&self, sender: &Arc<MediaSender>, decode: impl FnOnce() + Send + 'static) {
+        // Registration and the final drain must agree on ownership even when
+        // the first frame arrives during window teardown.
+        let mut threads = self.threads.lock().unwrap();
+        if self.stopping() {
+            return;
+        }
+        for finished in threads.extract_if(.., |decoder| decoder.thread.is_finished()) {
+            let _ = finished.thread.join();
+        }
+        threads.push(Decoder {
+            wake: Arc::downgrade(sender),
+            thread: std::thread::spawn(decode),
+        });
+    }
+
+    fn shutdown(&self) {
+        let decoders = {
+            let mut threads = self.threads.lock().unwrap();
+            self.stopping.store(true, Ordering::Release);
+            std::mem::take(&mut *threads)
+        };
+        // Network shutdown can still be waiting for the peer. Wake every
+        // receiver before joining any of them. The worker owns the codec and
+        // must free its GPU context before the driver's process exit handlers.
+        for decoder in &decoders {
+            if let Some(sender) = decoder.wake.upgrade() {
+                let _ = sender.send(MediaData::StopVideo);
+            }
+        }
+        for decoder in decoders {
+            let _ = decoder.thread.join();
+        }
+    }
+}
+
 pub fn shutdown() {
+    DECODERS.shutdown();
     crate::directlink::worker_shutdown();
 }
 
@@ -316,6 +381,59 @@ pub fn shutdown() {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn closing_one_display_releases_its_decoder_before_app_exit() {
+        let workers = DecoderThreads::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Arc::new(tx);
+        let (done, finished) = std::sync::mpsc::channel();
+        workers.spawn(&tx, move || {
+            done.send(rx.recv().is_err()).unwrap();
+        });
+        drop(tx);
+        assert!(finished.recv_timeout(Duration::from_secs(3)).unwrap());
+        workers.shutdown();
+    }
+
+    #[test]
+    fn shutdown_wakes_all_displays_joins_destructors_and_rejects_late_frames() {
+        struct Codec(Arc<AtomicUsize>);
+        impl Drop for Codec {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        let workers = DecoderThreads::new();
+        let released = Arc::new(AtomicUsize::new(0));
+        let (woke, receipts) = std::sync::mpsc::channel();
+        let mut senders = Vec::new();
+        for _ in 0..3 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tx = Arc::new(tx);
+            let codec = Codec(released.clone());
+            let woke = woke.clone();
+            workers.spawn(&tx, move || {
+                let _codec = codec;
+                if let Ok(MediaData::StopVideo) = rx.recv_timeout(Duration::from_secs(3)) {
+                    woke.send(()).unwrap();
+                }
+            });
+            senders.push(tx);
+        }
+        workers.shutdown();
+        assert!(workers.stopping());
+        assert_eq!(receipts.try_iter().count(), senders.len());
+        assert_eq!(released.load(Ordering::Acquire), senders.len());
+        for tx in &senders {
+            assert!(tx.send(MediaData::Reset).is_err());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Arc::new(tx);
+        workers.spawn(&tx, move || drop(rx));
+        assert!(workers.threads.lock().unwrap().is_empty());
+        workers.shutdown();
+    }
 
     #[test]
     fn automatic_fps_follows_transport_and_quality() {

@@ -956,6 +956,15 @@ def exercise_packet_loss(screen, remote_display, root, mode):
                 lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 250, timeout=6)
 
 
+def close_video_window(client, win):
+    started = time.monotonic()
+    run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
+    code = client.wait(timeout=8)
+    elapsed = time.monotonic() - started
+    assert code == 0 and not visible_windows(client.pid)
+    return elapsed
+
+
 def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, video_rtt_ms, video_fps,
             video_fullscreen):
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
@@ -1768,8 +1777,14 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                     interaction(screen, display, remote_display, video, win, check_standby,
                                 video_fps, fullscreen=video_fullscreen)
                     check_standby()
-                    screen.click("×", exact=True)
-                    screen.wait("session closed", lambda: not relay_active(), timeout=12)
+                    if video_fullscreen:
+                        screen.click("首页", exact=True)
+                        screen.see("输入对方 ID")
+                        elapsed = close_video_window(client, win)
+                        print(f"PASS active ICE decoder window exit in {elapsed:.2f}s", flush=True)
+                    else:
+                        screen.click("×", exact=True)
+                    wait("session closed", lambda: not relay_active(), timeout=12)
                 elif id_mode == "ice-nat-quality":
                     # The same login started on a 30 FPS relay. A live route
                     # update must change the capture budget in both directions.
@@ -2246,6 +2261,17 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
         )
 
         screen.click("首页", exact=True)
+        if hardware and video:
+            # Close the window while a hidden tab still owns a hardware decoder.
+            # Closing the tab or leaving the network first masks driver teardown races.
+            screen.see("输入对方 ID")
+            assert host.udp_p2p(bins) and windows() == [win]
+            elapsed = close_video_window(client, win)
+            release_check(clientfd)
+            host.exit()
+            release_check(hostfd)
+            print(f"PASS active hardware decoder window exit in {elapsed:.2f}s, both sidecars reaped", flush=True)
+            return
         if id_mode in ("paired", "trusted") or late:
             ports = desktop_ports()
             assert len(ports) == 1

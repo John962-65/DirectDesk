@@ -41,6 +41,14 @@ The first command uses the VA-API render node. The second uses NVIDIA. Compare b
 
 By default the viewer fits the source into an 1100 × 800 window. Add `--video-fullscreen` to either command for a second measurement at native resolution. After the windowed picture preset checks, the script enters fullscreen with F11, verifies the viewer dimensions and hidden toolbar, samples a moving scanline for eight seconds, then measures input-to-visible latency and returns to the original direct session. The `FULLSCREEN` counts are observed changes per second. Xvfb uses software OpenGL for the viewer even with hardware video codecs. Reading pixels can stall drawing or miss updates. Measure physical refresh separately on a real panel.
 
+The fullscreen check leaves a live video tab in the background and closes the application with Alt+F4. The viewer must exit successfully within eight seconds and release its standby connection. Use the following variant to exercise the private UDP path with NVDEC. It checks the same exit while a decoder is active and waits for both EasyTier processes by their own PID handles. The regular device-card check covers leaving and rejoining a network.
+
+```sh
+python3 scripts/desktop_e2e.py "$binary" build/native --video 3840x2160
+```
+
+The direct UDP loss-repair checks run under `cargo test --locked --release -p directdesk`. The sender keeps up to 2,048 packets for up to 240 ms of retry eligibility, about 2.34 MiB of packet data at the maximum payload. A test simulates 1,191-byte packets every 80 μs on a 120 ms path and checks a lost packet across the sequence wrap. The receiver retains matching group masks to suppress late duplicates. The shared repair budget is one fifth of original bytes.
+
 Run the fast packaging checks with `python3 scripts/test_build_helpers.py`. The staging step keeps its download outside the bundle, verifies both members before replacing the pair, and checks existing digests before reusing a cached pair.
 
 Use `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --id-mode native` to exercise an unpaired guest. The isolated directory answers the UDP mapping probe and offers a relay first. It releases the signed direct address 120 ms after the relay request. The test requires a password login, a rendered frame, a live TCP connection to the direct listener and a closed relay. The native preference window starts when a verified relay is ready. It is capped at 400 ms or the configured relay delay, whichever is shorter. The `guest` and `forced` cases cover relay fallback and policy enforcement. The `approval` case opens the receiving connection manager, checks that no video arrives before local consent, and verifies video, mouse input and receiver-side disconnection.

@@ -254,7 +254,23 @@ diff --git a/src/client.rs b/src/client.rs
                          log::info!(
                              "relay requested from peer, time used: {:?}, relay_server: {}",
                              start.elapsed(),
-@@ -4120,7 +4129,7 @@
+@@ -4097,6 +4106,8 @@
+ 
+ /// Media data.
+ pub enum MediaData {
++    #[cfg(feature = "native")]
++    StopVideo,
+     VideoQueue(u64),
+     AudioFrame(Box<AudioFrame>),
+     AudioFormat(AudioFormat),
+@@ -4114,20 +4125,21 @@
+ pub fn start_video_thread<F, T>(
+     session: Session<T>,
+     display: usize,
++    #[cfg(feature = "native")] video_sender: &Arc<MediaSender>,
+     video_receiver: mpsc::Receiver<MediaData>,
+     video_queue: Arc<RwLock<DecodeQueue>>,
+     fps: Arc<RwLock<Option<usize>>>,
      chroma: Arc<RwLock<Option<Chroma>>>,
      video_callback: F,
  ) where
@@ -263,9 +279,25 @@ diff --git a/src/client.rs b/src/client.rs
      T: InvokeUiSession,
  {
      let mut video_callback = video_callback;
-@@ -4140,8 +4149,8 @@
+     let mut last_chroma = None;
+     let is_view_camera = session.is_view_camera();
+ 
+-    std::thread::spawn(move || {
++    let decode = move || {
+         #[cfg(windows)]
+         sync_cpu_usage();
+         get_hwcodec_config();
+@@ -4138,10 +4150,16 @@
+         loop {
+             if let Ok(data) = video_receiver.recv() {
                  match data {
++                    #[cfg(feature = "native")]
++                    MediaData::StopVideo => break,
                      MediaData::VideoQueue(batch) => loop {
++                        #[cfg(feature = "native")]
++                        if crate::native::DECODERS.stopping() {
++                            return;
++                        }
                          let outcome = video_queue.write().unwrap().take(batch, std::time::Instant::now());
 -                        let vf = match outcome {
 -                            Dequeue::Frame(frame) => frame,
@@ -274,7 +306,7 @@ diff --git a/src/client.rs b/src/client.rs
                              Dequeue::Done => break,
                              Dequeue::Refresh => {
                                  session.refresh_video(display as _);
-@@ -4165,14 +4174,11 @@
+@@ -4165,14 +4183,11 @@
                              let mut pixelbuffer = true;
                              let mut tmp_chroma = None;
                              let format_changed = handler.decoder.format() != format;
@@ -292,7 +324,20 @@ diff --git a/src/client.rs b/src/client.rs
  
                                      // chroma
                                      if tmp_chroma.is_some() && last_chroma != tmp_chroma {
-@@ -5169,6 +5175,8 @@
+@@ -4248,7 +4263,11 @@
+             }
+         }
+         log::info!("Video decoder loop exits");
+-    });
++    };
++    #[cfg(feature = "native")]
++    crate::native::DECODERS.spawn(video_sender, decode);
++    #[cfg(not(feature = "native"))]
++    std::thread::spawn(decode);
+ }
+ 
+ /// Start an audio thread
+@@ -5169,6 +5188,8 @@
  pub enum Data {
      #[cfg(feature = "native")]
      DirectDeskAutomaticRoute,
@@ -428,7 +473,22 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                  Some(message::Union::VideoFrame(vf)) => {
                      if !self.first_frame {
                          self.first_frame = true;
-@@ -3007,16 +3053,22 @@
+@@ -2994,7 +3040,7 @@
+         let frame_count = Arc::new(RwLock::new(0));
+         let video_thread = VideoThread {
+             video_queue: video_queue.clone(),
+-            video_sender,
++            video_sender: Arc::new(video_sender),
+             decode_fps: decode_fps.clone(),
+             frame_count: frame_count.clone(),
+             fps_control: Default::default(),
+@@ -3003,20 +3049,28 @@
+         crate::client::start_video_thread(
+             self.handler.clone(),
+             display,
++            #[cfg(feature = "native")]
++            &video_thread.video_sender,
+             video_receiver,
              video_queue,
              decode_fps,
              self.chroma.clone(),
@@ -457,7 +517,16 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                  }
              },
          );
-@@ -3354,6 +3406,31 @@
+@@ -3240,7 +3294,7 @@
+ 
+ struct VideoThread {
+     video_queue: Arc<RwLock<DecodeQueue>>,
+-    video_sender: MediaSender,
++    video_sender: Arc<MediaSender>,
+     decode_fps: Arc<RwLock<Option<usize>>>,
+     frame_count: Arc<RwLock<usize>>,
+     fps_control: FpsControl,
+@@ -3354,6 +3408,31 @@
          }
      }
  
@@ -468,7 +537,7 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
 +        let (video_sender, _receiver) = std::sync::mpsc::channel();
 +        remote.video_threads.insert(0, VideoThread {
 +            video_queue: Default::default(),
-+            video_sender,
++            video_sender: Arc::new(video_sender),
 +            decode_fps: Arc::new(RwLock::new(Some(60))),
 +            frame_count: Default::default(),
 +            fps_control: Default::default(),
@@ -489,6 +558,15 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
      #[tokio::test]
      async fn manual_fps_update_allows_the_same_automatic_limit_again() {
          let (mut remote, mut peer, mut far) = remote_and_peer().await;
+@@ -3362,7 +3441,7 @@
+             0,
+             VideoThread {
+                 video_queue: Arc::new(RwLock::new(DecodeQueue::default())),
+-                video_sender,
++                video_sender: Arc::new(video_sender),
+                 decode_fps: Arc::new(RwLock::new(Some(23))),
+                 frame_count: Default::default(),
+                 fps_control: Default::default(),
 diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
 --- a/src/ui_session_interface.rs
 +++ b/src/ui_session_interface.rs

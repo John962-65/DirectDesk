@@ -17,7 +17,11 @@ const TAIL: u16 = 0x4001;
 const TAIL_DELAY: Duration = Duration::from_millis(24);
 const PARITY: u16 = 0x8000;
 const GROUP: u16 = 8;
-const CACHE: usize = 96;
+// A 120 Mbit/s stream can pass 1,600 packets before a NACK returns
+// over a 120 ms link. Age out idle traffic and cap the payload history
+// at 2.34 MiB per direction even on a faster path.
+const CACHE: usize = 2048;
+const BLOCKS: usize = CACHE / GROUP as usize;
 const REORDER: Duration = Duration::from_millis(8);
 const LIFETIME: Duration = Duration::from_millis(240);
 const WEAK: Duration = Duration::from_secs(3);
@@ -49,7 +53,6 @@ impl Parity {
 }
 
 struct Cached {
-    seq: u16,
     sent: Instant,
     wire: Vec<u8>,
 }
@@ -72,11 +75,15 @@ impl Sender {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let wire = packet(DATA, seq, data);
-        if self.cache.len() == CACHE {
+        while self.cache.len() >= CACHE
+            || self
+                .cache
+                .front()
+                .is_some_and(|old| now.duration_since(old.sent) > LIFETIME)
+        {
             self.cache.pop_front();
         }
         self.cache.push_back(Cached {
-            seq,
             sent: now,
             wire: wire.clone(),
         });
@@ -127,7 +134,11 @@ impl Sender {
 
     pub fn retry(&mut self, seq: u16, now: Instant) -> Option<Vec<u8>> {
         let last_sent = self.cache.back()?.sent;
-        let record = self.cache.iter_mut().rev().find(|p| p.seq == seq)?;
+        // Original records are contiguous, including spent retry slots.
+        // Index from the next sequence number to handle u16 wrap in O(1).
+        let distance = usize::from(self.seq.wrapping_sub(seq));
+        let index = self.cache.len().checked_sub(distance)?;
+        let record = self.cache.get_mut(index)?;
         if record.wire.is_empty() || now.duration_since(record.sent) > LIFETIME {
             return None;
         }
@@ -173,7 +184,7 @@ impl Block {
 #[derive(Default)]
 pub struct Receiver {
     next: u16,
-    blocks: VecDeque<Block>,
+    blocks: Vec<Option<Block>>,
     missing: VecDeque<(u16, Instant)>,
     ready: VecDeque<Vec<u8>>,
     pub retransmitted: u64,
@@ -248,18 +259,32 @@ impl Receiver {
             k if k & 0xf800 == PARITY && seq <= u16::MAX / GROUP => seq,
             _ => return None,
         };
-        if !self.blocks.iter().any(|b| b.id == id) {
-            if self.blocks.len() == CACHE / GROUP as usize {
-                self.blocks.pop_front();
-            }
-            self.blocks.push_back(Block {
+        // Keep masks through a full sender retry window. A late original
+        // and its retransmission must still be recognized as one packet.
+        let slot = usize::from(id) % BLOCKS;
+        if slot >= self.blocks.len() {
+            self.blocks.resize_with(slot + 1, || None);
+        }
+        let cell = &mut self.blocks[slot];
+        // A late retry or parity packet from the previous turn of the ring
+        // must not evict a newer group and make it eligible for delivery twice.
+        let anchor = self.next.wrapping_sub(1);
+        if cell.as_ref().is_some_and(|block| {
+            block.id != id
+                && usize::from(anchor.wrapping_sub(block.id * GROUP)) < CACHE
+                && (CACHE..0x8000).contains(&usize::from(anchor.wrapping_sub(id * GROUP)))
+        }) {
+            return None;
+        }
+        if cell.as_ref().is_none_or(|block| block.id != id) {
+            *cell = Some(Block {
                 id,
                 mask: 0,
                 parity: Parity::default(),
                 received_parity: false,
             });
         }
-        let block = self.blocks.iter_mut().find(|b| b.id == id)?;
+        let block = cell.as_mut()?;
         if matches!(kind, DATA | RETRANSMIT) {
             let bit = 1 << (seq % GROUP);
             if block.mask & bit != 0 {
@@ -330,6 +355,74 @@ mod tests {
         }
         assert_eq!(tx.cache.len(), CACHE);
         assert_eq!(rx.blocks.len(), CACHE / usize::from(GROUP));
+    }
+
+    #[test]
+    fn high_rate_nack_survives_a_round_trip_and_sequence_wrap() {
+        let start = Instant::now();
+        // 1,191 bytes every 80 us, with a 120 ms RTT and 8 ms reordering.
+        let mut tx = Sender {
+            seq: u16::MAX - 10,
+            ..Sender::default()
+        };
+        let mut rx = Receiver {
+            next: tx.seq,
+            ..Receiver::default()
+        };
+        let missing = tx.seq;
+        let original = tx.encode(&payload(missing), start).0;
+        let packet_time = Duration::from_micros(80);
+        let transit = Duration::from_millis(60);
+        let mut requested = None;
+        for i in 1..=1601 {
+            let sent = start + packet_time * i;
+            let (wire, _) = tx.encode(&payload(tx.seq), sent);
+            rx.receive(&wire, sent + transit);
+            assert!(rx.pop().is_some());
+            if let Some(request) = rx.request(sent + transit) {
+                assert!(requested.is_none());
+                requested = Receiver::default().receive(&request, sent + transit);
+            }
+        }
+        assert_eq!(requested, Some(missing));
+        let now = start + packet_time * 1601;
+        assert!(tx.retry(tx.seq, now).is_none());
+        let retry = tx.retry(missing, now).unwrap();
+        assert!(tx.retry(missing, now).is_none());
+        rx.receive(&retry, now + transit);
+        rx.receive(&original, now + transit);
+        assert_eq!(rx.pop(), Some(payload(missing)));
+        assert!(rx.pop().is_none());
+        assert_eq!(rx.retransmitted, 1);
+    }
+
+    #[test]
+    fn stale_or_evicted_nacks_cannot_resend_the_current_record() {
+        let now = Instant::now();
+        let mut tx = Sender::default();
+        for seq in 0..=CACHE {
+            tx.encode(&payload(seq as u16), now);
+        }
+        assert!(tx.retry(0, now).is_none());
+        assert!(tx.retry(1, now).is_some());
+        let later = now + LIFETIME + REORDER;
+        tx.encode(&payload(tx.seq), later);
+        assert_eq!(tx.cache.len(), 1);
+        assert!(tx.retry(CACHE as u16, later).is_none());
+        assert!(tx.retry(tx.seq.wrapping_add(1), later).is_none());
+    }
+
+    #[test]
+    fn stale_packet_cannot_replace_a_newer_group_in_the_same_slot() {
+        let now = Instant::now();
+        let mut rx = Receiver::default();
+        let newest = packet(DATA, CACHE as u16, b"new");
+        rx.receive(&newest, now);
+        assert_eq!(rx.pop().unwrap(), b"new");
+        rx.receive(&packet(RETRANSMIT, 0, b"old"), now);
+        rx.receive(&packet(PARITY, 0, b"old"), now);
+        rx.receive(&newest, now);
+        assert!(rx.pop().is_none());
     }
 
     #[test]
