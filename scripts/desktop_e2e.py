@@ -956,7 +956,7 @@ def exercise_packet_loss(screen, remote_display, root, mode):
                 lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 250, timeout=6)
 
 
-def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
+def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, video_rtt_ms, video_fps):
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
     ice = id_mode in ICE_MODES
     nat = id_mode in NAT_MODES
@@ -992,9 +992,11 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                                     backup=id_mode in ("ice-nat-backup", *EGRESS_MODES),
                                     profile=id_mode in PROFILE_MODES, tcp=id_mode in (*TCP_MODES, "ice-nat-tcp-off"))
             if (id_mode == "ice-nat-quality" and video) or id_mode == "ice-nat-recovery":
+                rtt_ms = video_rtt_ms if video else 40
+                print("LAB simulated direct RTT (ms)", rtt_ms, flush=True)
                 for side in ("host", "client"):
                     run(["ip", "netns", "exec", "gw-" + side, "tc", "qdisc", "add", "dev",
-                         "wan0", "root", "netem", "delay", "20ms"])
+                         "wan0", "root", "netem", "delay", f"{rtt_ms * 500}us"])
             if id_mode in ("ice-nat-cgnat", "ice-nat-random"):
                 for side in nat_lab.GATEWAYS:
                     nat_lab.access_nat(side, randomize=id_mode == "ice-nat-random")
@@ -1258,7 +1260,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                 options += f'ice-servers = "{servers}"\n'
             (client_config / "directdesk" / "DirectDesk2.toml").write_text(options)
         if id_mode == "ice-nat-quality" and video:
-            # Same codec and nominal 40 ms RTT in every comparison.
+            # Force the same codec for each controlled RTT comparison.
             test_peers = client_config / "directdesk/peers"
             test_peers.mkdir(exist_ok=True)
             (test_peers / "123456789.toml").write_text(
@@ -1760,7 +1762,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms):
                         assert 0 <= current - idle <= 256, "unexpected traffic on standby"
                         idle = current
 
-                    interaction(screen, display, remote_display, video, win, check_standby)
+                    interaction(screen, display, remote_display, video, win, check_standby, video_fps)
                     check_standby()
                     screen.click("×", exact=True)
                     screen.wait("session closed", lambda: not relay_active(), timeout=12)
@@ -2370,18 +2372,28 @@ def main():
     p.add_argument("--outage", action="store_true", help="cut paired UDP and verify visible relay recovery")
     p.add_argument("--video", choices=["1920x1080", "2560x1440", "3840x2160"],
                    help="measure NVIDIA FPS or input-to-visible latency with --id-mode ice-nat-quality")
+    p.add_argument("--vaapi", action="store_true", help="use the local render node for the video interaction test")
+    p.add_argument("--video-fps", type=int, choices=(60, 90, 120), help="exercise this requested frame rate")
+    p.add_argument("--video-rtt-ms", type=int, help="simulated direct round trip in ms for ice-nat-quality video (default 40)")
     p.add_argument("--relay-delay-ms", type=int, default=0,
                    help="one-way latency for the isolated ID relay with an ICE desktop")
     args = p.parse_args()
     if not 0 <= args.relay_delay_ms <= 1000 or (args.relay_delay_ms and args.id_mode not in ICE_MODES):
         p.error("--relay-delay-ms requires an ICE desktop and a value from 0 to 1000")
+    if args.video_rtt_ms is not None or args.video_fps or args.vaapi:
+        if not args.video or args.id_mode != "ice-nat-quality":
+            p.error("--video-rtt-ms, --video-fps and --vaapi require --video --id-mode ice-nat-quality")
+        if args.video_rtt_ms is not None and not 1 <= args.video_rtt_ms <= 1000:
+            p.error("--video-rtt-ms must be between 1 and 1000")
+        if args.vaapi and args.nvidia:
+            p.error("select a single GPU backend")
     if args.video:
         if args.id_mode not in (None, "ice-nat-quality"):
             p.error("--video requires the device card or ice-nat-quality")
         if args.id_mode and args.relay_delay_ms < 50:
             p.error("use --relay-delay-ms 50 or higher with --video --id-mode ice-nat-quality")
-        args.nvidia = True
-    if args.outage and (args.id_mode or args.service or args.nvidia):
+        args.nvidia = not args.vaapi
+    if args.outage and (args.id_mode or args.service or args.video or args.nvidia):
         p.error("--outage runs a standalone three-node scenario")
     if args.nvidia and args.id_mode not in (None, "late", "ice-nat-quality"):
         p.error("--nvidia supports device card, late and ice-nat-quality ID tests")
@@ -2391,7 +2403,8 @@ def main():
         strict=True
     )
     if args.isolated:
-        private(binary, bundle, args.service, args.id_mode, args.outage, args.video, args.relay_delay_ms)
+        private(binary, bundle, args.service, args.id_mode, args.outage, args.video,
+                args.relay_delay_ms, args.video_rtt_ms or 40, args.video_fps or 60)
         return
     cmd = [
         "bwrap",
@@ -2446,7 +2459,10 @@ def main():
                 "--setenv", "DIRECTDESK_LAB_PARENT_NET", str(os.stat("/proc/self/ns/net").st_ino)]
     if args.id_mode in NAT_MODES:
         cmd += ["--cap-add", "CAP_SYS_ADMIN"]
-    if args.nvidia:
+    if args.vaapi:
+        node = "/dev/dri/renderD128"
+        cmd += ["--dev-bind", node, node, "--setenv", "DIRECTDESK_LAB_REQUIRE_HW", "1"]
+    elif args.nvidia:
         enable_nvidia(cmd)
     if args.service:
         cmd += ["--uid", "0", "--gid", "0", "--tmpfs", "/usr/local"]
@@ -2469,7 +2485,9 @@ def main():
         ] + (["--service"] if args.service else []) + (["--outage"] if args.outage else [])
         + (["--id-mode", args.id_mode] if args.id_mode else [])
         + (["--relay-delay-ms", str(args.relay_delay_ms)] if args.relay_delay_ms else [])
-        + (["--video", args.video] if args.video else []),
+        + (["--video", args.video] if args.video else [])
+        + (["--video-fps", str(args.video_fps)] if args.video_fps else [])
+        + (["--video-rtt-ms", str(args.video_rtt_ms)] if args.video_rtt_ms else []),
         check=True,
     )
 

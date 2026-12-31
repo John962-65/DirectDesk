@@ -26,7 +26,18 @@ python3 scripts/build_backend.py --print-features
 
 Set both triplets to the same native target, including `x64-windows-static` on Windows. The manifest builds FFmpeg as a host dependency. Linux x64 builds check the FFmpeg archive for H.264 and HEVC support via NVENC, NVDEC, AMF and VA-API before compiling the desktop. If VA-API is missing, check that pkg-config can find `libva` and `libva-drm` inside the vcpkg build environment and rebuild FFmpeg.
 
-The desktop builds enable `native,hwcodec` on all platforms. The current renderer uploads RGBA to OpenGL and uses GPU-assisted codec paths that can output host memory. Both peers negotiate the codec. On Linux the backend CI test runs TCP and UDP sessions without GPU devices. Run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --udp --nvidia` on a supported NVIDIA workstation to additionally require an H.264 or H.265 desktop frame. For a rendered session run `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --nvidia`. It checks the UDP P2P route on both sides of login, two different desktop frames and the negotiated codec in the quality monitor. These checks use a fresh local network namespace and Xvfb. Public NAT traversal has its own two-runner workflow.
+The desktop builds enable `native,hwcodec` on all platforms. Native desktops upload NV12 planes to OpenGL where supported and fall back to RGBA. Linux Intel iHD can use an aligned NV12 surface and VA-API VideoProc readback. Linux NVDEC can reuse a page-locked NV12 buffer of up to 16 MiB per decoder. Both optimizations fall back to standard FFmpeg transfers on unsupported layouts or allocation failure. Both peers negotiate the codec. On Linux the backend CI test runs TCP and UDP sessions without GPU devices. Run `python3 scripts/backend_e2e.py <librustdesk-test-binary> <sidecar-dir> --udp --nvidia` on a supported NVIDIA workstation to additionally require an H.264 or H.265 desktop frame. For a rendered session run `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --nvidia`. It checks the UDP P2P route on both sides of login, two different desktop frames and the negotiated codec in the quality monitor. These checks use a fresh local network namespace and Xvfb. Public NAT traversal has its own two-runner workflow.
+
+### Interactive video checks on Linux
+
+Use a release bundle and its matching test executable. The following checks open separate Xvfb desktops, negotiate H.264 through the isolated ID and NAT fixtures, select each picture preset in the real menu, and verify the frame target on the sender.
+
+```sh
+python3 scripts/desktop_e2e.py "$binary" build/native --id-mode ice-nat-quality --relay-delay-ms 50 --video 3840x2160 --video-rtt-ms 40 --vaapi
+python3 scripts/desktop_e2e.py "$binary" build/native --id-mode ice-nat-quality --relay-delay-ms 50 --video 1920x1080 --video-rtt-ms 9 --video-fps 120
+```
+
+The first command uses the VA-API render node. The second uses NVIDIA. Compare builds at the same resolution and simulated round trip. Frame targets are 60 (default), 90 or 120. The sender reports capture, conversion and encoding time in microseconds. The viewer reports queue, decode and wait for paint in milliseconds. Count each decoded frame and each submitted frame separately. The physical panel can refresh more slowly. For each of hover, click and drag, the script measures 30 events after warm-up. The visible sample includes input delivery, a patch drawn in response on the receiver and the changed pixel in the viewer. Both endpoints share the test machine's resources.
 
 Run the fast packaging checks with `python3 scripts/test_build_helpers.py`. The staging step keeps its download outside the bundle, verifies both members before replacing the pair, and checks existing digests before reusing a cached pair.
 

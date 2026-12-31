@@ -331,8 +331,9 @@ mod tests {
         assert_eq!(fps_preference("", "30"), None);
         assert_eq!(fps_preference("", "15"), Some(15));
         assert_eq!(fps_preference("auto", "60"), None);
+        assert_eq!(fps_preference("121", "60"), None);
         assert_eq!(fps_preference("999", "60"), None);
-        for limit in [15, 30, 60] {
+        for limit in [15, 30, 60, 90, 120] {
             let saved = fps_preference(&limit.to_string(), "30");
             for direct in [false, true, false] {
                 assert_eq!(target_fps(saved, "best", direct, false), limit);

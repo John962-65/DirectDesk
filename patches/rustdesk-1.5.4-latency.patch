@@ -10,7 +10,21 @@ diff --git a/libs/scrap/src/x11/capturer.rs b/libs/scrap/src/x11/capturer.rs
                  changes::Changes::new(display.root())
              } else {
                  None
-@@ -183,8 +183,11 @@
+@@ -143,6 +143,13 @@
+     }
+ 
+     pub fn frame(&mut self, interval: std::time::Duration) -> io::Result<&[u8]> {
++        self.frame_with_region(interval).map(|(image, _)| image)
++    }
++
++    pub(crate) fn frame_with_region(
++        &mut self,
++        interval: std::time::Duration,
++    ) -> io::Result<(&[u8], Rect)> {
+         use std::time::{Duration, Instant};
+         let full = self.display.rect();
+         let (rect, len) = if let Some((request, rect, started)) = self.pending.take() {
+@@ -183,8 +190,11 @@
              return Err(io::ErrorKind::InvalidData.into());
          }
  
@@ -23,6 +37,52 @@ diff --git a/libs/scrap/src/x11/capturer.rs b/libs/scrap/src/x11/capturer.rs
              && interval <= Duration::from_millis(21)
          {
              if let Some(next) = self.next_region() {
+@@ -195,7 +205,8 @@
+         self.have_previous = true;
+         // Future XCB writes target only self.offset. The returned image
+         // remains borrowed until the next mutable call to frame.
+-        Ok(unsafe { slice::from_raw_parts(self.buffer.add(self.size - self.offset), self.size) })
++        let image = unsafe { slice::from_raw_parts(self.buffer.add(self.size - self.offset), self.size) };
++        Ok((image, rect))
+     }
+ }
+ 
+diff --git a/libs/scrap/src/common/x11.rs b/libs/scrap/src/common/x11.rs
+--- a/libs/scrap/src/common/x11.rs
++++ b/libs/scrap/src/common/x11.rs
+@@ -17,6 +17,15 @@
+     pub fn height(&self) -> usize {
+         self.0.display().rect().h as usize
+     }
++
++    pub fn frame_with_region(&mut self, interval: Duration) -> io::Result<(Frame<'_>, x11::Rect)> {
++        let width = self.width();
++        let height = self.height();
++        let pixfmt = self.0.display().pixfmt();
++        let (image, rect) = self.0.frame_with_region(interval)?;
++        let frame = Frame::PixelBuffer(PixelBuffer::new(image, pixfmt, width, height));
++        Ok((frame, rect))
++    }
+ }
+ 
+ impl TraitCapturer for Capturer {
+@@ -26,15 +35,7 @@
+     }
+ 
+     fn frame<'a>(&'a mut self, interval: Duration) -> io::Result<Frame<'a>> {
+-        let width = self.width();
+-        let height = self.height();
+-        let pixfmt = self.0.display().pixfmt();
+-        Ok(Frame::PixelBuffer(PixelBuffer::new(
+-            self.0.frame(interval)?,
+-            pixfmt,
+-            width,
+-            height,
+-        )))
++        self.frame_with_region(interval).map(|(frame, _)| frame)
+     }
+ }
+ 
 diff --git a/libs/scrap/src/lib.rs b/libs/scrap/src/lib.rs
 --- a/libs/scrap/src/lib.rs
 +++ b/libs/scrap/src/lib.rs

@@ -1,6 +1,10 @@
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use engine::common::input::{
+    MOUSE_BUTTON_BACK, MOUSE_BUTTON_FORWARD, MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT,
+    MOUSE_BUTTON_WHEEL, MOUSE_TYPE_DOWN, MOUSE_TYPE_MOVE, MOUSE_TYPE_TRACKPAD, MOUSE_TYPE_UP,
+    MOUSE_TYPE_WHEEL,
+};
 use engine::flutter_ffi as api;
-use serde_json::Value;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -73,14 +77,20 @@ impl Display {
     }
 }
 
-fn button_name(button: PointerButton) -> &'static str {
-    match button {
-        PointerButton::Primary => "left",
-        PointerButton::Secondary => "right",
-        PointerButton::Middle => "wheel",
-        PointerButton::Extra1 => "back",
-        PointerButton::Extra2 => "forward",
-    }
+fn button_mask(button: PointerButton, pressed: bool) -> i32 {
+    let key = match button {
+        PointerButton::Primary => MOUSE_BUTTON_LEFT,
+        PointerButton::Secondary => MOUSE_BUTTON_RIGHT,
+        PointerButton::Middle => MOUSE_BUTTON_WHEEL,
+        PointerButton::Extra1 => MOUSE_BUTTON_BACK,
+        PointerButton::Extra2 => MOUSE_BUTTON_FORWARD,
+    };
+    let action = if pressed {
+        MOUSE_TYPE_DOWN
+    } else {
+        MOUSE_TYPE_UP
+    };
+    (key << 3) | action
 }
 
 fn key_name(key: Key, modifiers: Modifiers) -> Option<String> {
@@ -137,29 +147,20 @@ fn key(id: Uuid, name: &str, down: bool, modifiers: Modifiers) {
     );
 }
 
-fn mouse(
-    id: Uuid,
-    event: &str,
-    button: Option<PointerButton>,
-    point: (i32, i32),
-    modifiers: Modifiers,
-) {
-    let mut object =
-        serde_json::json!({"type":event,"x":point.0.to_string(),"y":point.1.to_string()});
-    if let Some(button) = button {
-        object["buttons"] = Value::from(button_name(button));
+// Use the same session handler as the mobile bridge without serializing
+// and reparsing JSON for every sample of a high-rate drag.
+fn mouse(id: Uuid, mask: i32, point: (i32, i32), modifiers: Modifiers) {
+    if let Some(session) = engine::flutter::sessions::get_session_by_session_id(&id) {
+        session.send_mouse(
+            mask,
+            point.0,
+            point.1,
+            modifiers.alt,
+            modifiers.ctrl,
+            modifiers.shift,
+            modifiers.mac_cmd,
+        );
     }
-    for (name, enabled) in [
-        ("ctrl", modifiers.ctrl),
-        ("shift", modifiers.shift),
-        ("alt", modifiers.alt),
-        ("command", modifiers.mac_cmd),
-    ] {
-        if enabled {
-            object[name] = Value::from("true");
-        }
-    }
-    api::session_send_mouse(id, object.to_string());
 }
 
 // A high polling-rate mouse can produce many positions in one UI pass.
@@ -188,8 +189,7 @@ impl Input {
         for button in self.buttons.drain(..) {
             mouse(
                 id,
-                "up",
-                Some(button),
+                button_mask(button, false),
                 self.last.unwrap_or_default(),
                 Modifiers::NONE,
             );
@@ -284,7 +284,7 @@ impl Input {
                 Event::PointerMoved(pos) if active => {
                     let point = display.point(response.rect, pos);
                     if self.last != Some(point) {
-                        mouse(id, "move", None, point, modifiers);
+                        mouse(id, MOUSE_TYPE_MOVE, point, modifiers);
                         self.last = Some(point);
                     }
                 }
@@ -309,15 +309,9 @@ impl Input {
                     }
                     let point = display.point(response.rect, pos);
                     if self.last != Some(point) {
-                        mouse(id, "move", None, point, modifiers);
+                        mouse(id, MOUSE_TYPE_MOVE, point, modifiers);
                     }
-                    mouse(
-                        id,
-                        if pressed { "down" } else { "up" },
-                        Some(button),
-                        point,
-                        modifiers,
-                    );
+                    mouse(id, button_mask(button, pressed), point, modifiers);
                     self.last = Some(point);
                 }
                 Event::MouseWheel {
@@ -326,10 +320,13 @@ impl Input {
                     modifiers,
                 } if active && hover.is_some() => {
                     let (kind, offset) = if unit == egui::MouseWheelUnit::Point {
-                        ("trackpad", (delta.x.round() as i32, delta.y.round() as i32))
+                        (
+                            MOUSE_TYPE_TRACKPAD,
+                            (delta.x.round() as i32, delta.y.round() as i32),
+                        )
                     } else {
                         (
-                            "wheel",
+                            MOUSE_TYPE_WHEEL,
                             (
                                 delta.x.signum() as i32 * i32::from(delta.x != 0.),
                                 delta.y.signum() as i32 * i32::from(delta.y != 0.),
@@ -337,7 +334,7 @@ impl Input {
                         )
                     };
                     if offset != (0, 0) {
-                        mouse(id, kind, None, offset, modifiers);
+                        mouse(id, kind, offset, modifiers);
                     }
                 }
                 // egui-winit consumes the paste key-down even when a native
@@ -422,6 +419,20 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_mouse_buttons_keep_the_rustdesk_wire_masks() {
+        for (button, down, up) in [
+            (PointerButton::Primary, 9, 10),
+            (PointerButton::Secondary, 17, 18),
+            (PointerButton::Middle, 33, 34),
+            (PointerButton::Extra1, 65, 66),
+            (PointerButton::Extra2, 129, 130),
+        ] {
+            assert_eq!(button_mask(button, true), down);
+            assert_eq!(button_mask(button, false), up);
+        }
+    }
+
     #[test]
     fn file_paste_accepts_either_release_order_and_suppresses_duplicates() {
         let mut gesture = PasteGesture::default();

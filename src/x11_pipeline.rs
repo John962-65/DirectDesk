@@ -2,7 +2,10 @@
 //! XCB state stays on the thread that opens it. The session thread retains
 //! the original capturer for screenshots, access checks and fallback.
 use super::{CapturerInfo, EncoderCfg, INVALID_PRIVACY_MODE_CONN_ID};
-use scrap::{Capturer, Display, EncodeYuvFormat, TraitCapturer};
+use scrap::{
+    nv12::x11::Damage, Capturer, Display, EncodeYuvFormat, Frame, Pixfmt, TraitCapturer,
+    TraitPixelBuffer,
+};
 use std::{
     io,
     sync::mpsc::{sync_channel, Receiver, SyncSender},
@@ -67,10 +70,11 @@ impl Pipeline {
                 if (display.origin(), display.width(), display.height()) != expected {
                     return;
                 }
-                let Ok(mut capture) = Capturer::new(display) else {
+                let Ok(Capturer::X11(mut capture)) = Capturer::new(display) else {
                     return;
                 };
                 let mut scratch = Vec::new();
+                let mut previous = None;
                 while let Ok(job) = jobs.recv() {
                     let result = match job {
                         Request::Stop => return,
@@ -83,13 +87,32 @@ impl Pipeline {
                             let started = Instant::now();
                             // The worker schedules the next grab. Suppress the
                             // capturer's own speculative 4K request.
-                            match capture.frame(Duration::from_millis(30)) {
-                                Ok(frame) if frame.valid() => {
+                            match capture.frame_with_region(Duration::from_millis(30)) {
+                                Ok((frame, rect)) if frame.valid() => {
                                     let read = started.elapsed();
-                                    if frame.to(format.clone(), &mut buffer, &mut scratch).is_err()
+                                    let current = Damage::local(expected.0, rect, &format);
+                                    let partial = match (&frame, current.zip(previous)) {
+                                        (Frame::PixelBuffer(pixels), Some((new, old)))
+                                            if pixels.pixfmt() == Pixfmt::BGRA
+                                                && pixels.width() == format.w
+                                                && pixels.height() == format.h =>
+                                        {
+                                            new.union(old).update(
+                                                pixels.data(),
+                                                &format,
+                                                &mut buffer,
+                                            )
+                                        }
+                                        _ => false,
+                                    };
+                                    if !partial
+                                        && frame
+                                            .to(format.clone(), &mut buffer, &mut scratch)
+                                            .is_err()
                                     {
                                         return;
                                     }
+                                    previous = current;
                                     Reply::Frame {
                                         data: buffer,
                                         started,

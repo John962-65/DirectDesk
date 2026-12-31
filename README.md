@@ -140,7 +140,7 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 两端都使用新版 Linux x64、选择自建中继，且中继已经连通双方时，活跃的 UDP 直连连续三次探测超时会让会话暂时走中继。直连连续两次应答后，流量可回到原线路。隔离测试要求从模拟中断到解出新画面在 2 秒内。公网时延、丢包、拥塞和中继负载都会影响恢复速度。
 
-在远控工具栏打开 **画质**，分别选择 **流畅、均衡、高画质** 和 **自动、15、30、60 FPS**。三种画质都支持直连自动协商至 60 FPS。自动模式在中继线路上以 30 FPS 为上限，恢复直连后重新评估。手动设置按设备保存。网络拥塞、公共服务限制、显示刷新率、采集、编解码和绘制速度都会影响实际帧率。静止画面按需更新。
+在远控工具栏打开 **画质**，分别选择 **流畅、均衡、高画质** 和 **自动、15、30、60、90、120 FPS**。选择自动时，三档画质在直连时都可协商至 60 FPS，中继时以 30 FPS 为上限，恢复直连后重新评估。手动帧率按设备保存。使用公共中继时，手动目标也受 30 FPS 上限约束。想用高刷屏时可先选 90 FPS，在持续移动窗口时对照「实际解码」与「提交绘制」，再尝试 120 FPS。网络拥塞、公共服务限制、显示刷新率、采集、编解码和绘制速度都会影响实际帧率。静止画面按需更新。
 
 菜单内可查看实际解码与提交绘制帧率，以及排队、解码和等待绘制耗时。提交绘制统计应用交给渲染器的最新帧。支持的硬件解码路径可直接上传 NV12，渲染不可用时转为 RGBA。工具菜单可切换本机指针和远端光标样式。
 
@@ -182,7 +182,7 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Display.** Toggle fullscreen with **F11** or **全屏**. Move the pointer to the top center to reveal the toolbar. In **显示**, choose fit, actual pixels, 125% or 150% for local viewing. Drag the scrollbars to pan. The wheel controls the remote app. With control permission, choose an advertised resolution to change the remote screen. **初始** marks the original mode. The remote desktop attempts to restore it when the last viewer disconnects.
 
-**Video.** In **画质**, choose smooth, balanced or high quality independently of automatic, 15, 30 or 60 FPS. All presets support automatic 60 FPS on direct paths. Automatic mode limits relayed sessions to 30 FPS and re-evaluates on a live upgrade. Manual targets persist per peer. Check actual decoded and submitted frames, queue, decode and render wait times in the same menu. Static screens use on-demand frames. Congestion, public relay policy, capture rate, codecs and display speed affect the delivered rate. Supported hardware paths upload NV12 directly with RGBA fallback.
+**Video.** In **画质**, choose smooth, balanced or high quality independently of automatic, 15, 30, 60, 90 or 120 FPS. All presets support automatic 60 FPS on direct paths. Automatic mode limits relayed sessions to 30 FPS and re-evaluates on a live upgrade. Manual targets persist per peer. Public relays also cap manual targets at 30 FPS. On a high-refresh display, try 90 FPS and compare decoded and submitted frames during sustained motion before selecting 120 FPS. Check actual decoded and submitted frames, queue, decode and render wait times in the same menu. Static screens use on-demand frames. Congestion, public relay policy, capture rate, codecs and display speed affect the delivered rate. Supported hardware paths upload NV12 directly with RGBA fallback.
 
 **Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **设备设置**. Verify the device public key shown in **安全与访问**, register one fixed target MAC and select **允许此设备请求代发**. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
 

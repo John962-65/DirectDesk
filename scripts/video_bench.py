@@ -6,7 +6,7 @@ import threading
 
 
 @contextlib.contextmanager
-def animation(width, height, *, display=None):
+def animation(width, height, *, display=None, hz=90):
     # The caller has already isolated both the X server and network.
     x11 = ctypes.CDLL("libX11.so.6")
     display_type = ctypes.c_void_p
@@ -43,7 +43,7 @@ def animation(width, height, *, display=None):
                 x11.XFillRectangle(screen, root, brush, (tick * 11) % width, y,
                                    width // 4, (height - 128) // 10)
             x11.XFlush(screen)
-            stop.wait(1 / 90)
+            stop.wait(1 / hz)
 
     worker = threading.Thread(target=draw)
     worker.start()

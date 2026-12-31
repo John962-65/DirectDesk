@@ -561,7 +561,7 @@ impl eframe::App for App {
         }
         let mut open = None;
         for (index, session) in self.sessions.iter_mut().enumerate() {
-            session.update(ctx, self.active == Some(index), frame.gl());
+            session.update(ctx, self.active == Some(index));
         }
         let owner = self.input_owner();
         let desktop = owner.and_then(|index| self.sessions[index].drop_target());
@@ -583,6 +583,7 @@ impl eframe::App for App {
             let session = &mut self.sessions[index];
             if let Some(kind) = session.show(
                 ctx,
+                frame.gl(),
                 &mut self.fullscreen,
                 &mut self.backend,
                 session

@@ -327,7 +327,7 @@ impl Session {
         }
     }
 
-    pub fn update(&mut self, ctx: &Context, active: bool, gl: Option<&Arc<eframe::glow::Context>>) {
+    pub fn update(&mut self, ctx: &Context, active: bool) {
         for index in 0..256 {
             let Ok(event) = self.events.try_recv() else {
                 break;
@@ -364,9 +364,6 @@ impl Session {
                     },
                 );
             }
-        }
-        if active && matches!(self.state, State::Ready) {
-            self.update_video(ctx, gl);
         }
         if self.video_id().is_none() && active && self.kind == Kind::Desktop {
             self.tools.clipboard.enable(self.id, false);
@@ -442,17 +439,8 @@ impl Session {
         }
     }
 
-    fn update_video(&mut self, ctx: &Context, gl: Option<&Arc<eframe::glow::Context>>) {
-        if !self.video.read_latest(&mut self.frame) {
-            return;
-        }
+    fn upload_video(&mut self, ctx: &Context, gl: Option<&Arc<eframe::glow::Context>>) {
         let size = [self.frame.width, self.frame.height];
-        let max = ctx.input(|i| i.max_texture_side);
-        if size[0] > max || size[1] > max {
-            self.state = State::Failed("屏幕超过显卡纹理上限，请降低远端分辨率".into());
-            return;
-        }
-        self.current = self.frame.display;
         if self.frame.nv12 && !self.disable_nv12 {
             if self.renderer.is_none() {
                 self.renderer = gl.and_then(video::Renderer::new);
@@ -660,8 +648,21 @@ impl Session {
         });
     }
 
-    fn canvas(&mut self, ui: &mut Ui, backend: &mut Backend) {
-        if self.texture.is_none() && self.renderer.is_none() {
+    fn canvas(
+        &mut self,
+        ui: &mut Ui,
+        backend: &mut Backend,
+        gl: Option<&Arc<eframe::glow::Context>>,
+    ) {
+        let fresh = self.video.read_latest(&mut self.frame);
+        if fresh {
+            let max = ui.input(|i| i.max_texture_side);
+            if self.frame.width > max || self.frame.height > max {
+                self.state = State::Failed("屏幕超过显卡纹理上限，请降低远端分辨率".into());
+                return;
+            }
+            self.current = self.frame.display;
+        } else if self.texture.is_none() && self.renderer.is_none() {
             ui.centered_and_justified(|ui| {
                 ui.spinner();
                 ui.label("已认证，等待画面…");
@@ -686,30 +687,28 @@ impl Session {
                 let content = egui::Rect::from_min_size(area.min, zoomed.max(area.size()));
                 ui.allocate_rect(content, egui::Sense::hover());
                 let rect = egui::Rect::from_center_size(content.center(), zoomed);
-                self.draw_frame(ui, rect);
+                self.draw_frame(ui, rect, fresh, gl);
             });
         if self.sharing.is_some() {
             self.offer_files(ui.ctx(), files::dropped(ui.ctx()), true, backend);
         }
     }
 
-    fn draw_frame(&mut self, ui: &mut Ui, rect: egui::Rect) {
-        if let Some(renderer) = &self.renderer {
-            renderer.paint(ui, rect);
-        } else if let Some(texture) = &self.texture {
-            ui.painter().image(
-                texture.id(),
-                rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                Color32::WHITE,
-            );
-        }
+    fn draw_frame(
+        &mut self,
+        ui: &mut Ui,
+        rect: egui::Rect,
+        fresh: bool,
+        gl: Option<&Arc<eframe::glow::Context>>,
+    ) {
+        // Send input using this frame's geometry before a large texture
+        // upload can stall the window thread. Paint the cursor last.
         let response = ui.interact(
             rect,
             egui::Id::new(("canvas", self.id)),
             egui::Sense::click_and_drag(),
         );
-        if self.kind == Kind::Desktop {
+        let cursor = if self.kind == Kind::Desktop {
             let display = self.display().unwrap_or(Display {
                 x: 0,
                 y: 0,
@@ -726,6 +725,24 @@ impl Session {
             } else {
                 self.input.release(self.id);
             }
+            Some((display, control))
+        } else {
+            None
+        };
+        if fresh {
+            self.upload_video(ui.ctx(), gl);
+        }
+        if let Some(renderer) = &self.renderer {
+            renderer.paint(ui, rect);
+        } else if let Some(texture) = &self.texture {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        }
+        if let Some((display, control)) = cursor {
             self.cursor.draw(ui, &response, display, control);
         }
     }
@@ -794,6 +811,7 @@ impl Session {
     pub fn show(
         &mut self,
         ctx: &Context,
+        gl: Option<&Arc<eframe::glow::Context>>,
         fullscreen: &mut Fullscreen,
         backend: &mut Backend,
         path: Option<&Value>,
@@ -831,7 +849,7 @@ impl Session {
         panel.show(ctx, |ui| {
             if matches!(self.state, State::Ready) {
                 match self.kind {
-                    Kind::Desktop | Kind::Camera => self.canvas(ui, backend),
+                    Kind::Desktop | Kind::Camera => self.canvas(ui, backend, gl),
                     Kind::Terminal => self.tools.terminal(ui, self.id),
                     Kind::Tunnel => self.tools.tunnel(ui, self.id),
                     Kind::Files => self.files.show(ui, self.id, &self.label, backend),

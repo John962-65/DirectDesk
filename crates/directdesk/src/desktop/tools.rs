@@ -92,18 +92,27 @@ impl Tools {
                     &option("custom-fps"),
                 );
                 let mut selected_fps = fps;
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut selected_fps, None, "自动");
-                    for rate in [15, 30, 60] {
-                        ui.radio_value(&mut selected_fps, Some(rate), format!("{rate} FPS"));
-                    }
-                });
+                egui::Grid::new("frame_rate")
+                    .num_columns(3)
+                    .spacing([12., 7.])
+                    .show(ui, |ui| {
+                        ui.radio_value(&mut selected_fps, None, "自动");
+                        for rate in [15, 30, 60, 90, 120] {
+                            if rate == 60 {
+                                ui.end_row();
+                            }
+                            ui.radio_value(&mut selected_fps, Some(rate), format!("{rate} FPS"));
+                        }
+                    });
                 if selected_fps != fps {
                     api::session_set_custom_fps(id, selected_fps.unwrap_or(0));
                 }
                 ui.separator();
                 self.playback.show(ui, decoded);
                 theme::note(ui, "静止画面按需更新，拥塞时自动降帧。");
+                if selected_fps.is_some_and(|fps| fps > 60) {
+                    theme::note(ui, "高帧率取决于双方设备性能、屏幕刷新率和带宽。");
+                }
             });
     }
 

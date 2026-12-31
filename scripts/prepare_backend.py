@@ -46,7 +46,10 @@ def prepare_codec():
     if git(codec / "externals", "rev-parse", "HEAD") != external:
         raise RuntimeError("Unexpected hwcodec externals")
     patch = ROOT / "patches/hwcodec-0.8.0-low-latency.patch"
-    git(codec, "restore", "--source=HEAD", "--", "build.rs", "src/ffmpeg_ram/decode.rs", "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp")
+    git(codec, "restore", "--source=HEAD", "--", "build.rs", "src/ffmpeg_ram/decode.rs",
+        "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp", "cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp")
+    for header in ("vaapi_desktop.h", "cuda_readback.h"):
+        shutil.copyfile(ROOT / "src" / header, codec / "cpp/ffmpeg_ram" / header)
     git(codec, "apply", "--whitespace=nowarn", str(patch))
 
 

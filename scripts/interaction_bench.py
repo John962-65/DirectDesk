@@ -19,7 +19,7 @@ def report(label, samples):
 
 
 
-def quality_controls(screen, host, remote, resolution, window, check_standby):
+def quality_controls(screen, host, remote, resolution, window, check_standby, target_fps):
     """Use actual pointer clicks and verify the sender, selection and measured FPS."""
     import re
     width, height = map(int, resolution.split("x"))
@@ -41,47 +41,56 @@ def quality_controls(screen, host, remote, resolution, window, check_standby):
 
     press("画质")
     screen.see("目标帧率")
-    for fps in [15, 30, 60]:
+    for fps in [15, 30, 60] + ([target_fps] if target_fps > 60 else []):
         label = f"{fps} FPS"
         press(label)
         wait_selection(label)
         screen.wait("sender applied " + label, lambda: host.call("fixture_qos")["fps"] == fps,
                     timeout=12)
     check_standby()
-    with animation(width, height, display=remote):
+    slow = []
+    with animation(width, height, display=remote, hz=target_fps * 1.5):
         for name, key in [("流畅", "Low"), ("均衡", "Balanced"), ("高画质", "Best")]:
             press(name)
             wait_selection(name)
-            wait_selection("60 FPS")
+            wait_selection(f"{target_fps} FPS")
             screen.wait("sender applied " + key, lambda: host.call("fixture_qos")["quality"] == key,
                         timeout=5)
             screen.wait("moving desktop", lambda: (readings() or (0, 0))[0] > 5, timeout=10)
             time.sleep(2)
-            decoded, painted = [], []
+            decoded, painted, costs = [], [], []
             for _ in range(6):
                 time.sleep(1)
                 decoded_fps, paint_fps = screen.wait("current frame rates", readings, timeout=2)
                 decoded.append(decoded_fps)
                 painted.append(paint_fps)
+                timing = screen.find("等待绘制")
+                if timing:
+                    match = re.search(r"排队 ([\d.]+)\s+解码 ([\d.]+)\s+等待绘制 ([\d.]+)", timing.name or "")
+                    if match:
+                        costs.append(tuple(map(float, match.groups())))
             path = "NV12" if screen.find("NV12") else "RGBA"
             print("QUALITY", key, path, "decoder", decoded, "paint", painted,
                   "encoder", host.call("fixture_encoder"), flush=True)
+            if costs:
+                print("PLAYBACK", key, "queue_decode_paint_ms",
+                      [round(statistics.median(values), 1) for values in zip(*costs)], flush=True)
             check_standby()
-            assert statistics.median(decoded) > 30, "motion stalled at 30 FPS"
-            assert statistics.median(painted) > 30, "rendering stalled at 30 FPS"
+            if statistics.median(decoded) <= 30 or statistics.median(painted) <= 30:
+                slow.append(key)
         press("画质")
         screen.wait("menu dismissed", lambda: not screen.find("目标帧率"), timeout=3)
         press("画质")
         wait_selection("高画质")
-        wait_selection("60 FPS")
+        wait_selection(f"{target_fps} FPS")
         press("均衡")
         wait_selection("均衡")
         press("画质")
         screen.wait("menu dismissed", lambda: not screen.find("目标帧率"), timeout=3)
-    print("PASS quality selection and 15/30/60 FPS changes on the live desktop", flush=True)
+    return slow
 
 
-def interaction(screen, host, remote, resolution, window, check_standby):
+def interaction(screen, host, remote, resolution, window, check_standby, target_fps):
     """Change a patch only when the *receiver* sees the new input.
 
     A single monotonic clock covers both ends. The final sample is taken
@@ -179,8 +188,8 @@ def interaction(screen, host, remote, resolution, window, check_standby):
     try:
         screen.see("FPS")
         assert screen.hardware_codec() == "H264"
-        quality_controls(screen, host, remote, resolution, window, check_standby)
-        with animation(width, height, display=remote):
+        slow = quality_controls(screen, host, remote, resolution, window, check_standby, target_fps)
+        with animation(width, height, display=remote, hz=target_fps * 1.5):
             time.sleep(3)
             print("INTERACTION capture_fps", host.call("fixture_qos")["fps"], flush=True)
         samples("hover")
@@ -191,12 +200,14 @@ def interaction(screen, host, remote, resolution, window, check_standby):
         wait_for(lambda: state()[1], "begin drag")
         # Keep a moving background above the response patch so prefetch
         # and queueing latency are exercised even between pointer samples.
-        with animation(width, height // 3, display=remote):
+        with animation(width, height // 3, display=remote, hz=target_fps * 1.5):
             time.sleep(1)
             samples("drag")
         set_pressed(False)
         wait_for(lambda: not state()[1], "end drag")
         print("PASS visible hover, click, drag and remote release", flush=True)
+        assert not slow, f"decode or paint stalled at 30 FPS or below for {slow}"
+        print(f"PASS quality selection and FPS changes through {target_fps} on the live desktop", flush=True)
     finally:
         set_pressed(False)
         release(receiver, brush)
