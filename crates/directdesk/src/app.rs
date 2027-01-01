@@ -9,10 +9,14 @@ use crate::{
 };
 use anyhow::Result;
 use eframe::egui::{self, Color32, RichText, Ui, ViewportCommand};
+use eframe::{egui_glow, glow::HasContext};
 use engine::{flutter_ffi as api, native::StreamSink};
 use serde_json::{json, Value};
 use std::{
-    sync::mpsc::{self, Receiver},
+    sync::{
+        mpsc::{self, Receiver},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -68,7 +72,10 @@ pub fn run() -> Result<()> {
     } else {
         "DirectDesk"
     };
+    api::main_init(String::new(), String::new());
+    let settings = Settings::load();
     let options = eframe::NativeOptions {
+        vsync: settings.vsync(cm),
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
@@ -80,7 +87,6 @@ pub fn run() -> Result<()> {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    api::main_init(String::new(), String::new());
     api::main_check_connect_status();
     let result = eframe::run_native(
         title,
@@ -108,7 +114,7 @@ pub fn run() -> Result<()> {
             std::thread::spawn(engine::start_ipc_url_server);
             #[cfg(target_os = "macos")]
             api::main_start_ipc_url_server();
-            let mut app = App::new(&cc.egui_ctx, rx)?;
+            let mut app = App::new(cc, rx, settings)?;
             if launched_for_lan {
                 app.page = Page::Lan;
                 cc.egui_ctx
@@ -127,6 +133,28 @@ pub fn run() -> Result<()> {
     result.map_err(|err| anyhow::anyhow!("无法启动图形界面，{}", err))
 }
 
+// With swap interval zero on Linux NVIDIA, a completed swap can leave the
+// previous desktop image visible until a later repaint. Finish only active
+// video passes on this path, for both the NV12 and RGBA renderers.
+fn video_completion(
+    cc: &eframe::CreationContext<'_>,
+    vsync: bool,
+) -> Option<Arc<egui_glow::CallbackFn>> {
+    if vsync || !cfg!(target_os = "linux") {
+        return None;
+    }
+    let gl = cc.gl.as_ref()?;
+    // SAFETY: eframe makes the window's GL context current at creation.
+    let vendor = unsafe { gl.get_parameter_string(eframe::glow::VENDOR) };
+    if vendor != "NVIDIA Corporation" {
+        return None;
+    }
+    Some(Arc::new(egui_glow::CallbackFn::new(|_, painter| {
+        // SAFETY: the paint callback runs after the canvas on the GL thread.
+        unsafe { painter.gl().finish() };
+    })))
+}
+
 struct App {
     page: Page,
     backend: Backend,
@@ -137,6 +165,7 @@ struct App {
     lan: Lan,
     settings: Settings,
     diagnostics: Diagnostics,
+    video_completion: Option<Arc<egui_glow::CallbackFn>>,
     sessions: Vec<Session>,
     active: Option<usize>,
     fullscreen: Fullscreen,
@@ -146,16 +175,21 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, global: Receiver<Value>) -> Result<Self> {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        global: Receiver<Value>,
+        settings: Settings,
+    ) -> Result<Self> {
         Ok(Self {
             page: Page::Home,
-            backend: Backend::start(ctx)?,
+            backend: Backend::start(&cc.egui_ctx)?,
             global,
             drop_zone: Default::default(),
             home: Home::default(),
             devices: Devices::default(),
             lan: Lan::default(),
-            settings: Settings::default(),
+            video_completion: video_completion(cc, settings.vsync(false)),
+            settings,
             diagnostics: Diagnostics::default(),
             sessions: Vec::new(),
             active: None,
@@ -599,6 +633,16 @@ impl eframe::App for App {
             }
         } else {
             self.dashboard(ctx);
+        }
+        if let (Some(_), Some(callback)) = (video, &self.video_completion) {
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("video-completion"),
+            ))
+            .add(egui::PaintCallback {
+                rect: ctx.content_rect(),
+                callback: callback.clone(),
+            });
         }
         if let Some((id, kind)) = open {
             self.open(ctx, id, kind, false);

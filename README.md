@@ -144,6 +144,8 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 菜单内可查看实际解码与提交绘制帧率，以及排队、解码和等待绘制耗时。提交绘制统计应用交给渲染器的最新帧。支持的硬件解码路径可直接上传 NV12，渲染不可用时转为 RGBA。工具菜单可切换本机指针和远端光标样式。
 
+在控制端打开 **代理与加速 → 低延迟显示**，可尝试缩短点击和拖动后等待画面的时间。此选项默认关闭。勾选或取消后，退出并重新打开主界面即可生效。开启后，主窗口会请求关闭垂直同步，显卡驱动或桌面合成器可能覆盖此设置。如果出现画面撕裂或功耗增加，可取消勾选后重新打开主界面。
+
 ### 远程开机
 
 目标电脑需接通电源，固件和有线网卡应支持并开启 Wake-on-LAN。先核对目标有线网卡的 MAC 地址。
@@ -183,6 +185,8 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 **Display.** Toggle fullscreen with **F11** or **全屏**. Move the pointer to the top center to reveal the toolbar. In **显示**, choose fit, actual pixels, 125% or 150% for local viewing. Drag the scrollbars to pan. The wheel controls the remote app. With control permission, choose an advertised resolution to change the remote screen. **初始** marks the original mode. The remote desktop attempts to restore it when the last viewer disconnects.
 
 **Video.** In **画质**, choose smooth, balanced or high quality independently of automatic, 15, 30, 60, 90 or 120 FPS. All presets support automatic 60 FPS on direct paths. Automatic mode limits relayed sessions to 30 FPS and re-evaluates on a live upgrade. Manual targets persist per peer. Public relays also cap manual targets at 30 FPS. On a high-refresh display, try 90 FPS and compare decoded and submitted frames during sustained motion before selecting 120 FPS. Check actual decoded and submitted frames, queue, decode and render wait times in the same menu. Static screens use on-demand frames. Congestion, public relay policy, capture rate, codecs and display speed affect the delivered rate. Supported hardware paths upload NV12 directly with RGBA fallback.
+
+**Low-latency display.** On the controlling computer, enable **代理与加速 → 低延迟显示** to try reducing the time between input and visible feedback. This option is off by default. Exit and reopen the main window after changing it. When enabled, the main window requests presentation without vertical sync. The driver or compositor may override that request. If you notice tearing or higher power use, clear the checkbox and reopen the main window.
 
 **Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **设备设置**. Verify the device public key shown in **安全与访问**, register one fixed target MAC and select **允许此设备请求代发**. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
 

@@ -1374,6 +1374,20 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             # Install a custom relay using only the GUI. The signed directory
             # deliberately advertises an unused endpoint for this session.
             screen.click("代理与加速")
+
+            def low_latency_checked():
+                return screen.see("低延迟显示", exact=True).getState().contains(screen.at.STATE_CHECKED)
+
+            restart_hint = "退出并重新打开主界面后生效"
+            assert not low_latency_checked() and not screen.find(restart_hint)
+            screen.click("低延迟显示", exact=True)
+            screen.see(restart_hint)
+            assert low_latency_checked()
+            screen.click("低延迟显示", exact=True)
+            screen.wait("display change reverted", lambda: not screen.find(restart_hint), timeout=5)
+            assert not low_latency_checked()
+            screen.click("低延迟显示", exact=True)
+            screen.see(restart_hint)
             screen.click("自定义 ID 与中继")
 
             def edit_relay(value):
@@ -1403,6 +1417,13 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             win = screen.wait("reopened window", lambda: next(iter(windows()), None))
             run(["xdotool", "windowsize", win, "1100", "800", "windowmove", win, "10", "10"])
             screen.see("输入对方 ID")
+            screen.click("代理与加速")
+            assert low_latency_checked() and not screen.find(restart_hint)
+            screen.click("低延迟显示", exact=True)
+            screen.see(restart_hint)
+            assert not low_latency_checked()
+            screen.click("远程控制", exact=True)
+            print("PASS display preference toggle, revert, persistence and reset", flush=True)
             print("PASS custom relay validation, save and restart", flush=True)
         check_activation_bus(client)
         screen.see("输入对方 ID")
@@ -1859,6 +1880,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                     screen.see("使用默认配置")
                     run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
                     assert client.wait(timeout=20) == 0
+                    local = (client_config / "directdesk" / "DirectDesk_local.toml").read_text()
+                    assert re.search(r"""directdesk-low-latency-display\s*=\s*['"]N['"]""", local)
                     legacy = (client_config / "directdesk" / "DirectDesk2.toml").read_text()
                     assert "directdesk-id-directory" not in legacy
                     assert f'{directory}:{authority["port"]}' in legacy

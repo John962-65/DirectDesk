@@ -7,6 +7,8 @@ use engine::flutter_ffi as api;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+const LOW_LATENCY_DISPLAY: &str = "directdesk-low-latency-display";
+
 pub const PERMISSIONS: [(&str, &str); 7] = [
     ("enable-keyboard", "键盘和鼠标"),
     ("enable-clipboard", "剪贴板"),
@@ -78,6 +80,8 @@ impl Signaling {
 
 #[derive(Default)]
 pub struct Settings {
+    low_latency_at_start: bool,
+    low_latency: bool,
     acceleration: Value,
     directory: Option<(engine::native::Directory, bool)>,
     editing_directory: bool,
@@ -96,6 +100,44 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn load() -> Self {
+        Self::with_display_option(&api::main_get_local_option(LOW_LATENCY_DISPLAY.into()).0)
+    }
+
+    fn with_display_option(value: &str) -> Self {
+        let low_latency = value == "Y";
+        Self {
+            low_latency_at_start: low_latency,
+            low_latency,
+            ..Self::default()
+        }
+    }
+
+    // The window's swap interval is set when its OpenGL surface is created.
+    pub fn vsync(&self, approval_window: bool) -> bool {
+        approval_window || !self.low_latency_at_start
+    }
+
+    fn display_restart_pending(&self) -> bool {
+        self.low_latency != self.low_latency_at_start
+    }
+
+    fn display_panel(&mut self, ui: &mut Ui) {
+        if ui.checkbox(&mut self.low_latency, "低延迟显示").changed() {
+            api::main_set_local_option(
+                LOW_LATENCY_DISPLAY.into(),
+                if self.low_latency { "Y" } else { "N" }.into(),
+            );
+        }
+        theme::note(
+            ui,
+            "尝试关闭本机垂直同步，减少画面等待。可能出现画面撕裂或增加功耗。",
+        );
+        if self.display_restart_pending() {
+            ui.colored_label(theme::ACCENT, "退出并重新打开主界面后生效");
+        }
+    }
+
     pub fn clear_password(&mut self) {
         self.password = Zeroizing::default();
         self.repeat = Zeroizing::default();
@@ -360,6 +402,7 @@ impl Settings {
 
     pub fn acceleration(&mut self, ui: &mut Ui, backend: &mut Backend, online: bool) {
         theme::card(ui, |ui| self.directory_panel(ui, backend));
+        theme::card(ui, |ui| self.display_panel(ui));
         theme::card(ui, |ui| {
             theme::label(ui, "ID 直连");
             for (key, title, default) in [
@@ -525,6 +568,31 @@ fn toggle(ui: &mut Ui, options: &Value, key: &str, title: &str, changes: &mut Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_viewer_opt_in_disables_vsync() {
+        assert!(Settings::default().vsync(false));
+        for value in ["", "N", "true", "y", "Y"] {
+            let settings = Settings::with_display_option(value);
+            assert_eq!(settings.vsync(false), value != "Y");
+            assert!(settings.vsync(true));
+            assert!(!settings.display_restart_pending());
+        }
+    }
+
+    #[test]
+    fn reverting_display_changes_cancels_the_restart_hint() {
+        for value in ["N", "Y"] {
+            let mut settings = Settings::with_display_option(value);
+            let vsync = settings.vsync(false);
+            settings.low_latency = !settings.low_latency;
+            assert!(settings.display_restart_pending());
+            assert_eq!(settings.vsync(false), vsync);
+            settings.low_latency = !settings.low_latency;
+            assert!(!settings.display_restart_pending());
+        }
+    }
+
     #[test]
     fn lan_drops_seeds_and_public_modes_require_an_address() {
         let mut s = Signaling {
