@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import socket
 import struct
@@ -89,9 +90,16 @@ hw.audioInput=no
 
 
 def nodes():
-    # Read only our disposable test app. Never log field data.
-    shell("uiautomator", "dump", "/sdcard/dd-view.xml")
-    root = ET.fromstring(adb("exec-out", "cat", "/sdcard/dd-view.xml"))
+    # Only query the disposable AVD. Failed dumps must never reuse a stale
+    # accessibility tree from the previous screen.
+    path = "/sdcard/dd-view.xml"
+    shell("rm", "-f", path)
+    adb("shell", "uiautomator", "dump", path, check=False)
+    xml = adb("exec-out", "cat", path, check=False)
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return []
     return [node.attrib for node in root.iter("node") if node.get("package") == APP]
 
 
@@ -135,9 +143,14 @@ def start_app():
 
     def summary():
         tree = nodes()
-        return dict(app_nodes=len(tree), editable=sum(n["class"].endswith("EditText") for n in tree))
+        # Report only counts and flags. IDs, text and the window title stay private.
+        running = bool(adb("shell", "pidof", APP, check=False).strip())
+        windows = shell("dumpsys", "window", "windows")
+        focused = any("mCurrentFocus" in line and APP in line for line in windows.splitlines())
+        return dict(app_nodes=len(tree), editable=sum(n["class"].endswith("EditText") for n in tree),
+                    running=running, focused=focused)
 
-    return wait("ID field", editor, timeout=120, on_timeout=summary)
+    return wait("ID field", editor, timeout=150, on_timeout=summary)
 
 
 def configure(authority):
@@ -176,6 +189,52 @@ def shows(color):
     hits = sum(abs(pixels[i] - red) + abs(pixels[i + 1] - green) +
                abs(pixels[i + 2] - blue) < 48 for i in range(0, len(pixels), 68))
     return hits > 12000
+
+
+def check_keys():
+    # Observe only a synthetic field inside this Xvfb. The fixture reports
+    # expected key names, never user content or arbitrary key codes.
+    receiver = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+
+window = Gtk.Window(title="DirectDeskMobileKeys")
+entry = Gtk.Entry()
+window.add(entry)
+window.show_all()
+entry.grab_focus()
+
+def key(widget, event):
+    if event.keyval == Gdk.KEY_Escape:
+        print("Esc", flush=True)
+    if event.keyval == Gdk.KEY_Tab:
+        print("Tab", flush=True)
+    if event.keyval == Gdk.KEY_a and event.state & Gdk.ModifierType.CONTROL_MASK:
+        print("Ctrl+A", flush=True)
+    return True
+
+entry.connect("key-press-event", key)
+Gtk.main()
+"""
+    with contextlib.ExitStack() as scope:
+        app = subprocess.Popen(["/usr/bin/python3", "-c", receiver], stdout=subprocess.PIPE)
+        scope.callback(app.wait, 5)
+        scope.callback(app.terminate)
+        win = subprocess.check_output(["xdotool", "search", "--sync", "--onlyvisible", "--name",
+                                      "^DirectDeskMobileKeys$"], timeout=10).splitlines()[0]
+        subprocess.run(["xdotool", "windowfocus", "--sync", win], check=True, timeout=5)
+        for label in ("Esc", "Tab", "Ctrl+A"):
+            if label == "Ctrl+A":
+                tab = control("Tab")
+                _, top, _, bottom = map(int, re.findall(r"\d+", tab["bounds"]))
+                y = str((top + bottom) // 2)
+                shell("input", "touchscreen", "swipe", "510", y, "70", y, "110")
+                time.sleep(1)
+            activate(wait("mobile key " + label, lambda: control(label), timeout=10))
+            assert select.select([app.stdout], [], [], 5)[0], "missing key " + label
+            assert app.stdout.readline().strip() == label.encode(), "unexpected key"
+    print("PASS Android Esc, Tab and Ctrl+A reached the isolated receiver", flush=True)
 
 
 def check_session(host):
@@ -218,6 +277,7 @@ def check_session(host):
     wait("touchpad moved remote pointer", lambda: cursor_x() < before - 25, timeout=8)
     for name in ("左键", "右键", "Esc", "Tab"):
         assert control(name), "unreachable mobile control"
+    check_keys()
     activate(wait("collapse DirectDesk touchpad", lambda: control("收起触控板"), timeout=12))
     print("PASS Android touchpad moved the remote pointer independently of absolute touch", flush=True)
     shell("am", "force-stop", APP)
@@ -230,6 +290,11 @@ def private(args):
         # Only this in-memory AVD is changed. Long ARM cold starts can
         # otherwise outlast the default screen timeout.
         shell("settings", "put", "system", "screen_off_timeout", "1800000")
+        for scale in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+            shell("settings", "put", "global", scale, "0")
+        shell("input", "keyevent", "KEYCODE_WAKEUP")
+        shell("wm", "dismiss-keyguard")
+        shell("am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME")
         adb("install", args.apk, timeout=120)
         start_app()
         activate(control("连接"))

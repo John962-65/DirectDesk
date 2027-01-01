@@ -240,9 +240,9 @@ fn watch(
         }
         last = generation;
         if files_only
-            && !armed
+            && armed
                 .take()
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
         {
             if files
                 .as_ref()

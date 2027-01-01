@@ -89,6 +89,9 @@ jobs:
           flutter_rust_bridge_codegen --rust-input src/flutter_ffi.rs --dart-output flutter/lib/generated_bridge.dart --c-output flutter/macos/Runner/bridge_generated.h
           grep -q 'directlinkRequest(' flutter/lib/generated_bridge.dart
           grep -q 'directlinkEvents(' flutter/lib/generated_bridge.dart
+      - name: Test phone and tablet controls
+        working-directory: build/rustdesk/flutter
+        run: flutter test --no-pub test/control_deck_test.dart
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: directdesk-bridge
@@ -133,7 +136,7 @@ jobs:
       - name: macOS NASM 2.16.03
         if: runner.os == 'macOS' && runner.arch == 'X64'
         run: |
-          curl -fsSLO https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          curl --retry 3 --retry-all-errors -fsSLO https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
           echo '0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip' | shasum -a 256 -c -
           unzip -qo nasm-2.16.03-macosx.zip
           echo "$PWD/nasm-2.16.03" >> "$GITHUB_PATH"
@@ -155,7 +158,18 @@ jobs:
           else
             ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
           fi
-          vcpkg/vcpkg install --x-manifest-root="$PWD/build/rustdesk" --x-install-root="$PWD/vcpkg/installed" --triplet "$TRIPLET" --host-triplet "$TRIPLET"
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if vcpkg/vcpkg install --x-manifest-root="$PWD/build/rustdesk" --x-install-root="$PWD/vcpkg/installed" \
+                --triplet "$TRIPLET" --host-triplet "$TRIPLET" 2>&1 | tee "$RUNNER_TEMP/codecs.log"; then
+              break
+            fi
+            # Resume completed ports only after transient download failures.
+            if [[ $attempt == 3 ]] || ! grep -Eq 'curl operation failed with error code (5|6|7|18|28|52|55|56|92)([^0-9]|$)' "$RUNNER_TEMP/codecs.log"; then
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
       - name: Save compiled codec libraries
         if: steps.codecs.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684

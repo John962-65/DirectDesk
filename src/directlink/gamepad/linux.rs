@@ -9,6 +9,7 @@ use std::{
 
 // Linux uinput.h. Restrict events to the fixed gamepad layout. The remote
 // never supplies event types, kernel key codes, ioctl numbers or device paths.
+const DEVICE: &str = "/dev/uinput";
 const UINPUT: u32 = b'U' as u32;
 const BUTTONS: [(usize, u16); 10] = [
     (0, 0x130),
@@ -25,8 +26,10 @@ const BUTTONS: [(usize, u16); 10] = [
 const AXES: [u16; 8] = [0, 1, 3, 4, 2, 5, 16, 17];
 
 pub(super) fn available() -> bool {
-    // SAFETY: static NUL-terminated pathname, no open or driver change.
-    unsafe { libc::access(c"/dev/uinput".as_ptr(), libc::W_OK) == 0 }
+    // FRB 1.x also parses native modules and predates C string literals.
+    let path = std::ffi::CString::new(DEVICE).expect("fixed uinput path");
+    // SAFETY: path is NUL-terminated and lives through this access check.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
 }
 
 fn check(value: libc::c_int) -> io::Result<()> {
@@ -56,7 +59,7 @@ pub(super) struct Pad(File);
 
 impl Pad {
     pub(super) fn new() -> io::Result<Self> {
-        let file = OpenOptions::new().write(true).open("/dev/uinput")?;
+        let file = OpenOptions::new().write(true).open(DEVICE)?;
         let fd = file.as_raw_fd();
         // SAFETY: ioctl argument types and structure sizes follow uinput.h.
         // All pointers remain valid until the synchronous ioctl returns.

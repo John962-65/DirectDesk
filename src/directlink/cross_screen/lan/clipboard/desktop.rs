@@ -369,7 +369,7 @@ impl Session {
             "clipboard handshake"
         );
         ensure!(
-            !self.sent.is_some_and(|t| t.elapsed() > OPEN_TIMEOUT),
+            self.sent.is_none_or(|t| t.elapsed() <= OPEN_TIMEOUT),
             "missing receipt"
         );
         self.files.maintain();

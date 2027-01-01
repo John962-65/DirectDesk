@@ -6,6 +6,8 @@ class ControlDeck extends StatefulWidget {
   final ValueChanged<int> scroll;
   final void Function(bool left, bool down) button;
   final ValueChanged<String> keyPress;
+  final ValueChanged<String> shortcut;
+  final bool macHost;
   final VoidCallback keyboard;
 
   const ControlDeck({
@@ -14,6 +16,8 @@ class ControlDeck extends StatefulWidget {
     required this.scroll,
     required this.button,
     required this.keyPress,
+    required this.shortcut,
+    required this.macHost,
     required this.keyboard,
   });
 
@@ -199,6 +203,11 @@ class _ControlDeckState extends State<ControlDeck> with WidgetsBindingObserver {
               TextButton(
                 onPressed: () => widget.keyPress('VK_${key.value}'),
                 child: Text(key.key),
+              ),
+            for (final key in const ['C', 'V', 'A', 'Z', 'S'])
+              TextButton(
+                onPressed: () => widget.shortcut('VK_$key'),
+                child: Text(widget.macHost ? 'Cmd+$key' : 'Ctrl+$key'),
               ),
           ],
         ),

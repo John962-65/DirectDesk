@@ -20,7 +20,7 @@ def report(label, samples):
 
 
 
-def quality_controls(screen, host, remote, resolution, window, check_standby, target_fps):
+def quality_controls(screen, host, remote, resolution, window, check_standby, target_fps, seconds):
     """Use actual pointer clicks and verify the sender, selection and measured FPS."""
     import re
     width, height = map(int, resolution.split("x"))
@@ -60,7 +60,11 @@ def quality_controls(screen, host, remote, resolution, window, check_standby, ta
             screen.wait("moving desktop", lambda: (readings() or (0, 0))[0] > 5, timeout=10)
             time.sleep(2)
             decoded, painted, costs = [], [], []
-            for _ in range(6):
+            for sample in range(seconds):
+                # Keep relay traffic checks in short windows. Each endpoint
+                # sends an authenticated keepalive every 12 seconds.
+                if sample and sample % 6 == 0:
+                    check_standby()
                 time.sleep(1)
                 decoded_fps, paint_fps = screen.wait("current frame rates", readings, timeout=2)
                 decoded.append(decoded_fps)
@@ -75,6 +79,8 @@ def quality_controls(screen, host, remote, resolution, window, check_standby, ta
                          if screen.find(name)), "RGBA")
             print("QUALITY", key, path, "decoder", decoded, "paint", painted,
                   "encoder", host.call("fixture_encoder"), flush=True)
+            if os.environ.get("DIRECTDESK_LAB_GPU_VIEWER"):
+                assert path == "GPU-NV12", "NVIDIA viewer fell back to a CPU copy"
             if costs:
                 print("PLAYBACK", key, "queue_decode_paint_ms",
                       [round(statistics.median(values), 1) for values in zip(*costs)], flush=True)
@@ -118,7 +124,7 @@ def toggle_fullscreen(screen, window, enabled, width, height):
         screen.see("直连", exact=True)
 
 
-def interaction(screen, host, remote, resolution, window, check_standby, target_fps, *, fullscreen=False):
+def interaction(screen, host, remote, resolution, window, check_standby, target_fps, *, fullscreen=False, seconds=6):
     """Change a patch only when the *receiver* sees the new input.
 
     A single monotonic clock covers both ends. The final sample is taken
@@ -193,11 +199,17 @@ def interaction(screen, host, remote, resolution, window, check_standby, target_
         draw(False)
         wait_for(lambda: matches(False), "initial color")
         input_ms, visible_ms = [], []
-        for index in range(34):
+        idle = mode == "after_idle"
+        for index in range(10 if idle else 34):
+            if idle:
+                # Stop changing the screen for two seconds, then measure
+                # the first response. Include the first sample in the result.
+                check_standby(toolbar=not fullscreen)
+                time.sleep(2)
             red = index % 2 == 0
             direction = -1 if state()[0] >= width // 2 else 1
             started = time.monotonic()
-            if mode == "click":
+            if idle or mode == "click":
                 set_pressed(red)
                 arrived = wait_for(lambda: state()[1] == red, "button state")
             else:
@@ -207,7 +219,7 @@ def interaction(screen, host, remote, resolution, window, check_standby, target_
                 assert state()[1] == (mode == "drag"), "lost mouse button state"
             draw(red)
             shown = wait_for(lambda: matches(red), "painted response")
-            if index >= 4:
+            if idle or index >= 4:
                 input_ms.append((arrived - started) * 1000)
                 visible_ms.append((shown - started) * 1000)
             time.sleep(.015 + index % 7 * .004)
@@ -217,21 +229,27 @@ def interaction(screen, host, remote, resolution, window, check_standby, target_
     try:
         screen.see("FPS")
         assert screen.hardware_codec() == "H264"
-        slow = quality_controls(screen, host, remote, resolution, window, check_standby, target_fps)
+        slow = quality_controls(screen, host, remote, resolution, window, check_standby, target_fps, seconds)
         if fullscreen:
             toggle_fullscreen(screen, window, True, width, height)
         with animation(width, height, display=remote, hz=target_fps * 1.5):
             time.sleep(3)
             print("INTERACTION capture_fps", host.call("fixture_qos")["fps"], flush=True)
             if fullscreen:
-                updates = list(scanline_rates(lib, viewer, int(window), 0, center_y + 10, width,
-                                              8, interval=0.0015))
+                updates = []
+                for rate in scanline_rates(lib, viewer, int(window), 0, center_y + 10, width,
+                                           max(8, min(seconds, 20)), interval=0.0015):
+                    updates.append(rate)
+                    if len(updates) % 6 == 0:
+                        check_standby(toolbar=False)
                 print("FULLSCREEN", json.dumps({"resolution": resolution, "target": target_fps,
                                                  "scanline_changes": updates}), flush=True)
                 assert min(updates) > 0, "fullscreen desktop stopped updating"
         samples("hover")
         check_standby(toolbar=not fullscreen)
         samples("click")
+        if seconds > 6:
+            samples("after_idle")
         check_standby(toolbar=not fullscreen)
         set_pressed(True)
         wait_for(lambda: state()[1], "begin drag")

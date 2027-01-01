@@ -1028,7 +1028,7 @@ def close_video_window(client, win):
 
 
 def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, video_rtt_ms, video_fps,
-            video_fullscreen):
+            video_fullscreen, video_seconds):
     assert [n for _, n in socket.if_nameindex()] == ["lo"]
     ice = id_mode in ICE_MODES
     nat = id_mode in NAT_MODES
@@ -1874,7 +1874,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                         idle = current
 
                     interaction(screen, display, remote_display, video, win, check_standby,
-                                video_fps, fullscreen=video_fullscreen)
+                                video_fps, fullscreen=video_fullscreen, seconds=video_seconds)
                     check_standby()
                     if video_fullscreen:
                         screen.click("首页", exact=True)
@@ -2545,8 +2545,11 @@ def main():
     p.add_argument("--video", choices=["1920x1080", "2560x1440", "3840x2160"],
                    help="measure NVIDIA FPS or input-to-visible latency with --id-mode ice-nat-quality")
     p.add_argument("--vaapi", action="store_true", help="use the local render node for the video interaction test")
+    p.add_argument("--gpu-viewer", action="store_true",
+                   help="require NVIDIA GL interop on a private Sway/Xwayland display")
     p.add_argument("--video-fullscreen", action="store_true",
                    help="measure X11 window updates and input at the sender's full resolution")
+    p.add_argument("--video-seconds", type=int, help="seconds to measure per quality level (6–300)")
     p.add_argument("--video-fps", type=int, choices=(60, 90, 120), help="exercise this requested frame rate")
     p.add_argument("--video-rtt-ms", type=int, help="simulated direct round trip in ms for ice-nat-quality video (default 40)")
     p.add_argument("--relay-delay-ms", type=int, default=0,
@@ -2554,13 +2557,18 @@ def main():
     args = p.parse_args()
     if not 0 <= args.relay_delay_ms <= 1000 or (args.relay_delay_ms and args.id_mode not in ICE_MODES):
         p.error("--relay-delay-ms requires an ICE desktop and a value from 0 to 1000")
-    if args.video_rtt_ms is not None or args.video_fps or args.vaapi or args.video_fullscreen:
+    if (args.video_rtt_ms is not None or args.video_seconds is not None or args.video_fps
+            or args.vaapi or args.video_fullscreen):
         if not args.video or args.id_mode != "ice-nat-quality":
-            p.error("--video-rtt-ms, --video-fps, --video-fullscreen and --vaapi require --video --id-mode ice-nat-quality")
+            p.error("video benchmark options require --video --id-mode ice-nat-quality")
+        if args.video_seconds is not None and not 6 <= args.video_seconds <= 300:
+            p.error("--video-seconds must be between 6 and 300")
         if args.video_rtt_ms is not None and not 1 <= args.video_rtt_ms <= 1000:
             p.error("--video-rtt-ms must be between 1 and 1000")
         if args.vaapi and args.nvidia:
             p.error("select a single GPU backend")
+    if args.gpu_viewer and (not args.video_fullscreen or args.vaapi):
+        p.error("--gpu-viewer requires --video-fullscreen with NVIDIA")
     if args.video:
         if args.id_mode not in (None, "ice-nat-quality"):
             p.error("--video requires the device card or ice-nat-quality")
@@ -2578,7 +2586,8 @@ def main():
     )
     if args.isolated:
         private(binary, bundle, args.service, args.id_mode, args.outage, args.video,
-                args.relay_delay_ms, args.video_rtt_ms or 40, args.video_fps or 60, args.video_fullscreen)
+                args.relay_delay_ms, args.video_rtt_ms or 40, args.video_fps or 60, args.video_fullscreen,
+                args.video_seconds or 6)
         return
     cmd = [
         "bwrap",
@@ -2629,10 +2638,11 @@ def main():
         # Give its loginctl lookup an active seat only inside this namespace.
         cmd += ["--ro-bind", str(HERE.parent / "fixtures/loginctl"), "/usr/bin/loginctl"]
     if args.id_mode in ICE_MODES:
-        cmd += ["--unshare-user", "--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_ADMIN",
-                "--setenv", "DIRECTDESK_LAB_PARENT_NET", str(os.stat("/proc/self/ns/net").st_ino)]
-    if args.id_mode in NAT_MODES:
-        cmd += ["--cap-add", "CAP_SYS_ADMIN"]
+        cmd += ["--setenv", "DIRECTDESK_LAB_PARENT_NET", str(os.stat("/proc/self/ns/net").st_ino)]
+        if not args.gpu_viewer:
+            cmd += ["--unshare-user", "--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_ADMIN"]
+            if args.id_mode in NAT_MODES:
+                cmd += ["--cap-add", "CAP_SYS_ADMIN"]
     if args.id_mode == "ice-nat-clock":
         # Multiple SCTP, ICE and video threads reload the same timestamp file.
         # Serialize reloads to avoid briefly seeing the unadjusted wall clock.
@@ -2651,13 +2661,19 @@ def main():
         cmd += ["--setenv", "LD_LIBRARY_PATH", os.environ["LD_LIBRARY_PATH"]]
     if args.id_mode not in NAT_MODES:
         cmd += ["dbus-run-session", "--"]
+    if args.gpu_viewer:
+        sway = shutil.which("sway")
+        if not sway or not shutil.which("Xwayland"):
+            p.error("--gpu-viewer requires sway and Xwayland")
+        node = "/dev/dri/renderD128"
+        cmd += ["--dev-bind", node, node, "--setenv", "DIRECTDESK_LAB_GPU_VIEWER", "1",
+                "/usr/bin/python3", str(HERE.with_name("gpu_viewer.py")), sway, args.video]
+    else:
+        cmd += ["xvfb-run", "-a", "-s",
+                f"-screen 0 {args.video if args.video_fullscreen else '1200x900'}x24 -nolisten tcp"]
     subprocess.run(
         cmd
         + [
-            "xvfb-run",
-            "-a",
-            "-s",
-            f"-screen 0 {args.video if args.video_fullscreen else '1200x900'}x24 -nolisten tcp",
             "/usr/bin/python3",
             str(HERE),
             str(binary),
@@ -2668,6 +2684,7 @@ def main():
         + (["--relay-delay-ms", str(args.relay_delay_ms)] if args.relay_delay_ms else [])
         + (["--video", args.video] if args.video else [])
         + (["--video-fullscreen"] if args.video_fullscreen else [])
+        + (["--video-seconds", str(args.video_seconds)] if args.video_seconds else [])
         + (["--video-fps", str(args.video_fps)] if args.video_fps else [])
         + (["--video-rtt-ms", str(args.video_rtt_ms)] if args.video_rtt_ms else []),
         check=True,

@@ -3,7 +3,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/directlink/control_deck.dart';
 
 void main() {
-  Future<List<String>> open(WidgetTester tester, Size size) async {
+  Future<List<String>> open(WidgetTester tester, Size size,
+      {bool mac = false}) async {
     await tester.binding.setSurfaceSize(size);
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final events = <String>[];
@@ -21,6 +22,8 @@ void main() {
               button: (left, down) =>
                   events.add('${left ? "left" : "right"} $down'),
               keyPress: events.add,
+              shortcut: (key) => events.add('shortcut $key'),
+              macHost: mac,
               keyboard: () => events.add('keyboard'),
             ),
           ),
@@ -74,6 +77,22 @@ void main() {
     await right.up();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     expect(events, ['wheel 1', 'right true', 'right false']);
+  });
+
+  testWidgets(
+      'editing shortcuts follow the remote keyboard on phone and tablet',
+      (tester) async {
+    for (final mac in [false, true]) {
+      final events = await open(
+          tester, mac ? const Size(1000, 760) : const Size(340, 650),
+          mac: mac);
+      final shortcut = find.text(mac ? 'Cmd+V' : 'Ctrl+V');
+      await tester.ensureVisible(shortcut);
+      await tester.pumpAndSettle();
+      await tester.tap(shortcut);
+      expect(events, ['shortcut VK_V']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
   });
 
   testWidgets('closing the control deck releases held buttons once',

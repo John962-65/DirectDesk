@@ -9,7 +9,7 @@ diff --git a/flutter/lib/mobile/pages/remote_page.dart b/flutter/lib/mobile/page
  import '../../models/input_model.dart';
  import '../../models/model.dart';
  import '../../models/platform_model.dart';
-@@ -732,6 +733,42 @@
+@@ -732,6 +733,47 @@
            FloatingMouse(
              ffi: gFFI,
            ),
@@ -25,6 +25,11 @@ diff --git a/flutter/lib/mobile/pages/remote_page.dart b/flutter/lib/mobile/page
 +                return ControlDeck(
 +                  key: ValueKey(sessionId),
 +                  keyboard: openKeyboard,
++                  macHost: model.pi.platform == kPeerPlatformMacOS,
++                  shortcut: (name) {
++                    if (!inputModel.keyboardInputAllowed) return;
++                    sendPrompt(model.pi.platform == kPeerPlatformMacOS, name);
++                  },
 +                  keyPress: (name) {
 +                    if (inputModel.keyboardInputAllowed) inputModel.inputKey(name);
 +                  },
