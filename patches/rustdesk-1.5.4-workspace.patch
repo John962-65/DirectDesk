@@ -23,7 +23,68 @@ diff --git a/src/client.rs b/src/client.rs
      fn send_msg(&self, msg: Message, _is_file: bool) {
          crate::flutter::send_clipboard_msg(msg, _is_file);
      }
-@@ -5177,6 +5182,8 @@
+@@ -4129,6 +4134,7 @@
+     video_receiver: mpsc::Receiver<MediaData>,
+     video_queue: Arc<RwLock<DecodeQueue>>,
+     fps: Arc<RwLock<Option<usize>>>,
++    frame_count: Arc<RwLock<usize>>,
+     chroma: Arc<RwLock<Option<Chroma>>>,
+     video_callback: F,
+ ) where
+@@ -4144,6 +4150,8 @@
+         sync_cpu_usage();
+         get_hwcodec_config();
+         let mut video_handler = None;
++        #[cfg(all(feature = "native", feature = "hwcodec"))]
++        let mut skipped_readback = 0;
+         let mut count = 0;
+         let mut duration = std::time::Duration::ZERO;
+         let mut skip_beginning = 0;
+@@ -4158,8 +4166,8 @@
+                             return;
+                         }
+                         let outcome = video_queue.write().unwrap().take(batch, std::time::Instant::now());
+-                        let (vf, received) = match outcome {
+-                            Dequeue::Frame(frame, received) => (frame, received),
++                        let (vf, received, _stale) = match outcome {
++                            Dequeue::Frame(frame, received, stale) => (frame, received, stale),
+                             Dequeue::Done => break,
+                             Dequeue::Refresh => {
+                                 session.refresh_video(display as _);
+@@ -4183,10 +4191,32 @@
+                             let mut pixelbuffer = true;
+                             let mut tmp_chroma = None;
+                             let format_changed = handler.decoder.format() != format;
++                            #[cfg(all(feature = "native", feature = "hwcodec"))]
++                            {
++                                // Catch up without dropping inter-frame dependencies. Bound
++                                // consecutive skips so a busy screen keeps producing images.
++                                if _stale && skipped_readback < 2 && !handler.record
++                                    && !format_changed && !handler.first_frame && handler.fail_counter == 0
++                                {
++                                    if let Some(result) = vf.union.as_ref().and_then(|frame| {
++                                        handler.decoder.decode_reference(frame)
++                                    }) {
++                                        skipped_readback += 1;
++                                        if result.is_ok() {
++                                            *frame_count.write().unwrap() += 1;
++                                        } else {
++                                            session.refresh_video(display as _);
++                                        }
++                                        continue;
++                                    }
++                                }
++                                skipped_readback = 0;
++                            }
+                             #[cfg(feature = "native")]
+                             handler.decoder.native_nv12.get_or_insert_with(Vec::new);
+                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                                 Ok(true) => {
++                                    *frame_count.write().unwrap() += 1;
+                                     video_callback(display, handler, pixelbuffer, received, start);
+ 
+                                     // chroma
+@@ -5190,6 +5220,8 @@
      DirectDeskAutomaticRoute,
      #[cfg(feature = "native")]
      DesktopFiles(crate::directlink::file_clipboard::Command),
@@ -44,7 +105,34 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
  #[cfg(not(any(target_os = "ios")))]
  use crate::{audio_service, clipboard::CLIPBOARD_INTERVAL, ConnInner, CLIENT_SERVER};
  use crate::{
-@@ -805,7 +807,7 @@
+@@ -100,6 +102,8 @@
+     peer_info: ParsedPeerInfo,
+     video_threads: HashMap<usize, VideoThread>,
+     last_auto_fps: Option<usize>,
++    #[cfg(feature = "native")]
++    decode_pressure: super::video_pipeline::DecodePressure,
+     chroma: Arc<RwLock<Option<Chroma>>>,
+     last_record_state: bool,
+     sent_close_reason: bool,
+@@ -156,6 +160,8 @@
+             peer_info: Default::default(),
+             video_threads: Default::default(),
+             last_auto_fps: None,
++            #[cfg(feature = "native")]
++            decode_pressure: Default::default(),
+             chroma: Default::default(),
+             last_record_state: false,
+             sent_close_reason: false,
+@@ -520,6 +526,8 @@
+                             };
+                             self.handler.update_quality_status(QualityStatus {
+                                 speed: Some(speed),
++                                #[cfg(feature = "native")]
++                                decoder_limit: Some(self.decoder_limit()),
+                                 fps,
+                                 chroma,
+                                 codec_format,
+@@ -805,7 +813,7 @@
                  crate::clipboard::get_current_clipboard_msg(
                      &peer_version,
                      &peer_platform,
@@ -53,7 +141,7 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                  )
              } else {
                  None
-@@ -901,6 +903,11 @@
+@@ -901,6 +909,11 @@
              }
              #[cfg(not(any(target_os = "android", target_os = "ios")))]
              Data::InitialClipboard(generation, msg) => {
@@ -65,20 +153,20 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                  // A live update supersedes any initial snapshot still being prepared.
                  if !self.initial_clipboard_pending {
                      return true;
-@@ -918,6 +925,12 @@
-                 }
-                 if let Some(msg) = msg {
+@@ -920,6 +933,12 @@
                      allow_err!(peer.send(&msg).await);
-+                }
-+            }
+                 }
+             }
 +            #[cfg(feature = "native")]
 +            Data::DirectDeskClipboard => {
 +                if self.desktop_clipboard_allowed(peer) && !self.initial_clipboard_pending {
 +                    self.start_initial_clipboard_sync();
-                 }
-             }
++                }
++            }
              Data::Message(msg) => {
-@@ -942,6 +955,10 @@
+                 let msg = self.trusted_device.outgoing(msg);
+                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
+@@ -942,6 +961,10 @@
                      }
                      #[cfg(not(any(target_os = "android", target_os = "ios")))]
                      Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)) => {
@@ -89,7 +177,113 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                          self.initial_clipboard_pending = false;
                      }
                      #[cfg(not(any(target_os = "android", target_os = "ios")))]
-@@ -1819,9 +1836,15 @@
+@@ -953,7 +976,7 @@
+                     Some(message::Union::Misc(misc)) => match misc.union {
+                         Some(misc::Union::Option(ref option)) => {
+                             if option.custom_fps > 0 {
+-                                self.last_auto_fps = None;
++                                self.reset_auto_fps();
+                             }
+                         }
+                         Some(misc::Union::RefreshVideo(_)) => {
+@@ -1660,8 +1683,43 @@
+         }
+     }
+ 
+-    // Currently, this function only considers decoding speed and queue length, not network delay.
+-    // The controlled end can consider auto fps as the maximum decoding fps.
++    fn reset_auto_fps(&mut self) {
++        self.last_auto_fps = None;
++        #[cfg(feature = "native")]
++        {
++            self.decode_pressure = Default::default();
++        }
++    }
++
++    fn requested_fps(&self) -> usize {
++        let limit = self.handler.lc.read().unwrap().custom_fps.clone();
++        let requested = *limit.lock().unwrap();
++        requested.filter(|fps| (5..=120).contains(fps)).unwrap_or(30)
++    }
++
++    #[cfg(feature = "native")]
++    fn decoder_limit(&self) -> usize {
++        self.last_auto_fps.filter(|fps| *fps < self.requested_fps()).unwrap_or(0)
++    }
++
++    async fn send_auto_fps(&mut self, fps: usize, peer: &mut Stream) {
++        if self.last_auto_fps == Some(fps) {
++            return;
++        }
++        let mut misc = Misc::new();
++        misc.set_option(OptionMessage {
++            custom_fps: fps as _,
++            ..Default::default()
++        });
++        let mut msg = Message::new();
++        msg.set_misc(misc);
++        // Send inline so a queued manual choice is applied after this update.
++        if peer.send(&msg).await.is_ok() {
++            self.last_auto_fps = Some(fps);
++        }
++    }
++
++    // The server applies its network budget on top of this decoding limit.
+     #[cfg(feature = "native")]
+     async fn refresh_route_fps(&mut self, direct: bool, peer: &mut Stream) {
+         {
+@@ -1670,7 +1728,7 @@
+         }
+         // The relay and the direct stream share a login. Negotiate the new
+         // budget immediately, even before the first decoder sample arrives.
+-        self.last_auto_fps = None;
++        self.reset_auto_fps();
+         self.apply_fps(direct, peer, true).await;
+     }
+ 
+@@ -1693,12 +1751,7 @@
+     }
+ 
+     async fn apply_fps(&mut self, direct: bool, peer: &mut Stream, route_changed: bool) {
+-        let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
+-        let custom_fps = custom_fps.lock().unwrap().clone();
+-        let mut custom_fps = custom_fps.unwrap_or(30);
+-        if custom_fps < 5 || custom_fps > 120 {
+-            custom_fps = 30;
+-        }
++        let custom_fps = self.requested_fps();
+         let inactive_threshold = 15;
+         let max_queue_len = self
+             .video_threads
+@@ -1765,19 +1818,14 @@
+             if auto_fps < 1 {
+                 auto_fps = 1;
+             }
+-            if Some(auto_fps) != last_auto_fps {
+-                let mut misc = Misc::new();
+-                misc.set_option(OptionMessage {
+-                    custom_fps: auto_fps as _,
+-                    ..Default::default()
+-                });
+-                let mut msg = Message::new();
+-                msg.set_misc(misc);
+-                // Send inline so a queued manual FPS update is applied after this decision.
+-                allow_err!(peer.send(&msg).await);
+-                log::info!("Set fps to {}", auto_fps);
+-                self.last_auto_fps = Some(auto_fps);
+-            }
++            #[cfg(feature = "native")]
++            let auto_fps = self.decode_pressure.recover(
++                last_auto_fps.unwrap_or(custom_fps),
++                auto_fps,
++                custom_fps,
++                std::time::Instant::now(),
++            );
++            self.send_auto_fps(auto_fps, peer).await;
+         }
+     }
+ 
+@@ -1819,9 +1867,15 @@
      }
  
      #[cfg(feature = "native")]
@@ -106,7 +300,38 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
              && *session.server_keyboard_enabled.read().unwrap()
              && *session.server_file_transfer_enabled.read().unwrap()
              && *session.server_clipboard_enabled.read().unwrap()
-@@ -1952,7 +1975,7 @@
+@@ -1860,18 +1914,24 @@
+                     };
+                     let key = Self::contains_key_frame(&vf);
+                     let recording = self.last_record_state;
+-                    let outcome = thread.video_queue.write().unwrap().push(
+-                        vf,
+-                        key,
+-                        recording,
+-                        std::time::Instant::now(),
+-                    );
++                    let now = std::time::Instant::now();
++                    let outcome = thread.video_queue.write().unwrap().push(vf, key, recording, now);
+                     match outcome {
+                         Enqueue::Notify(batch) => {
+                             thread.video_sender.send(MediaData::VideoQueue(batch)).ok();
+                         }
+                         Enqueue::Refresh => self.handler.refresh_video(display as _),
+                         Enqueue::Quiet => {}
++                        #[cfg(feature = "native")]
++                        Enqueue::Backlogged => {
++                            thread.fps_control.idle_counter = 0;
++                            let capacity = *thread.decode_fps.read().unwrap();
++                            let target = self.requested_fps();
++                            let current = self.last_auto_fps.unwrap_or(target).min(target);
++                            if let Some(limit) = self.decode_pressure.slow_down(current, target, capacity, now) {
++                                self.send_auto_fps(limit, peer).await;
++                            }
++                        }
+                     }
+                 }
+                 Some(message::Union::Hash(hash)) => {
+@@ -1952,7 +2012,7 @@
                              // Reconnects create a new Remote. Refreshes after a generation change
                              // use a separate entry point and are not blocked by this guard.
                              #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -115,7 +340,7 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                                  && self.handler.is_text_clipboard_required()
                                  && self.handler.lc.read().unwrap().sync_init_clipboard.v
                              {
-@@ -2002,6 +2025,9 @@
+@@ -2002,6 +2062,9 @@
                      self.handler.set_cursor_position(cp);
                  }
                  Some(message::Union::Clipboard(cb)) => {
@@ -125,7 +350,7 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                      let clipboard_allowed = {
                          let lc = self.handler.lc.read().unwrap();
                          !lc.disable_clipboard.v && !lc.view_only.v
-@@ -2009,6 +2035,7 @@
+@@ -2009,6 +2072,7 @@
                      if clipboard_allowed {
                          #[cfg(all(
                              feature = "flutter",
@@ -133,7 +358,7 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                              not(any(target_os = "android", target_os = "ios"))
                          ))]
                          if self.handler.is_text_clipboard_required()
-@@ -2022,6 +2049,9 @@
+@@ -2022,6 +2086,9 @@
                          #[cfg(not(any(target_os = "android", target_os = "ios")))]
                          {
                              self.initial_clipboard_pending = false;
@@ -143,7 +368,7 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                              update_clipboard(vec![cb], ClipboardSide::Client);
                          }
                          #[cfg(target_os = "ios")]
-@@ -2040,6 +2070,9 @@
+@@ -2040,6 +2107,9 @@
                      }
                  }
                  Some(message::Union::MultiClipboards(_mcb)) => {
@@ -153,7 +378,7 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                      let clipboard_allowed = {
                          let lc = self.handler.lc.read().unwrap();
                          !lc.disable_clipboard.v && !lc.view_only.v
-@@ -2047,6 +2080,7 @@
+@@ -2047,6 +2117,7 @@
                      if clipboard_allowed {
                          #[cfg(all(
                              feature = "flutter",
@@ -161,7 +386,7 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                              not(any(target_os = "android", target_os = "ios"))
                          ))]
                          if self.handler.is_text_clipboard_required()
-@@ -2060,6 +2094,9 @@
+@@ -2060,6 +2131,9 @@
                          #[cfg(not(any(target_os = "android", target_os = "ios")))]
                          {
                              self.initial_clipboard_pending = false;
@@ -171,7 +396,27 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
                              update_clipboard(_mcb.clipboards, ClipboardSide::Client);
                          }
                          #[cfg(target_os = "ios")]
-@@ -3373,6 +3410,22 @@
+@@ -2739,7 +2813,7 @@
+     }
+ 
+     fn set_peer_info(&mut self, pi: &PeerInfo) {
+-        self.last_auto_fps = None;
++        self.reset_auto_fps();
+         self.peer_info.platform = pi.platform.clone();
+ 
+         // Check features field for terminal support
+@@ -3054,9 +3128,9 @@
+             video_receiver,
+             video_queue,
+             decode_fps,
++            frame_count,
+             self.chroma.clone(),
+             move |display, video, pixelbuffer, _received, _started| {
+-                *frame_count.write().unwrap() += 1;
+                 if pixelbuffer {
+                     #[cfg(feature = "native")]
+                     handler.on_native_frame(crate::native::Decoded {
+@@ -3375,6 +3449,22 @@
          assert!(arrives(&mut far).await, "the 2FA code was held back");
  
          remote.is_connected = true;
@@ -194,6 +439,76 @@ diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
          assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
          assert!(
              arrives(&mut far).await,
+@@ -3433,6 +3523,51 @@
+         }
+     }
+ 
++    #[cfg(feature = "native")]
++    #[tokio::test]
++    async fn busy_live_decoder_reduces_the_wire_rate_before_losing_its_reference_frames() {
++        let (mut remote, mut peer, mut far) = remote_and_peer().await;
++        let (video_sender, _receiver) = std::sync::mpsc::channel();
++        remote.video_threads.insert(0, VideoThread {
++            video_queue: Default::default(),
++            video_sender: Arc::new(video_sender),
++            decode_fps: Arc::new(RwLock::new(Some(120))),
++            frame_count: Default::default(),
++            fps_control: Default::default(),
++        });
++        remote.first_frame = true;
++        remote.is_connected = true;
++        let requested = remote.handler.lc.read().unwrap().custom_fps.clone();
++        *requested.lock().unwrap() = Some(120);
++        let mut frame = Message::new();
++        frame.set_video_frame(VideoFrame::new());
++        let data = frame.write_to_bytes().unwrap();
++        for _ in 0..5 {
++            assert!(remote.handle_msg_from_peer(&data, &mut peer).await);
++        }
++        tokio::time::sleep(Duration::from_millis(8)).await;
++        assert!(remote.handle_msg_from_peer(&data, &mut peer).await);
++        let packet = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
++        let msg = Message::parse_from_bytes(&packet).unwrap();
++        assert_eq!(msg.misc().option().custom_fps, 96);
++        assert_eq!(remote.decoder_limit(), 96);
++        assert_eq!(remote.video_threads[&0].video_queue.read().unwrap().len(), 6);
++        assert_eq!(*requested.lock().unwrap(), Some(120));
++        assert!(!arrives(&mut far).await);
++
++        remote.video_threads.clear();
++        {
++            let mut lc = remote.handler.lc.write().unwrap();
++            lc.direct = Some(true);
++            lc.get_config().options.insert("directdesk-fps".into(), "120".into());
++        }
++        remote.refresh_route_fps(true, &mut peer).await;
++        let packet = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
++        let msg = Message::parse_from_bytes(&packet).unwrap();
++        assert_eq!(msg.misc().option().custom_fps, 120);
++        assert_eq!(remote.decoder_limit(), 0);
++    }
++
+     #[tokio::test]
+     async fn manual_fps_update_allows_the_same_automatic_limit_again() {
+         let (mut remote, mut peer, mut far) = remote_and_peer().await;
+@@ -3461,10 +3596,17 @@
+         for (manual_fps, expected) in [(None, 20), (Some(90), 90), (None, 20)] {
+             if let Some(fps) = manual_fps {
+                 let lc = &remote.handler.lc;
++                #[cfg(feature = "native")]
++                assert_eq!(remote.decode_pressure.slow_down(120, 120, Some(75), std::time::Instant::now()), Some(96));
+                 let msg = lc.write().unwrap().set_custom_fps(fps, false);
+                 remote
+                     .handle_msg_from_ui(Data::Message(msg), &mut peer)
+                     .await;
++                #[cfg(feature = "native")]
++                {
++                    assert_eq!(remote.decoder_limit(), 0);
++                    assert_eq!(remote.decode_pressure.recover(60, 90, 90, std::time::Instant::now()), 90);
++                }
+             } else {
+                 remote
+                     .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
 diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
 --- a/src/ui_session_interface.rs
 +++ b/src/ui_session_interface.rs
@@ -369,7 +684,16 @@ diff --git a/src/clipboard.rs b/src/clipboard.rs
 diff --git a/src/flutter.rs b/src/flutter.rs
 --- a/src/flutter.rs
 +++ b/src/flutter.rs
-@@ -1500,18 +1500,23 @@
+@@ -734,6 +734,8 @@
+             "update_quality_status",
+             &[
+                 ("speed", &status.speed.map_or(NULL, |it| it)),
++                #[cfg(feature = "native")]
++                ("decoder_limit", &status.decoder_limit.map_or(NULL, |fps| fps.to_string())),
+                 (
+                     "fps",
+                     &serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),
+@@ -1500,18 +1502,23 @@
  
  #[cfg(not(target_os = "ios"))]
  pub fn send_clipboard_msg(msg: Message, _is_file: bool) {
@@ -397,3 +721,63 @@ diff --git a/src/flutter.rs b/src/flutter.rs
          if !s.is_default() {
              continue;
          }
+diff --git a/src/client/helper.rs b/src/client/helper.rs
+--- a/src/client/helper.rs
++++ b/src/client/helper.rs
+@@ -7,6 +7,8 @@
+ pub struct QualityStatus {
+     pub speed: Option<String>,
+     pub fps: HashMap<usize, i32>,
++    #[cfg(feature = "native")]
++    pub decoder_limit: Option<usize>,
+     pub delay: Option<i32>,
+     pub target_bitrate: Option<i32>,
+     pub codec_format: Option<CodecFormat>,
+diff --git a/libs/scrap/src/common/codec.rs b/libs/scrap/src/common/codec.rs
+--- a/libs/scrap/src/common/codec.rs
++++ b/libs/scrap/src/common/codec.rs
+@@ -635,6 +635,28 @@
+         self.valid
+     }
+ 
++    /// Consume one predicted frame on the active RAM decoder, if supported.
++    /// Already submitted packets must never be decoded a second time.
++    #[cfg(feature = "hwcodec")]
++    pub fn decode_reference(&mut self, frame: &video_frame::Union) -> Option<ResultType<()>> {
++        #[cfg(feature = "vram")]
++        if self.h264_vram.is_some() || self.h265_vram.is_some() {
++            return None;
++        }
++        let (decoder, encoded) = match frame {
++            video_frame::Union::H264s(frames) => (self.h264_ram.as_mut()?, frames),
++            video_frame::Union::H265s(frames) => (self.h265_ram.as_mut()?, frames),
++            _ => return None,
++        };
++        let [packet] = encoded.frames.as_slice() else {
++            return None;
++        };
++        if packet.key || packet.data.is_empty() {
++            return None;
++        }
++        Some(decoder.decode_reference(&packet.data))
++    }
++
+     // rgb [in/out] fmt and stride must be set in ImageRgb
+     pub fn handle_video_frame(
+         &mut self,
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -388,6 +388,12 @@
+             }
+         }
+     }
++    pub(crate) fn decode_reference(&mut self, data: &[u8]) -> ResultType<()> {
++        self.decoder
++            .decode_reference(data)
++            .map_err(|e| anyhow!("decode failed: {e}"))
++    }
++
+     // Use the decoder's borrowed NV12 planes while its synchronous callback
+     // owns them, avoiding the plane copies and Windows I420 staging buffer.
+     #[cfg(any(target_os = "linux", windows))]

@@ -639,13 +639,8 @@ impl Session {
                         }
                     },
                 );
-                self.tools.toolbar(
-                    ui,
-                    self.id,
-                    self.current,
-                    &mut self.cursor,
-                    &self.metrics.fps,
-                );
+                self.tools
+                    .toolbar(ui, self.id, self.current, &mut self.cursor, &self.metrics);
             }
             // Changing metrics must not shift a button between press and release.
             if let Some(trial) = &self.metrics.trial {
@@ -1002,6 +997,7 @@ struct Metrics {
     codec: String,
     speed: String,
     fps: String,
+    decoder_limit: Option<u32>,
 }
 
 fn trial_status(status: &str, millis: &str) -> Option<String> {
@@ -1063,6 +1059,13 @@ impl Metrics {
                 *to = text(e, key).to_owned();
             }
         }
+        // Delay and route events can arrive between complete video samples.
+        if let Some(limit) = e["decoder_limit"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+        {
+            self.decoder_limit = limit.parse().ok().filter(|fps| (1..=120).contains(fps));
+        }
         let fps = event_data(e, "fps");
         if let Some(value) = fps
             .as_object()
@@ -1090,6 +1093,18 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_decoder_limit_survives_partial_updates_and_clears_on_recovery() {
+        let mut metrics = Metrics::default();
+        metrics.update(&json!({"decoder_limit":"96"}));
+        metrics.update(&json!({"delay":"18", "decoder_limit":""}));
+        assert_eq!(metrics.decoder_limit, Some(96));
+        metrics.update(&json!({"decoder_limit":"0"}));
+        assert_eq!(metrics.decoder_limit, None);
+        metrics.update(&json!({"decoder_limit":"121"}));
+        assert_eq!(metrics.decoder_limit, None);
+    }
 
     #[test]
     fn video_wakes_the_window_immediately_for_one_pass() {

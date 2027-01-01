@@ -60,7 +60,7 @@ impl Tools {
         self.messages.push(value);
     }
 
-    fn quality(&self, ui: &mut Ui, id: Uuid, decoded: &str) {
+    fn quality(&self, ui: &mut Ui, id: Uuid, metrics: &super::Metrics) {
         let button = ui.button("画质");
         egui::Popup::menu(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -108,8 +108,12 @@ impl Tools {
                     api::session_set_custom_fps(id, selected_fps.unwrap_or(0));
                 }
                 ui.separator();
-                self.playback.show(ui, decoded);
-                theme::note(ui, "静止画面按需更新，拥塞时自动降帧。");
+                self.playback.show(ui, &metrics.fps);
+                if let Some(limit) = metrics.decoder_limit {
+                    theme::note(ui, format!("本机解码调节 · 暂时请求上限 {limit} FPS"));
+                } else {
+                    theme::note(ui, "静止画面按需更新，拥塞时自动降帧。");
+                }
                 if selected_fps.is_some_and(|fps| fps > 60) {
                     theme::note(ui, "高帧率取决于双方设备性能、屏幕刷新率和带宽。");
                 }
@@ -227,9 +231,9 @@ impl Tools {
         id: Uuid,
         current: usize,
         cursor: &mut super::cursor::Cursor,
-        decoded: &str,
+        metrics: &super::Metrics,
     ) {
-        self.quality(ui, id, decoded);
+        self.quality(ui, id, metrics);
         ui.menu_button("工具", |ui| {
             if ui.button("刷新画面").clicked() {
                 api::session_refresh(id, current);

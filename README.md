@@ -142,7 +142,7 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 在远控工具栏打开 **画质**，分别选择 **流畅、均衡、高画质** 和 **自动、15、30、60、90、120 FPS**。选择自动时，三档画质在直连时都可协商至 60 FPS，中继时以 30 FPS 为上限，恢复直连后重新评估。手动帧率按设备保存。使用公共中继时，手动目标也受 30 FPS 上限约束。想用高刷屏时可先选 90 FPS，在持续移动窗口时对照「实际解码」与「提交绘制」，再尝试 120 FPS。网络拥塞、公共服务限制、显示刷新率、采集、编解码和绘制速度都会影响实际帧率。静止画面按需更新。
 
-菜单内可查看实际解码与提交绘制帧率，以及排队、解码和等待绘制耗时。提交绘制统计应用交给渲染器的最新帧。支持的硬件解码路径可直接上传 NV12，渲染不可用时转为 RGBA。工具菜单可切换本机指针和远端光标样式。
+菜单内可查看实际解码与提交绘制帧率，以及排队、解码和等待绘制耗时。解码队列积压时，控制端会临时请求降低发送帧率，并在「画质」中显示请求上限。恢复流畅后上限逐步回升，已保存的目标帧率始终保留。H.264 和 H.265 硬件解码时，若已有更新的画面在等待，控制端可只解码参考帧，省去过期画面的读回。录屏时保留完整帧序列。「实际解码」包括成功解码的参考帧，「提交绘制」统计应用交给渲染器的新画面。支持的硬件解码路径可直接上传 NV12，渲染不可用时转为 RGBA。工具菜单可切换本机指针和远端光标样式。
 
 在控制端打开 **代理与加速 → 低延迟显示**，可尝试缩短点击和拖动后等待画面的时间。此选项默认关闭。勾选或取消后，退出并重新打开主界面即可生效。开启后，主窗口会请求关闭垂直同步，显卡驱动或桌面合成器可能覆盖此设置。如果出现画面撕裂或功耗增加，可取消勾选后重新打开主界面。
 
@@ -184,7 +184,11 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Display.** Toggle fullscreen with **F11** or **全屏**. Move the pointer to the top center to reveal the toolbar. In **显示**, choose fit, actual pixels, 125% or 150% for local viewing. Drag the scrollbars to pan. The wheel controls the remote app. With control permission, choose an advertised resolution to change the remote screen. **初始** marks the original mode. The remote desktop attempts to restore it when the last viewer disconnects.
 
-**Video.** In **画质**, choose smooth, balanced or high quality independently of automatic, 15, 30, 60, 90 or 120 FPS. All presets support automatic 60 FPS on direct paths. Automatic mode limits relayed sessions to 30 FPS and re-evaluates on a live upgrade. Manual targets persist per peer. Public relays also cap manual targets at 30 FPS. On a high-refresh display, try 90 FPS and compare decoded and submitted frames during sustained motion before selecting 120 FPS. Check actual decoded and submitted frames, queue, decode and render wait times in the same menu. Static screens use on-demand frames. Congestion, public relay policy, capture rate, codecs and display speed affect the delivered rate. Supported hardware paths upload NV12 directly with RGBA fallback.
+**Video.** In **画质**, choose smooth, balanced or high quality independently of automatic, 15, 30, 60, 90 or 120 FPS. All presets support automatic 60 FPS on direct paths. Automatic mode limits relayed sessions to 30 FPS and re-evaluates on a live upgrade. Manual targets persist per peer. Public relays also cap manual targets at 30 FPS. On a high-refresh display, try 90 FPS and compare decoded and submitted frames during sustained motion before selecting 120 FPS. Check actual decoded and submitted frames, queue, decode and render wait times in the same menu. Static screens use on-demand frames.
+
+When decoding falls behind, the viewer requests a temporary frame rate limit and shows it in the quality menu. The limit rises as the queue drains. Your saved target stays in place. With H.264 or H.265 hardware decoding, the viewer can keep a reference frame on the GPU when a newer picture is waiting. Recording keeps the full sequence. Decoded FPS includes these reference frames. Submitted FPS counts new pictures passed to the renderer.
+
+Congestion, public relay policy, capture rate, codecs and display speed affect the delivered rate. Supported hardware paths upload NV12 directly with RGBA fallback.
 
 **Low-latency display.** On the controlling computer, enable **代理与加速 → 低延迟显示** to try reducing the time between input and visible feedback. This option is off by default. Exit and reopen the main window after changing it. When enabled, the main window requests presentation without vertical sync. The driver or compositor may override that request. If you notice tearing or higher power use, clear the checkbox and reopen the main window.
 

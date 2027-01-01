@@ -93,10 +93,10 @@ index e8e6b97..49fcdd6 100644
          let mfx_dir = manifest_dir.join("cpp").join("mfx");
          println!("cargo:rerun-if-changed=src");
 diff --git a/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp b/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp
-index c6b2d0f..537bb7f 100644
+index c6b2d0f..e44aac6 100644
 --- a/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp
 +++ b/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp
-@@ -21,6 +21,10 @@ extern "C" {
+@@ -21,6 +21,10 @@
  
  #include "common.h"
  #include "system.h"
@@ -107,7 +107,7 @@ index c6b2d0f..537bb7f 100644
  
  // #define CFG_PKG_TRACE
  
-@@ -35,6 +39,10 @@ public:
+@@ -35,6 +39,10 @@
    AVCodecContext *c_ = NULL;
    AVBufferRef *hw_device_ctx_ = NULL;
    AVFrame *sw_frame_ = NULL;
@@ -118,7 +118,7 @@ index c6b2d0f..537bb7f 100644
    AVFrame *frame_ = NULL;
    AVPacket *pkt_ = NULL;
    bool hwaccel_ = true;
-@@ -61,6 +69,10 @@ public:
+@@ -61,6 +69,10 @@
    ~FFmpegRamDecoder() {}
  
    void free_decoder() {
@@ -129,7 +129,7 @@ index c6b2d0f..537bb7f 100644
      if (frame_)
        av_frame_free(&frame_);
      if (pkt_)
-@@ -176,6 +188,9 @@ private:
+@@ -176,6 +188,9 @@
    int do_decode(const void *obj) {
      int ret;
      AVFrame *tmp_frame = NULL;
@@ -139,11 +139,17 @@ index c6b2d0f..537bb7f 100644
      bool decoded = false;
  
      ret = avcodec_send_packet(c_, pkt_);
-@@ -192,7 +207,14 @@ private:
+@@ -192,7 +207,20 @@
          goto _exit;
        }
  
 -      if (hwaccel_) {
++      // A null output requests decoding for prediction only. Keep draining
++      // every picture but avoid a synchronized GPU download for stale output.
++      if (!obj) {
++        decoded = true;
++        continue;
++      }
 +      tmp_frame = hwaccel_ ? nullptr : frame_;
 +#if defined(__linux__) && !defined(__ANDROID__)
 +      if (device_type_ == AV_HWDEVICE_TYPE_VAAPI && readback_.download(frame_, &planes))
@@ -155,7 +161,7 @@ index c6b2d0f..537bb7f 100644
          if (!frame_->hw_frames_ctx) {
            LOG_ERROR(std::string("hw_frames_ctx is NULL"));
            goto _exit;
-@@ -209,8 +231,6 @@ private:
+@@ -209,8 +237,6 @@
          }
  
          tmp_frame = sw_frame_;
@@ -331,10 +337,10 @@ index 700cab0..167835f 100644
      }
    } catch (const std::exception &e) {
 diff --git a/src/ffmpeg_ram/decode.rs b/src/ffmpeg_ram/decode.rs
-index 8fb18f8..3fa4c0a 100644
+index 8fb18f8..449410f 100644
 --- a/src/ffmpeg_ram/decode.rs
 +++ b/src/ffmpeg_ram/decode.rs
-@@ -11,7 +11,6 @@ use crate::{
+@@ -11,7 +11,6 @@
          AV_NUM_DATA_POINTERS,
      },
  };
@@ -342,7 +348,7 @@ index 8fb18f8..3fa4c0a 100644
  use std::{
      ffi::{c_void, CString},
      os::raw::c_int,
-@@ -55,6 +54,15 @@ impl std::fmt::Display for DecodeFrame {
+@@ -55,6 +54,15 @@
      }
  }
  
@@ -358,11 +364,24 @@ index 8fb18f8..3fa4c0a 100644
  pub struct Decoder {
      codec: *mut c_void,
      frames: *mut Vec<DecodeFrame>,
-@@ -88,19 +96,37 @@ impl Decoder {
+@@ -88,19 +96,50 @@
      }
  
      pub fn decode(&mut self, packet: &[u8]) -> Result<&mut Vec<DecodeFrame>, i32> {
 +        self.decode_with_nv12(packet, None)
++    }
++
++    /// Advance prediction state without exporting an output frame.
++    pub fn decode_reference(&mut self, packet: &[u8]) -> Result<(), i32> {
++        let length = c_int::try_from(packet.len()).map_err(|_| -1)?;
++        // Null output is recognized by the matching synchronous C++ decoder.
++        let result =
++            unsafe { ffmpeg_ram_decode(self.codec, packet.as_ptr(), length, std::ptr::null()) };
++        if result < 0 {
++            Err(result)
++        } else {
++            Ok(())
++        }
 +    }
 +
 +    pub fn decode_with_nv12(
@@ -401,7 +420,7 @@ index 8fb18f8..3fa4c0a 100644
              }
          }
      }
-@@ -114,47 +140,69 @@ impl Decoder {
+@@ -114,47 +153,69 @@
          datas: *mut *mut u8,
          key: c_int,
      ) {
@@ -453,7 +472,7 @@ index 8fb18f8..3fa4c0a 100644
 +        let output = &mut *(obj as *mut DecodeOutput);
 +        if output.failed {
 +            return;
-+        }
+         }
 +        if datas.is_null()
 +            || linesizes.is_null()
 +            || !(1..=16384).contains(&width)
@@ -461,7 +480,7 @@ index 8fb18f8..3fa4c0a 100644
 +        {
 +            output.failed = true;
 +            return;
-         }
++        }
 +        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +            let data = from_raw_parts(datas, AV_NUM_DATA_POINTERS as usize);
 +            let stride = from_raw_parts(linesizes, AV_NUM_DATA_POINTERS as usize);
