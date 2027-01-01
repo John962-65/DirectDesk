@@ -17,14 +17,125 @@ pub(crate) fn manages(server: &str) -> bool {
         .is_some_and(|profile| profile.server.eq_ignore_ascii_case(server))
 }
 
-// Only the selected authority may override its relay offer. An empty
-// override leaves the peer's announced relay (possibly regional) intact.
+const MAX_RELAYS: usize = 6;
+
+fn relays(value: &str) -> Option<Vec<&str>> {
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut nodes = Vec::new();
+    for entry in value.split([',', '，']).map(str::trim) {
+        if !valid_endpoint(entry, 1..=65535) {
+            return None;
+        }
+        if !nodes.iter().any(|n: &&str| n.eq_ignore_ascii_case(entry)) {
+            nodes.push(entry);
+        }
+        if nodes.len() > MAX_RELAYS {
+            return None;
+        }
+    }
+    Some(nodes)
+}
+
 #[cfg(feature = "native")]
-pub(crate) fn select_relay(server: &str, offered: String) -> String {
-    match MANAGED_SERVER.get() {
-        Some(profile) if manages(server) && !profile.relay.is_empty() => profile.relay.clone(),
+fn pool(server: &str) -> Vec<&'static str> {
+    MANAGED_SERVER
+        .get()
+        .filter(|_| manages(server))
+        .and_then(|profile| relays(&profile.relay))
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "native")]
+async fn reachable(node: &str) -> bool {
+    hbb_common::socket_client::connect_tcp(node.to_owned(), 600)
+        .await
+        .is_ok()
+}
+
+// A RelayResponse can refer to an already paired socket on the host.
+// Prefer that node if it is allowed and reachable. If it refuses the
+// connection, use the configured pool without forwarding the peer ID.
+#[cfg(feature = "native")]
+pub(crate) async fn offered_relay(server: &str, offered: String) -> String {
+    let nodes = pool(server);
+    if nodes.len() < 2 || Config::is_proxy() || config::use_ws() {
+        return preferred(&nodes, offered);
+    }
+    if nodes.iter().any(|node| node.eq_ignore_ascii_case(&offered)) && reachable(&offered).await {
+        return offered;
+    }
+    race(&nodes, reachable)
+        .await
+        .map(str::to_owned)
+        .unwrap_or_else(|| preferred(&nodes, offered))
+}
+
+#[cfg(feature = "native")]
+fn preferred(nodes: &[&str], offered: String) -> String {
+    match nodes.first() {
+        Some(first) if !nodes.iter().any(|n| n.eq_ignore_ascii_case(&offered)) => first.to_string(),
         _ => offered,
     }
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn permitted_relay(server: &str, name: &str) -> bool {
+    pool(server).iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+#[cfg(feature = "native")]
+async fn race<'a, F, Fut>(nodes: &[&'a str], dial: F) -> Option<&'a str>
+where
+    F: Fn(&'a str) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    use hbb_common::{
+        futures::{stream::FuturesUnordered, StreamExt},
+        tokio::time::timeout,
+    };
+    let mut attempts = FuturesUnordered::new();
+    for &node in nodes {
+        let probe = dial(node);
+        attempts.push(async move { (node, probe.await) });
+    }
+    timeout(std::time::Duration::from_millis(650), async {
+        while let Some((node, ok)) = attempts.next().await {
+            if ok {
+                return Some(node);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+// Only dial explicitly configured endpoints. No login, keys or peer ID
+// are sent by a probe. A short single-flight cache bounds repeated offers.
+#[cfg(feature = "native")]
+pub(crate) async fn fastest_relay(server: &str, offered: String) -> String {
+    use hbb_common::tokio::{sync::Mutex, time::Instant};
+    use std::time::Duration;
+    static CACHE: Mutex<Option<(Instant, String)>> = Mutex::const_new(None);
+    let nodes = pool(server);
+    if nodes.len() < 2 || Config::is_proxy() || config::use_ws() {
+        return preferred(&nodes, offered);
+    }
+    let mut cache = CACHE.lock().await;
+    if let Some((at, node)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_secs(15) && nodes.contains(&node.as_str()) {
+            return node.clone();
+        }
+    }
+    let winner = race(&nodes, reachable).await;
+    if let Some(node) = winner {
+        *cache = Some((Instant::now(), node.to_owned()));
+        return node.to_owned();
+    }
+    preferred(&nodes, offered)
 }
 
 // Custom OSS directories otherwise disable UDP and WebRTC by default. The local
@@ -102,8 +213,11 @@ impl Directory {
         if !valid_server(&self.server) {
             return Err("请填写有效的 ID 服务器地址和端口（3–65534）");
         }
-        if !self.relay.is_empty() && !valid_endpoint(&self.relay, 1..=65535) {
-            return Err("请填写有效的中继地址和端口，或留空");
+        if relays(&self.relay).is_none() {
+            return Err("请填写有效的中继地址和端口，最多六个，用逗号分隔");
+        }
+        if serde_json::to_string(self).map_or(true, |raw| raw.len() > 1024) {
+            return Err("中继配置过长，请缩短地址或减少节点");
         }
         let bad_key = "请填写 ID 服务器的 32 字节 Base64 公钥";
         let pk = crate::decode64(&self.key).map_err(|_| bad_key)?;
@@ -117,7 +231,12 @@ impl Directory {
         if self.relay.is_empty() {
             crate::increase_port(&self.server, 1)
         } else {
-            self.relay.clone()
+            relays(&self.relay)
+                .unwrap_or_default()
+                .first()
+                .copied()
+                .unwrap_or_default()
+                .to_owned()
         }
     }
 
@@ -267,6 +386,8 @@ pub(crate) fn load() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "native")]
+    use hbb_common::tokio;
     use serde_json::json;
 
     #[test]
@@ -321,6 +442,37 @@ mod tests {
         profile.relay.clear();
         assert!(profile.validate().is_ok());
         assert_eq!(profile.relay_address(), "[2001:db8::6]:22021");
+    }
+
+    #[test]
+    fn relay_pool_preserves_order_deduplicates_and_rejects_partial_lists() {
+        assert_eq!(
+            relays("a.test:1, A.TEST:1， [::1]:2").unwrap(),
+            ["a.test:1", "[::1]:2"]
+        );
+        assert_eq!(relays("").unwrap().len(), 0);
+        for bad in [
+            "a.test:1,",
+            "a.test:1,login@b.test:2",
+            "a.test:1,b.test:0",
+            "a.test:1,a.test:2,a.test:3,a.test:4,a.test:5,a.test:6,a.test:7",
+        ] {
+            assert!(relays(bad).is_none());
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn relay_race_skips_refusal_and_cancels_slow_nodes() {
+        let winner = race(&["dead", "slow", "fast"], |node| async move {
+            if node == "slow" {
+                std::future::pending::<()>().await;
+            }
+            node == "fast"
+        })
+        .await;
+        assert_eq!(winner, Some("fast"));
+        assert_eq!(race(&["dead"], |_| async { false }).await, None);
     }
 
     #[test]

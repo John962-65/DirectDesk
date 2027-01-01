@@ -21,10 +21,34 @@ const FRAGMENT: &str = r#"
 in vec2 uv;
 uniform sampler2D luma;
 uniform sampler2D chroma;
+#ifdef DD_D3D11
+uniform sampler2D desktop_rgb;
+uniform bool shared_frame;
+#elif defined(DD_IOSURFACE)
+uniform sampler2DRect surface_y;
+uniform sampler2DRect surface_uv;
+uniform bool shared_frame;
+#endif
 out vec4 color;
 void main() {
-    float y = (texture(luma, uv).r - 16.0/255.0) * (255.0/219.0);
-    vec2 c = texture(chroma, uv).rg - vec2(128.0/255.0);
+#ifdef DD_D3D11
+    if (shared_frame) {
+        color = vec4(texture(desktop_rgb, uv).rgb, 1.0);
+        return;
+    }
+#endif
+    vec3 planes;
+#ifdef DD_IOSURFACE
+    if (shared_frame) {
+        vec2 p = uv * vec2(textureSize(surface_y));
+        planes = vec3(texture(surface_y, p).r, texture(surface_uv, p * 0.5).rg);
+    } else
+#endif
+    {
+        planes = vec3(texture(luma, uv).r, texture(chroma, uv).rg);
+    }
+    float y = (planes.x - 16.0/255.0) * (255.0/219.0);
+    vec2 c = planes.yz - vec2(128.0/255.0);
     color = vec4(y + 1.596 * c.y, y - 0.392 * c.x - 0.813 * c.y,
                  y + 2.017 * c.x, 1.0);
 }"#;
@@ -47,6 +71,9 @@ pub(super) struct Renderer {
     vao: Option<glow::VertexArray>,
     textures: Vec<glow::Texture>,
     unpack: Option<glow::Buffer>,
+    interop: engine::native::gpu_surface::TextureRegistration,
+    shared_frame: Option<glow::UniformLocation>,
+    resident: bool,
     size: [usize; 2],
     crop: Option<glow::UniformLocation>,
 }
@@ -75,15 +102,29 @@ impl Renderer {
                 vao: None,
                 textures: Vec::with_capacity(2),
                 unpack: None,
+                interop: Default::default(),
                 size: [0, 0],
+                shared_frame: None,
+                resident: false,
                 crop: None,
+            };
+            let mut samplers = vec![("luma", glow::TEXTURE_2D), ("chroma", glow::TEXTURE_2D)];
+            let feature = if !version.is_embedded && cfg!(windows) {
+                samplers.push(("desktop_rgb", glow::TEXTURE_2D));
+                "#define DD_D3D11\n"
+            } else if !version.is_embedded && cfg!(target_os = "macos") {
+                samplers.push(("surface_y", glow::TEXTURE_RECTANGLE));
+                samplers.push(("surface_uv", glow::TEXTURE_RECTANGLE));
+                "#define DD_IOSURFACE\n"
+            } else {
+                ""
             };
             for (kind, body) in [
                 (glow::VERTEX_SHADER, VERTEX),
                 (glow::FRAGMENT_SHADER, FRAGMENT),
             ] {
                 let shader = gl.create_shader(kind).ok()?;
-                gl.shader_source(shader, &format!("{header}{body}"));
+                gl.shader_source(shader, &format!("{header}{feature}{body}"));
                 gl.compile_shader(shader);
                 let compiled = gl.get_shader_compile_status(shader);
                 if compiled {
@@ -100,21 +141,22 @@ impl Renderer {
             }
             renderer.vao = Some(gl.create_vertex_array().ok()?);
             renderer.crop = Some(gl.get_uniform_location(renderer.program, "crop")?);
-            for name in ["luma", "chroma"] {
+            renderer.shared_frame = gl.get_uniform_location(renderer.program, "shared_frame");
+            for (name, target) in samplers {
                 let location = gl.get_uniform_location(renderer.program, name)?;
                 let texture = gl.create_texture().ok()?;
                 gl.use_program(Some(renderer.program));
                 gl.uniform_1_i32(Some(&location), renderer.textures.len() as i32);
                 gl.use_program(None);
                 renderer.textures.push(texture);
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.bind_texture(target, Some(texture));
                 for key in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, key, glow::LINEAR as i32);
+                    gl.tex_parameter_i32(target, key, glow::LINEAR as i32);
                 }
                 for key in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, key, glow::CLAMP_TO_EDGE as i32);
+                    gl.tex_parameter_i32(target, key, glow::CLAMP_TO_EDGE as i32);
                 }
-                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.bind_texture(target, None);
             }
             if gl.get_error() != glow::NO_ERROR {
                 return None;
@@ -129,7 +171,84 @@ impl Renderer {
         }
     }
 
-    pub fn upload(&mut self, frame: &Frame) -> bool {
+    // SAFETY: called on the GL thread with no unpack buffer bound.
+    unsafe fn upload_surface(&mut self, frame: &Frame) -> bool {
+        let Some(surface) = frame.surface.as_ref() else {
+            return false;
+        };
+        let [width, height] = surface.dimensions();
+        if [width, height] != [frame.width, frame.height] {
+            return false;
+        }
+        let gl = &self.gl;
+        if self.size != [width, height] {
+            self.interop = Default::default();
+        }
+        // Windows shares a BGRA output, macOS exposes two IOSurface planes.
+        // Both need distinct GL objects so the fallback NV12 pair stays usable.
+        if let Some(texture) = self.textures.get(2) {
+            let second = self.textures.get(3).map_or(0, |texture| texture.0.get());
+            return self.interop.upload(surface, texture.0.get(), second)
+                && gl.get_error() == glow::NO_ERROR;
+        }
+        if self.size != [width, height] {
+            for (texture, scale, internal, format) in [
+                (self.textures[0], 1, glow::R8, glow::RED),
+                (self.textures[1], 2, glow::RG8, glow::RG),
+            ] {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    internal as i32,
+                    width as i32 / scale,
+                    height as i32 / scale,
+                    0,
+                    format,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            if gl.get_error() != glow::NO_ERROR {
+                return false;
+            }
+        }
+        self.interop
+            .upload(surface, self.textures[0].0.get(), self.textures[1].0.get())
+            && gl.get_error() == glow::NO_ERROR
+    }
+
+    pub fn upload(&mut self, frame: &mut Frame) -> bool {
+        if frame.surface.is_some() {
+            // SAFETY: the same GL thread owns the textures and their registrations.
+            let uploaded = unsafe {
+                let previous = self
+                    .gl
+                    .get_parameter_buffer(glow::PIXEL_UNPACK_BUFFER_BINDING);
+                self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                let ok = self.upload_surface(frame);
+                self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, previous);
+                ok
+            };
+            if uploaded {
+                self.size = [frame.width, frame.height];
+                self.resident = true;
+                return true;
+            }
+        }
+        self.interop = Default::default();
+        if self.resident && self.textures.len() > 2 {
+            self.size = [0, 0];
+        }
+        self.resident = false;
+        if !frame.ensure_cpu_pixels() {
+            return false;
+        }
+        self.upload_pixels(frame)
+    }
+
+    fn upload_pixels(&mut self, frame: &Frame) -> bool {
         let (width, height) = (frame.width, frame.height);
         if !frame.nv12 || nv12_length(width, height) != Some(frame.pixels.len()) {
             return false;
@@ -256,7 +375,18 @@ impl Renderer {
         let crop = self.crop;
         let program = self.program;
         let vao = self.vao;
-        let textures = [self.textures[0], self.textures[1]];
+        let shared = self.shared_frame;
+        let resident = self.resident && shared.is_some();
+        let first = if resident { 2 } else { 0 };
+        let target = if resident && cfg!(target_os = "macos") {
+            glow::TEXTURE_RECTANGLE
+        } else {
+            glow::TEXTURE_2D
+        };
+        let textures = [
+            Some(self.textures[first]),
+            self.textures.get(first + 1).copied(),
+        ];
         let draw = egui_glow::CallbackFn::new(move |_, painter| {
             let gl = painter.gl();
             // SAFETY: egui invokes this callback in the current paint pass,
@@ -265,18 +395,20 @@ impl Renderer {
                 gl.use_program(Some(program));
                 gl.uniform_4_f32(crop.as_ref(), offset.x, offset.y, extent.x, extent.y);
                 gl.bind_vertex_array(vao);
-                for (unit, texture) in textures.iter().enumerate() {
-                    gl.active_texture(glow::TEXTURE0 + unit as u32);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+                gl.uniform_1_i32(shared.as_ref(), i32::from(resident));
+                for (unit, texture) in textures.iter().copied().flatten().enumerate() {
+                    gl.active_texture(glow::TEXTURE0 + (first + unit) as u32);
+                    gl.bind_texture(target, Some(texture));
                 }
                 // The NV12 shader always emits opaque pixels. Avoid reading the
                 // destination for every pixel, then restore blending for egui.
                 gl.disable(glow::BLEND);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 gl.enable(glow::BLEND);
-                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.bind_texture(target, None);
+                gl.active_texture(glow::TEXTURE0 + first as u32);
+                gl.bind_texture(target, None);
                 gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.bind_vertex_array(None);
                 gl.use_program(None);
             }
@@ -290,6 +422,7 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        self.interop = Default::default();
         // SAFETY: sessions release resources during update or on_exit,
         // before eframe tears down the owning window's GL context.
         unsafe {
@@ -312,6 +445,7 @@ impl Drop for Renderer {
 pub(super) struct Playback {
     recent: std::collections::VecDeque<(std::time::Instant, [std::time::Duration; 3])>,
     planes: bool,
+    resident: bool,
 }
 
 impl Playback {
@@ -321,6 +455,7 @@ impl Playback {
         };
         let now = std::time::Instant::now();
         self.planes = planes;
+        self.resident = frame.surface.is_some();
         while self
             .recent
             .front()
@@ -337,6 +472,18 @@ impl Playback {
                 now.saturating_duration_since(decoded),
             ],
         ));
+    }
+
+    // CUDA maps synchronize the preceding GL reads. During motion let the
+    // next map retire those commands. A final repaint drains a static frame.
+    pub fn pending_gpu_frame(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if !self.resident {
+            return None;
+        }
+        let age = now.saturating_duration_since(self.recent.back()?.0);
+        std::time::Duration::from_millis(20)
+            .checked_sub(age)
+            .filter(|d| !d.is_zero())
     }
 
     fn sample(&self, now: std::time::Instant) -> (usize, [f64; 3]) {
@@ -358,7 +505,19 @@ impl Playback {
 
     pub fn show(&self, ui: &mut egui::Ui, decoded: &str) {
         let (fps, [queue, decode, paint]) = self.sample(std::time::Instant::now());
-        let path = if self.planes { "NV12" } else { "RGBA" };
+        let path = if self.resident {
+            if cfg!(windows) {
+                "GPU D3D11"
+            } else if cfg!(target_os = "macos") {
+                "GPU IOSurface"
+            } else {
+                "GPU NV12"
+            }
+        } else if self.planes {
+            "NV12"
+        } else {
+            "RGBA"
+        };
         let decoded = if decoded.is_empty() { "—" } else { decoded };
         ui.label(format!("实际解码 {decoded} · 提交绘制 {fps} FPS"));
         if fps > 0 {
@@ -388,6 +547,23 @@ mod tests {
         assert_eq!(nv12_length(2160, 4096), Some(MAX_UNPACK_BYTES));
         assert!(nv12_length(7680, 4320).unwrap() > MAX_UNPACK_BYTES);
         assert!(nv12_length(16384, 16384).unwrap() <= i32::MAX as usize);
+    }
+
+    #[test]
+    fn gpu_completion_waits_only_for_a_recent_resident_frame() {
+        let now = std::time::Instant::now();
+        let mut playback = Playback::default();
+        playback.recent.push_back((now, Default::default()));
+        assert_eq!(playback.pending_gpu_frame(now), None);
+        playback.resident = true;
+        assert_eq!(
+            playback.pending_gpu_frame(now),
+            Some(std::time::Duration::from_millis(20))
+        );
+        assert_eq!(
+            playback.pending_gpu_frame(now + std::time::Duration::from_millis(20)),
+            None
+        );
     }
 
     #[test]

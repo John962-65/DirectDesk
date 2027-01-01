@@ -1,0 +1,136 @@
+diff --git a/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp b/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp
+--- a/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp
++++ b/cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp
+@@ -25,6 +25,8 @@
+ #include "vaapi_desktop.h"
+ #include "cuda_readback.h"
+ #endif
++
++#include "desktop_surface.h"
+ 
+ // #define CFG_PKG_TRACE
+ 
+@@ -167,7 +169,7 @@
+     return 0;
+   }
+ 
+-  int decode(const uint8_t *data, int length, const void *obj) {
++  int decode(const uint8_t *data, int length, const void *obj, AVFrame **surface) {
+     int ret = -1;
+ #ifdef CFG_PKG_TRACE
+     in_++;
+@@ -180,12 +182,12 @@
+     }
+     pkt_->data = (uint8_t *)data;
+     pkt_->size = length;
+-    ret = do_decode(obj);
++    ret = do_decode(obj, surface);
+     return ret;
+   }
+ 
+ private:
+-  int do_decode(const void *obj) {
++  int do_decode(const void *obj, AVFrame **surface) {
+     int ret;
+     AVFrame *tmp_frame = NULL;
+ #if defined(__linux__) && !defined(__ANDROID__)
+@@ -212,6 +214,14 @@
+       if (!obj) {
+         decoded = true;
+         continue;
++      }
++      if (surface) {
++        av_frame_free(surface);
++        *surface = retain_desktop_frame(frame_);
++        if (*surface) {
++          decoded = true;
++          continue;
++        }
+       }
+       tmp_frame = hwaccel_ ? nullptr : frame_;
+ #if defined(__linux__) && !defined(__ANDROID__)
+@@ -345,10 +355,15 @@
+   return NULL;
+ }
+ 
+-extern "C" int ffmpeg_ram_decode(FFmpegRamDecoder *decoder, const uint8_t *data,
+-                                 int length, const void *obj) {
++extern "C" int dd_decode_surface(FFmpegRamDecoder *decoder, const uint8_t *data,
++                                int length, const void *obj, AVFrame **surface,
++                                int *size) {
+   try {
+-    int ret = decoder->decode(data, length, obj);
++    int ret = decoder->decode(data, length, obj, surface);
++    if (surface && *surface) {
++      size[0] = (*surface)->width;
++      size[1] = (*surface)->height;
++    }
+     if (DataFormat::H265 == decoder->data_format_ && util_decode::has_flag_could_not_find_ref_with_poc()) {
+       return HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC;
+     } else {
+@@ -361,3 +376,8 @@
+   }
+   return HWCODEC_ERR_COMMON;
+ }
++
++extern "C" int ffmpeg_ram_decode(FFmpegRamDecoder *decoder, const uint8_t *data,
++                                 int length, const void *obj) {
++  return dd_decode_surface(decoder, data, length, obj, nullptr, nullptr);
++}
+diff --git a/src/ffmpeg_ram/decode.rs b/src/ffmpeg_ram/decode.rs
+--- a/src/ffmpeg_ram/decode.rs
++++ b/src/ffmpeg_ram/decode.rs
+@@ -63,6 +63,8 @@
+     failed: bool,
+ }
+ 
++pub mod gpu_surface;
++
+ pub struct Decoder {
+     codec: *mut c_void,
+     frames: *mut Vec<DecodeFrame>,
+@@ -96,7 +98,7 @@
+     }
+ 
+     pub fn decode(&mut self, packet: &[u8]) -> Result<&mut Vec<DecodeFrame>, i32> {
+-        self.decode_with_nv12(packet, None)
++        self.decode_with_nv12(packet, None, None)
+     }
+ 
+     /// Advance prediction state without exporting an output frame.
+@@ -116,6 +118,7 @@
+         &mut self,
+         packet: &[u8],
+         nv12: Option<&mut Nv12Sink<'_>>,
++        surface: Option<&mut Option<gpu_surface::Surface>>,
+     ) -> Result<&mut Vec<DecodeFrame>, i32> {
+         let Ok(length) = c_int::try_from(packet.len()) else {
+             return Err(-1);
+@@ -128,11 +131,8 @@
+                 nv12,
+                 failed: false,
+             };
+-            let ret = ffmpeg_ram_decode(
+-                self.codec,
+-                packet.as_ptr(),
+-                length,
+-                &mut output as *mut _ as *const c_void,
++            let ret = gpu_surface::decode(
++                self.codec, packet, length, &mut output as *mut _ as *mut c_void, surface,
+             );
+             if ret < 0 {
+                 Err(ret)
+diff --git a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -197,6 +197,10 @@
+             .map(|lib| println!("cargo:rustc-link-lib={}", lib))
+             .count();
+ 
++        if target_os == "macos" {
++            println!("cargo:rustc-link-lib=framework=OpenGL");
++            println!("cargo:rustc-link-lib=framework=IOSurface");
++        }
+         if target_os == "macos" || target_os == "ios" {
+             println!("cargo:rustc-link-lib=framework=CoreFoundation");
+             println!("cargo:rustc-link-lib=framework=CoreVideo");

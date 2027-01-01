@@ -48,11 +48,14 @@ impl Pipeline {
         let EncoderCfg::HWRAM(hw) = encoder else {
             return None;
         };
-        let overlap = (hw.name.ends_with("_vaapi") && info.width >= 1920)
-            || (hw.name.ends_with("_nvenc") && info.width >= 3840);
+        // At 120 Hz a 1440p grab + conversion + NVENC can exceed 8.33 ms
+        // even when each stage fits comfortably on its own.
+        let overlap =
+            info.width >= 1920 && (hw.name.ends_with("_vaapi") || hw.name.ends_with("_nvenc"));
         if !overlap || info.privacy_mode_id != INVALID_PRIVACY_MODE_CONN_ID || !super::is_x11() {
             return None;
         }
+        let nvidia = hw.name.ends_with("_nvenc");
         let (index, count) = (info.current, info.ndisplay);
         let expected = (info.origin, info.width, info.height);
         let (requests, jobs) = sync_channel(1);
@@ -60,6 +63,8 @@ impl Pipeline {
         let worker = thread::Builder::new()
             .name("x11-video".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                let _locality = nvidia.then(scrap::video_locality::near_nvidia);
                 let Ok(displays) = Display::all() else { return };
                 if displays.len() != count {
                     return;
@@ -139,7 +144,7 @@ impl Pipeline {
             spare: Vec::new(),
             pending: false,
             stages: Default::default(),
-            lead: Duration::from_millis(6),
+            lead: Duration::from_millis(if info.width >= 2560 { 6 } else { 4 }),
         })
     }
 
@@ -154,8 +159,8 @@ impl Pipeline {
     }
 
     pub fn overlap(&mut self, deadline: Instant, interval: Duration) {
-        // Overlap only active motion. A 4K desktop can need most of
-        // one frame period for capture and conversion alone.
+        // One job only. Leave room for jitter without capturing a whole
+        // frame early on a fast desktop or building a queue on a slow one.
         if interval <= Duration::from_millis(34) {
             self.request(deadline + interval.saturating_sub(self.lead));
         }
@@ -167,13 +172,37 @@ impl Pipeline {
             && matches!(self.replies.recv(), Ok(Reply::Wake(true)))
     }
 
-    pub fn take(&mut self, yuv: &mut Vec<u8>) -> Option<io::Result<()>> {
+    fn receive(&mut self) -> Option<Reply> {
         self.request(Instant::now());
-        if !self.pending {
+        if !std::mem::take(&mut self.pending) {
             return None;
         }
-        self.pending = false;
-        match self.replies.recv().ok()? {
+        self.replies.recv().ok()
+    }
+
+    pub fn take(&mut self, yuv: &mut Vec<u8>) -> Option<io::Result<()>> {
+        let reply = match self.receive()? {
+            Reply::Frame {
+                data,
+                started,
+                stages,
+            } if started.elapsed() > Duration::from_millis(40) => {
+                // An ACK stall can leave a speculative grab out of date.
+                // Refresh once, reusing that buffer to keep the final image
+                // when the screen went idle during the stall.
+                self.spare = data;
+                match self.receive()? {
+                    Reply::Idle(data) => Reply::Frame {
+                        data,
+                        started: Instant::now(),
+                        stages,
+                    },
+                    next => next,
+                }
+            }
+            reply => reply,
+        };
+        match reply {
             Reply::Frame {
                 data,
                 started,
@@ -184,7 +213,7 @@ impl Pipeline {
                 // Smooth variations in X11 capture time. Bound the lookahead
                 // even if the compositor stalled for an entire frame.
                 self.lead = ((self.lead * 3 + cost + Duration::from_millis(1)) / 4)
-                    .clamp(Duration::from_millis(5), Duration::from_millis(16));
+                    .clamp(Duration::from_millis(2), Duration::from_millis(16));
                 self.spare = std::mem::replace(yuv, data);
                 Some(Ok(()))
             }

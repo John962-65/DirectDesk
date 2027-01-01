@@ -63,7 +63,10 @@ def main():
     env.update(ANDROID_NDK_HOME=str(ndk), ANDROID_NDK_ROOT=str(ndk), ANDROID_NDK=str(ndk))
     env.setdefault("BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android",
                    f"--target=aarch64-linux-android21 --sysroot={llvm}/sysroot "
-                   f"-isystem {llvm}/lib/clang/19/include -isystem {llvm}/sysroot/usr/include/aarch64-linux-android")
+                   f"-resource-dir={llvm}/lib/clang/19 -isystem {llvm}/sysroot/usr/include/aarch64-linux-android "
+                   f"-isystem {llvm}/sysroot/usr/include")
+    for name in ("C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "CPATH"):
+        env.pop(name, None)
     target = Path(env.get("CARGO_TARGET_DIR", DESKTOP / "target")).resolve()
     env["CARGO_TARGET_DIR"] = str(target)
     subprocess.run(["cargo", "ndk", "--platform", "21", "--target", TRIPLE, "build",
@@ -78,7 +81,10 @@ def main():
     (ANDROID / "local.properties").write_text(
         f"sdk.dir={sdk}\nflutter.sdk={flutter}\nflutter.versionCode={args.build}\n"
         f"flutter.versionName={args.tag[1:]}\nflutter.buildMode=release\n", encoding="utf-8")
-    cmd = ["gradle", "--no-daemon", "-Ptarget-platform=android-arm64", "-Ptarget=lib/main.dart"]
+    # R8 and release lint can exceed the upstream desktop project's 1 GiB
+    # heap. Limit workers as well on workstations with many logical cores.
+    cmd = ["gradle", "--no-daemon", "--max-workers=4", "-Dorg.gradle.jvmargs=-Xmx4096m",
+           "-Ptarget-platform=android-arm64", "-Ptarget=lib/main.dart"]
     if args.test_signing:
         cmd.append("-PdirectdeskTestSigning=true")
     subprocess.run([*cmd, ":app:assembleRelease"], cwd=ANDROID, env=env, check=True)

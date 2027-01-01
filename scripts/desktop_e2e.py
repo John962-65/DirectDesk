@@ -259,14 +259,14 @@ class Screen:
                 "target_hits": [frame_hits(colors, color) for color in FRAME_COLORS],
                 "common_rgb": sorted(colors, reverse=True)[:4]}
 
-    def wait(self, label, predicate, timeout=45):
+    def wait(self, label, predicate, timeout=45, interval=0.2):
         def check():
             code = self.client.poll()
             if code is not None:
                 raise RuntimeError(f"release runner exited with status {code} while waiting for {label}")
             return predicate()
 
-        return wait(label, check, timeout, on_timeout=self.timeout_summary)
+        return wait(label, check, timeout, on_timeout=self.timeout_summary, interval=interval)
 
     def see(self, text, exact=False):
         return self.wait(
@@ -395,14 +395,19 @@ Gtk.main()
              "click", "1", "sleep", "0.3"])
         if cut:
             cut()
+            # Measure the first input at the cut. The paced edit below takes
+            # hundreds of milliseconds even with a perfect connection.
+            run(["xdotool", "key", "--clearmodifiers", "--delay", "5", "Tab"])
+            screen.wait("first replayed key", lambda: select.select([app.stdout], [], [], 0)[0],
+                        timeout=8, interval=0.005)
+            assert app.stdout.readline().strip() == b"tab"
+            after_tab()
         run(["xdotool", "type", "--delay", "90", "ab23"])
         for name, expected in [("Tab", b"tab"), ("Escape", b"escape"), ("Left BackSpace Return", b"edited")]:
             run(["xdotool", "key", "--clearmodifiers", "--delay", "90", *name.split()])
             screen.wait("remote keyboard " + name,
                         lambda: select.select([app.stdout], [], [], 0)[0], timeout=8)
             assert app.stdout.readline().strip() == expected
-            if name == "Tab" and after_tab:
-                after_tab()
     print("PASS remote keyboard text, tab, escape, navigation and editing", flush=True)
 
 
@@ -419,6 +424,33 @@ def select_smaller_display(screen, win, remote_display):
     screen.wait("receiver actually changes mode",
                 lambda: receiver_dimensions(remote_display) == (512, 384), timeout=12)
     screen.wait("display change acknowledged", lambda: not screen.find("正在切换到"), timeout=12)
+
+
+def check_full_color(screen, win, remote_display):
+    """Verify negotiation and received pixels, without relying on a checkbox."""
+    from video_bench import animation
+    from PIL import ImageChops
+
+    def edges():
+        red = screen.screenshot().getchannel("R")
+        # One-pixel red contrast across a run of repeated vertical lines.
+        diff = ImageChops.difference(red, ImageChops.offset(red, 1, 0))
+        return sum(diff.histogram()[125:])
+
+    with animation(640, 480, display=remote_display, hz=30, fine_lines=True):
+        time.sleep(0.6)
+        before = edges()
+        screen.focus_editor(win, "画质")
+        screen.click("真彩 4:4:4", exact=True)
+        screen.see("已协商 4:4:4")
+        screen.focus_editor(win, "画质")
+        screen.wait("one-pixel chroma detail", lambda: edges() > before + 40000, timeout=10)
+        after = edges()
+        screen.focus_editor(win, "画质")
+        screen.click("真彩 4:4:4", exact=True)
+        screen.focus_editor(win, "画质")
+        screen.wait("return to prior codec", lambda: edges() < before + 20000, timeout=10)
+    print(f"PASS 4:4:4 negotiated, single-pixel edges {before} -> {after}, codec restored", flush=True)
 
 
 def check_display_menu(screen, win, remote_display):
@@ -446,6 +478,7 @@ def check_display_menu(screen, win, remote_display):
         return abs(int(re.search(rb"^X=(\d+)$", pos, re.M)[1]) - 480) <= 2
 
     screen.wait("1:1 zoom pointer location", move_exactly, timeout=8)
+    check_full_color(screen, win, remote_display)
     press("显示")
     press("适应窗口")
     run(["xdotool", "key", "--clearmodifiers", "F11"])
@@ -1407,7 +1440,9 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             edit_relay("bad:0")
             screen.click("保存 ID 与中继")
             screen.see("请填写有效的中继地址")
-            edit_relay(f'{directory}:{authority["relay"]}')
+            # First endpoint refuses the connection. Only the second one
+            # reaches the signed fixture, and the duplicate is ignored.
+            edit_relay(f'{directory}:1, {directory}:{authority["relay"]}, {directory}:1')
             screen.click("保存 ID 与中继")
             screen.see("已选择自建服务")
             run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
@@ -1493,7 +1528,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             screen.wait("password dialog closed", lambda: screen.find("在这台设备上记住密码", exact=True) is None, timeout=30)
             print("PASS password prompt and submission",flush=True)
 
-        def check_pointer(measure=None):
+        def check_pointer(measure=None, *, video_pressure=False):
             center = int(video.split("x")[0]) // 2 if video else 320
             # Only the fixture displays are visible in this network/mount namespace.
             # Verify two distinct mouse positions, even if the host initially happened
@@ -1511,7 +1546,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                      str(width // 2 + 100 * direction), str(height // 2 + 45)])
                 return direction * (remote_x() - center) > 20
 
-            if not measure:
+            if not measure and not video_pressure:
                 for direction in (-1, 1):
                     screen.wait("pointer input on receiver", lambda: move(direction), timeout=8)
                 return
@@ -1521,11 +1556,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             direction = -1 if remote_x() >= center else 1
             screen.wait("initial pointer movement", lambda: move(direction), timeout=8)
             input_ms, total_ms = [], []
-            for _ in range(4):
+            for _ in range(16 if video_pressure else 4):
                 direction = -direction
-                colors = screen.sample()[1]
-                color = FRAME_COLORS[1] if frame_hits(colors, FRAME_COLORS[0]) > 250 else FRAME_COLORS[0]
-                assert frame_hits(colors, color) < 250
+                if not video_pressure:
+                    colors = screen.sample()[1]
+                    color = FRAME_COLORS[1] if frame_hits(colors, FRAME_COLORS[0]) > 250 else FRAME_COLORS[0]
+                    assert frame_hits(colors, color) < 250
                 started = time.monotonic()
                 move(direction)
                 while direction * (remote_x() - center) <= 20:
@@ -1533,13 +1569,19 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                         raise RuntimeError("pointer not received")
                     time.sleep(0.005)
                 input_ms.append(round((time.monotonic() - started) * 1000))
+                if video_pressure:
+                    continue
                 run(["xsetroot", "-display", remote_display, "-solid", "#%02x%02x%02x" % color])
                 while frame_hits(screen.sample()[1], color) <= 250:
                     if time.monotonic() - started > 12:
                         raise RuntimeError("missing visual response to mouse input")
                     time.sleep(0.005)
                 total_ms.append(round((time.monotonic() - started) * 1000))
-            print(f"PASS {measure} input (ms) {input_ms}, pointer to visible response (ms) {total_ms}", flush=True)
+            if video_pressure:
+                print(f"MEASURE pointer input with queued video (ms) {input_ms}", flush=True)
+                assert max(input_ms) < 500, "video congestion blocked input"
+            else:
+                print(f"PASS {measure} input (ms) {input_ms}, pointer to visible response (ms) {total_ms}", flush=True)
 
         def verify_resumed_relay(before):
             # A solid-color keyframe can fit in fewer than 256 bytes. Prove
@@ -1849,6 +1891,30 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                         return display.call("fixture_qos")["fps"]
 
                     screen.wait("direct FPS above the relay cap", lambda: fps() > 30, timeout=10)
+                    # Hold back only the fixture host's video direction. Check
+                    # the X11 pointer directly, independently of the rendered pixels.
+                    from video_bench import animation
+                    host_tc = ["ip", "netns", "exec", "gw-host", "tc"]
+                    run([*host_tc, "qdisc", "add", "dev", "wan0", "root", "netem", "delay", "35ms",
+                         "rate", "2mbit", "limit", "256"])
+                    try:
+                        with animation(640, 480, display=remote_display, hz=90):
+                            time.sleep(0.5)
+                            check_pointer(video_pressure=True)
+                            stats = json.loads(run([*host_tc, "-s", "-j", "qdisc", "show", "dev", "wan0"]))
+                            assert any(q.get("backlog", 0) > 0 for q in stats), "empty video queue"
+                        # Deleting netem with queued packets would introduce a
+                        # separate loss burst immediately before the RTT test.
+                        run([*host_tc, "qdisc", "change", "dev", "wan0", "root", "netem",
+                             "delay", "1ms", "rate", "1gbit", "limit", "256"])
+                        run(["xsetroot", "-display", remote_display, "-solid", "#29b53d"])
+                        screen.wait("video drained", lambda: frame_hits(screen.sample()[1], (41, 181, 61)) > 250,
+                                    timeout=8)
+                    finally:
+                        run([*host_tc, "qdisc", "del", "dev", "wan0", "root"])
+                    check_pointer("after congestion")
+                    assert screen.find("直连", exact=True)
+                    print("PASS input arrived during video backpressure", flush=True)
                     # Keep UDP working but slower than the 100 ms test relay.
                     def delay_path(enabled):
                         for device in ("client", "host"):
@@ -1906,29 +1972,45 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                     check_file_clipboard(screen, win, remote_display, root)
                     assert screen.find("直连", exact=True)
                     idle = standby_bytes()
-                    for index, side in enumerate(("client", "host")):
+                    from video_bench import animation
+                    for side in ("client", "host", "both", "motion"):
                         # Drop one direction, including the next input or feedback packet.
                         def outage():
                             nonlocal started
                             assert frame_hits(screen.sample()[1], (65, 90, 226)) < 250
-                            other = "client" if side == "host" else "host"
-                            run(["ip", "netns", "exec", "gw-" + side, "nft", "add", "rule",
-                                 "ip", "fixture", "direct", "ip", "daddr", nat_lab.GATEWAYS[other], "drop"])
+                            for blocked in (("client", "host") if side in ("both", "motion") else (side,)):
+                                other = "client" if blocked == "host" else "host"
+                                run(["ip", "netns", "exec", "gw-" + blocked, "nft", "add", "rule",
+                                     "ip", "fixture", "direct", "ip", "daddr", nat_lab.GATEWAYS[other], "drop"])
                             started = time.monotonic()
 
                         def repaint():
                             nonlocal elapsed
+                            if side != "host":
+                                print(f"MEASURE first replayed key {(time.monotonic() - started) * 1000:.1f} ms", flush=True)
                             # While only the viewer's uplink is blocked, the
                             # old downlink could still deliver a fresh frame.
                             # Trigger this repaint after the remote GTK entry
                             # received the replayed Tab, before further editing.
                             run(["xsetroot", "-display", remote_display, "-solid", "#415ae2"])
                             screen.wait("fresh frame on restored relay",
-                                        lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 250, timeout=6)
+                                        lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 250,
+                                        timeout=6, interval=0.008)
                             elapsed = time.monotonic() - started
 
                         elapsed = None
-                        if index == 0:
+                        if side == "motion":
+                            # Drop both directions during active video without any
+                            # input. Only frames captured after the cut have the marker.
+                            with animation(640, 480, display=remote_display, hz=60) as mark:
+                                time.sleep(0.8)
+                                outage()
+                                mark()
+                                screen.wait("moving video on restored relay",
+                                            lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 280,
+                                            timeout=6, interval=0.008)
+                                elapsed = time.monotonic() - started
+                        elif side != "host":
                             check_keyboard(screen, win, remote_display, cut=outage, after_tab=repaint)
                         else:
                             outage()
@@ -1938,6 +2020,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                         assert windows() == [win] and not screen.find("输入访问密码")
                         verify_resumed_relay(idle)
                         nat_lab.allow_peer_traffic()
+                        run(["xsetroot", "-display", remote_display, "-solid", "#29b53d"])
                         screen.wait("same desktop returns to direct", switched, timeout=32)
                         idle = standby_bytes()
                         check_pointer("recovered")

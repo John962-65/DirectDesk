@@ -70,7 +70,9 @@ def quality_controls(screen, host, remote, resolution, window, check_standby, ta
                     match = re.search(r"排队 ([\d.]+)\s+解码 ([\d.]+)\s+等待绘制 ([\d.]+)", timing.name or "")
                     if match:
                         costs.append(tuple(map(float, match.groups())))
-            path = "NV12" if screen.find("NV12") else "RGBA"
+            path = next((name.replace(" ", "-") for name in
+                         ("GPU NV12", "GPU D3D11", "GPU IOSurface", "NV12")
+                         if screen.find(name)), "RGBA")
             print("QUALITY", key, path, "decoder", decoded, "paint", painted,
                   "encoder", host.call("fixture_encoder"), flush=True)
             if costs:

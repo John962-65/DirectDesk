@@ -20,13 +20,13 @@ from urllib.parse import urlsplit
 HERE = Path(__file__).resolve()
 
 
-def wait(label, fn, timeout=45, on_timeout=None):
+def wait(label, fn, timeout=45, on_timeout=None, interval=0.2):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         result = fn()
         if result:
             return result
-        time.sleep(0.2)
+        time.sleep(interval)
     if on_timeout is not None:
         try:
             details = on_timeout()

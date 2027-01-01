@@ -6,6 +6,7 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use hbb_common::{
     anyhow::{bail, ensure, Context},
+    futures::{stream::FuturesUnordered, StreamExt},
     log,
     tokio::{
         self,
@@ -17,7 +18,15 @@ use hbb_common::{
 };
 use std::{collections::VecDeque, time::Duration};
 
-const PULSE: Duration = Duration::from_millis(100);
+// Leave time for the two authenticated replay barriers and the first
+// keyframe on a backup path with a 100 ms round trip.
+const PULSE: Duration = Duration::from_millis(30);
+// A legacy peer echoes this standby challenge unchanged.
+const HEALTH: u64 = 1 << 63;
+const RECEIVING: u64 = 1 << 62;
+const QUICK_GAP: Duration = Duration::from_millis(105);
+const VIDEO_WINDOW: Duration = Duration::from_millis(175);
+const MOTION_SAMPLES: usize = 4;
 const STALL: Duration = Duration::from_millis(900);
 // Allow a one-second burst plus a low-RTT SCTP retry and a missed pulse.
 // Use a deadline independent of the pulse to bound hard-outage recovery.
@@ -36,6 +45,137 @@ const PROBE: u8 = 4;
 const REPLY: u8 = 5;
 const READY: &[u8] = b"DD standby 1";
 
+struct Liveness {
+    received: Instant,
+    challenge: u64,
+    pending: bool,
+    asymmetric: bool,
+    interactive: bool,
+    motion_bytes: usize,
+    recent_video: VecDeque<Instant>,
+    unconfirmed: Option<(u64, Instant)>,
+    established: bool,
+}
+
+impl Liveness {
+    fn new(now: Instant) -> Self {
+        Self {
+            received: now,
+            challenge: HEALTH,
+            pending: false,
+            asymmetric: false,
+            interactive: false,
+            motion_bytes: 0,
+            recent_video: VecDeque::with_capacity(MOTION_SAMPLES),
+            unconfirmed: None,
+            established: false,
+        }
+    }
+
+    fn progress(&mut self, now: Instant) {
+        self.received = now;
+        self.pending = false;
+        self.asymmetric = false;
+        self.interactive = false;
+        self.motion_bytes = 0;
+        self.established = true;
+    }
+
+    // Track both viewing and sending. If the last ACK was lost, the
+    // producer can stop before any more frames reach the send queue.
+    fn observe_video(&mut self, data: &[u8], now: Instant) {
+        if data.len() < 384 || data.first() != Some(&0x32) {
+            return;
+        }
+        if self.recent_video.len() == MOTION_SAMPLES {
+            self.recent_video.pop_front();
+        }
+        self.recent_video.push_back(now);
+    }
+
+    fn moving(&self) -> bool {
+        self.recent_video.len() == MOTION_SAMPLES
+            && self
+                .received
+                .saturating_duration_since(self.recent_video[0])
+                <= VIDEO_WINDOW
+            && self
+                .received
+                .saturating_duration_since(self.recent_video[MOTION_SAMPLES - 1])
+                <= 2 * PULSE
+    }
+
+    fn sent(&mut self, data: &[u8], sequence: u64, now: Instant) {
+        self.observe_video(data, now);
+        // Mouse (10), key (15), touch (26). The encoder keeps refreshing
+        // an idle screen even when both directions are temporarily silent.
+        let input = matches!(
+            data,
+            [0x52 | 0x7a, ..] | [0xd2, 0x01, ..] | [0xda, 0x02, ..]
+        );
+        // A changing desktop also needs fast recovery during a complete
+        // outage. Count new media only after two missed heartbeats, keeping
+        // the longer grace period for idle links with a frame in flight.
+        if data.first() == Some(&0x32) && self.age(now) >= 2 * PULSE {
+            // The encoder can send ten tiny repeats on an idle desktop.
+            // Budget their bytes separately from a real burst of motion.
+            self.motion_bytes = self.motion_bytes.saturating_add(data.len());
+        }
+        self.interactive |= input || self.motion_bytes >= 8 * 1024;
+        if input || data.first() == Some(&0x32) {
+            self.unconfirmed.get_or_insert((sequence, now));
+        }
+    }
+
+    fn acknowledge(&mut self, through: u64) {
+        if self.unconfirmed.is_some_and(|(seq, _)| seq <= through) {
+            self.unconfirmed = None;
+        }
+    }
+
+    fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.received)
+    }
+
+    fn probe(&mut self, now: Instant) -> Option<u64> {
+        if !self.established || self.pending || self.age(now) < 2 * PULSE {
+            return None;
+        }
+        self.pending = true;
+        self.challenge += 1;
+        Some(self.challenge)
+    }
+
+    // A peer signaling silence over the authenticated standby while its
+    // direct records still arrive without acknowledging our input or frame
+    // has a one-way outage. Start the normal replay barrier in the reply's
+    // place. No reliable data is replayed until the final counts cross.
+    fn answer(&self, seq: u64, now: Instant) -> Option<u64> {
+        if seq & HEALTH == 0 || !self.established || self.age(now) >= 2 * PULSE {
+            return Some(seq);
+        }
+        if self
+            .unconfirmed
+            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= PULSE)
+        {
+            return None;
+        }
+        Some(seq | RECEIVING)
+    }
+
+    fn reply(&mut self, seq: u64) {
+        if self.pending && seq == (self.challenge | RECEIVING) {
+            self.asymmetric = true;
+        }
+    }
+
+    fn stalled(&self, now: Instant) -> bool {
+        self.established
+            && ((self.age(now) >= QUICK_GAP && (self.asymmetric || self.interactive))
+                || (self.age(now) >= 3 * PULSE && self.moving()))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Standby {
     worker: Option<JoinHandle<ResultType<Stream>>>,
@@ -51,6 +191,10 @@ impl Drop for Standby {
 }
 
 impl Standby {
+    pub fn active(&self) -> bool {
+        self.worker.is_some()
+    }
+
     pub fn sample(&self, delay_ms: u32) {
         if let Some(tx) = &self.samples {
             // A stale measurement loses its value when the worker is busy.
@@ -143,8 +287,8 @@ struct Journal {
 
 // The protobuf Message oneof uses length-delimited fields 6 and 11 for
 // video and audio. Keep input, clipboard, file and session state ordered.
-fn media(data: &[u8]) -> bool {
-    matches!(data.first(), Some(0x32 | 0x5a))
+fn ephemeral(data: &[u8]) -> bool {
+    matches!(data, [0x32 | 0x5a, ..] | [0xda, 0x02, ..])
 }
 
 fn clipboard(data: &[u8]) -> bool {
@@ -168,7 +312,9 @@ impl Journal {
     }
 
     fn record(&mut self, data: Bytes, protected: bool) -> Option<Bytes> {
-        let retain = protected && !media(&data);
+        // Controller reports are complete snapshots. Never replay a stale
+        // stick position or button press after a transport switch.
+        let retain = protected && !ephemeral(&data);
         if retain {
             let available = if clipboard(&data) {
                 MAX_CLIPBOARD_REPLAY - self.clipboard_bytes
@@ -339,9 +485,11 @@ async fn run(
 ) -> ResultType<Stream> {
     let host = started.is_none();
     let (mut backup, first) = start_paths(&mut relay, &incoming, host, direct.next()).await;
+    let mut health = Liveness::new(Instant::now());
     let mut quality = Quality::default();
     let mut journal = Journal::default();
     if let Some(data) = first {
+        health.progress(Instant::now());
         if let Some(message) = journal.receive(data)? {
             timeout(RESUME_LIMIT, incoming.send(message)).await??;
         }
@@ -355,10 +503,20 @@ async fn run(
     let mut oversized = None;
     let mut peer_return = None;
     direct.set_send_timeout(SILENCE.as_millis() as u64);
+    // Exactly one SCTP write owns the send gate. Poll reads even when
+    // that write is blocked. Abandon it only when retiring this stream.
+    let mut writes = FuturesUnordered::new();
     let mut last_write = None;
     let cause = loop {
         let send = tokio::select! {
             _ = incoming.closed() => bail!("desktop closed"),
+            Some(result) = writes.next(), if !writes.is_empty() => {
+                if ResultType::<()>::is_err(&result) {
+                    break "write_failed";
+                }
+                last_write = Some(Instant::now());
+                continue;
+            }
             result = control(&mut relay), if backup => {
                 match result {
                     Ok((RETURN, ack)) => {
@@ -366,9 +524,16 @@ async fn run(
                         break "peer_requested";
                     }
                     Ok((PROBE, seq)) => {
-                        backup = send_control(&mut relay, REPLY, seq).await;
+                        let Some(answer) = health.answer(seq, Instant::now()) else {
+                            break "peer_missing_records";
+                        };
+                        backup = send_control(&mut relay, REPLY, answer).await;
                     }
                     Ok((REPLY, seq)) => {
+                        health.reply(seq);
+                        if health.stalled(Instant::now()) {
+                            break "interactive_stall";
+                        }
                         if quality.reply(seq, Instant::now()) {
                             break "faster_relay";
                         }
@@ -398,8 +563,11 @@ async fn run(
                     None => break "closed",
                 };
                 if let Some(message) = journal.receive(data)? {
+                    health.observe_video(&message, Instant::now());
                     timeout(RESUME_LIMIT, incoming.send(message)).await??;
                 }
+                health.acknowledge(journal.acknowledged);
+                health.progress(Instant::now());
                 if let Some(started) = started.take() {
                     let _ = started.send(());
                 }
@@ -407,12 +575,13 @@ async fn run(
                 deadline = Instant::now() + SILENCE;
                 continue;
             }
-            msg = outgoing.recv() => {
+            msg = outgoing.recv(), if writes.is_empty() => {
                 let data = msg.context("desktop closed")?;
                 let Some(frame) = journal.record(data.clone(), backup) else {
                     oversized = Some(data);
                     break "journal_full";
                 };
+                health.sent(&data, journal.sent, Instant::now());
                 frame
             }
             _ = tokio::time::sleep_until(deadline), if backup => {
@@ -429,8 +598,24 @@ async fn run(
             _ = tick.tick() => {
                 let current = direct.rx_progress();
                 if current != progress {
+                    health.progress(Instant::now());
                     progress = current;
                     deadline = Instant::now() + SILENCE;
+                }
+                if backup && health.stalled(Instant::now()) {
+                    break "interactive_stall";
+                }
+                if backup {
+                    if let Some(seq) = health.probe(Instant::now()) {
+                        backup = send_control(&mut relay, PROBE, seq).await;
+                        if !backup {
+                            journal.clear_pending();
+                        }
+                        last_keep = Instant::now();
+                    }
+                }
+                if !writes.is_empty() {
+                    continue;
                 }
                 if backup && last_keep.elapsed() >= Duration::from_secs(12) {
                     if !send_control(&mut relay, PROBE, 0).await {
@@ -447,17 +632,24 @@ async fn run(
         };
         // TCP send_bytes writes pre-encrypted frames. send_raw applies
         // the freshly negotiated session keys and sequence counters.
-        let result = match &mut direct {
-            Stream::WebRTC(rtc) => rtc.send_bytes(send).await,
-            _ => direct.send_raw(send.to_vec()).await,
-        };
-        if result.is_err() {
+        if let Stream::WebRTC(rtc) = &direct {
+            let mut writer = rtc.clone();
+            writes.push(async move { writer.send_bytes(send).await });
+            continue;
+        }
+        if direct.send_raw(send.to_vec()).await.is_err() {
             break "write_failed";
         }
         last_write = Some(Instant::now());
     };
+    drop(writes);
+    drop(direct);
     log::info!("DirectDesk direct path ended cause={cause} standby={backup}");
     ensure!(backup, "both desktop paths unavailable");
+    // Every direct delivery has been queued. Let the session drain them
+    // and start a fresh capture while both barriers are still in flight.
+    // The real relay stays here until both sides confirm their counters.
+    drop(incoming);
     timeout(RESUME_LIMIT, async {
         relay
             .send_raw(envelope(RETURN, journal.delivered, &[]).to_vec())
@@ -467,10 +659,6 @@ async fn run(
             None => read_barrier(&mut relay).await?,
         };
         journal.acknowledge(ack)?;
-        // Signal EOF only after all direct records were queued. The session
-        // loop detaches the sender after draining them, so no input can slip
-        // between the replay and the restored native stream.
-        drop(incoming);
         for (_, record) in journal.pending {
             relay.send_raw(record.to_vec()).await?;
         }
@@ -478,7 +666,7 @@ async fn run(
             relay.send_raw(record.to_vec()).await?;
         }
         while let Some(data) = outgoing.recv().await {
-            if !media(&data) {
+            if !ephemeral(&data) {
                 relay.send_raw(data.to_vec()).await?;
             }
         }
@@ -490,6 +678,96 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_barrier_requires_stalled_input_or_a_fresh_asymmetric_reply() {
+        let now = Instant::now();
+        let mut rx = Liveness::new(now);
+        let gap = now + QUICK_GAP;
+        assert_eq!(rx.probe(gap), None);
+        rx.progress(now);
+        assert_eq!(rx.probe(now + PULSE), None);
+        let seq = rx.probe(gap).unwrap();
+        assert_eq!(rx.probe(gap), None);
+        rx.reply(seq);
+        rx.sent(&[0x32], 1, now);
+        assert!(!rx.stalled(now + Duration::from_secs(1)));
+        rx.progress(gap);
+        let next = rx.probe(gap + QUICK_GAP).unwrap();
+        rx.reply(seq | RECEIVING);
+        assert!(!rx.stalled(gap + QUICK_GAP));
+        let mut peer = Liveness::new(now);
+        peer.progress(gap + QUICK_GAP);
+        rx.reply(peer.answer(next, gap + QUICK_GAP).unwrap());
+        assert!(rx.stalled(gap + QUICK_GAP));
+        for event in [&[0x52][..], &[0x7a], &[0xd2, 1]] {
+            rx.progress(now);
+            rx.sent(event, 2, now);
+            assert!(!rx.stalled(gap - Duration::from_millis(1)));
+            assert!(rx.stalled(gap));
+            rx.progress(gap);
+            assert!(!rx.stalled(gap + QUICK_GAP));
+        }
+    }
+
+    #[test]
+    fn duplex_outage_only_accelerates_after_a_new_frame_or_input() {
+        let now = Instant::now();
+        let mut path = Liveness::new(now);
+        path.progress(now);
+        path.sent(&[0x32], 1, now + PULSE);
+        path.sent(&[0x5a], 2, now + QUICK_GAP);
+        assert!(!path.stalled(now + QUICK_GAP));
+        for sequence in 3..=12 {
+            path.sent(&[0x32; 128], sequence, now + QUICK_GAP);
+        }
+        assert!(!path.stalled(now + QUICK_GAP));
+        path.sent(&[0x32; 8192], 13, now + QUICK_GAP);
+        assert!(path.stalled(now + QUICK_GAP));
+        path.progress(now + QUICK_GAP);
+        assert!(!path.stalled(now + 2 * QUICK_GAP));
+    }
+
+    #[test]
+    fn continuous_motion_survives_a_blocked_producer_but_not_an_idle_gap() {
+        let now = Instant::now();
+        let mut path = Liveness::new(now);
+        let frame = [0x32; 512];
+        for i in 0..4 {
+            let at = now + i * PULSE;
+            path.progress(at);
+            path.observe_video(&frame, at);
+        }
+        let last = now + 3 * PULSE;
+        assert!(!path.stalled(last + 2 * PULSE));
+        assert!(path.stalled(last + QUICK_GAP));
+        path.progress(last + 3 * PULSE);
+        assert!(!path.stalled(last + 3 * PULSE + QUICK_GAP));
+        for i in 1..=10 {
+            path.progress(last + i * PULSE);
+            path.observe_video(&[0x32; 150], last + i * PULSE);
+        }
+        assert!(!path.stalled(last + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn one_way_barrier_needs_fresh_inbound_and_unacknowledged_output() {
+        let now = Instant::now();
+        let mut path = Liveness::new(now);
+        path.progress(now);
+        let later = now + 3 * PULSE;
+        for data in [&[0x7a][..], &[0x32]] {
+            path.sent(data, 5, now);
+            assert_eq!(path.answer(HEALTH, later), Some(HEALTH));
+            path.progress(later);
+            path.acknowledge(4);
+            assert_eq!(path.answer(7, later), Some(7));
+            assert_eq!(path.answer(HEALTH, later), None);
+            path.acknowledge(5);
+            assert_eq!(path.answer(HEALTH, later), Some(HEALTH | RECEIVING));
+            path.progress(now);
+        }
+    }
 
     async fn tcp_pair() -> (Stream, Stream) {
         use tokio::net::{TcpListener, TcpStream};
@@ -576,6 +854,16 @@ mod tests {
             assert!(!quality.reply(stale, fast));
             assert_eq!(quality.reply(current, fast), index == 3);
         }
+    }
+
+    #[test]
+    fn old_controller_state_is_not_replayed_after_a_handoff() {
+        let mut journal = Journal::default();
+        assert!(journal
+            .record(Bytes::from_static(&[0xda, 0x02, 0x0d]), true)
+            .is_some());
+        assert!(journal.pending.is_empty());
+        assert_eq!(journal.sent, 1);
     }
 
     #[test]

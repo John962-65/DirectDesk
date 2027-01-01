@@ -134,8 +134,8 @@ pub fn run() -> Result<()> {
 }
 
 // With swap interval zero on Linux NVIDIA, a completed swap can leave the
-// previous desktop image visible until a later repaint. Finish only active
-// video passes on this path, for both the NV12 and RGBA renderers.
+// previous desktop image visible until a later repaint. Complete static
+// images here. GPU motion already synchronizes on each CUDA remap.
 fn video_completion(
     cc: &eframe::CreationContext<'_>,
     vsync: bool,
@@ -178,8 +178,9 @@ impl App {
     fn new(
         cc: &eframe::CreationContext<'_>,
         global: Receiver<Value>,
-        settings: Settings,
+        mut settings: Settings,
     ) -> Result<Self> {
+        settings.resolve_display(cc);
         Ok(Self {
             page: Page::Home,
             backend: Backend::start(&cc.egui_ctx)?,
@@ -635,14 +636,21 @@ impl eframe::App for App {
             self.dashboard(ctx);
         }
         if let (Some(_), Some(callback)) = (video, &self.video_completion) {
-            ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("video-completion"),
-            ))
-            .add(egui::PaintCallback {
-                rect: ctx.content_rect(),
-                callback: callback.clone(),
-            });
+            if let Some(delay) = self
+                .active
+                .and_then(|i| self.sessions[i].pending_gpu_frame())
+            {
+                ctx.request_repaint_after(delay);
+            } else {
+                ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("video-completion"),
+                ))
+                .add(egui::PaintCallback {
+                    rect: ctx.content_rect(),
+                    callback: callback.clone(),
+                });
+            }
         }
         if let Some((id, kind)) = open {
             self.open(ctx, id, kind, false);

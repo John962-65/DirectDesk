@@ -2,7 +2,10 @@
 use crate::client::{MediaData, MediaSender};
 pub use crate::directlink::directory::Directory;
 pub use crate::directlink::file_clipboard::{ClipboardState, FileClipboard};
+pub use crate::directlink::gamepad;
 use crate::flutter_ffi::EventToUI;
+#[cfg(feature = "hwcodec")]
+pub use scrap::hwcodec::gpu_surface;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -48,6 +51,8 @@ pub struct Decoded<'a> {
     pub(crate) display: usize,
     pub(crate) rgb: &'a mut scrap::ImageRgb,
     pub(crate) nv12: Option<&'a mut Vec<u8>>,
+    #[cfg(feature = "hwcodec")]
+    pub(crate) surface: Option<gpu_surface::Surface>,
     pub(crate) received: Instant,
     pub(crate) started: Instant,
 }
@@ -59,12 +64,23 @@ pub struct Frame {
     pub height: usize,
     pub pixels: Vec<u8>,
     pub nv12: bool,
+    #[cfg(feature = "hwcodec")]
+    pub surface: Option<gpu_surface::Surface>,
     pub queued: Duration,
     pub decode: Duration,
     pub decoded_at: Option<Instant>,
 }
 
 impl Frame {
+    #[cfg(feature = "hwcodec")]
+    pub fn ensure_cpu_pixels(&mut self) -> bool {
+        let Some(surface) = self.surface.take() else {
+            return !self.pixels.is_empty();
+        };
+        gpu_surface::enable_interop(false);
+        surface.download(&mut self.pixels)
+    }
+
     pub fn convert_to_rgba(&self, output: &mut Vec<u8>) -> bool {
         self.nv12 && scrap::nv12::to_rgba(&self.pixels, self.width, self.height, output)
     }
@@ -97,6 +113,8 @@ impl VideoOutput {
             display,
             rgb,
             nv12,
+            #[cfg(feature = "hwcodec")]
+            surface,
             received,
             started,
         } = frame;
@@ -105,7 +123,11 @@ impl VideoOutput {
             return;
         };
         let planes = nv12.filter(|packed| !packed.is_empty());
-        let packed = planes.is_some();
+        #[cfg(feature = "hwcodec")]
+        let resident = surface.is_some();
+        #[cfg(not(feature = "hwcodec"))]
+        let resident = false;
+        let packed = resident || planes.is_some();
         let expected = if packed {
             if width % 2 != 0 || height % 2 != 0 {
                 return;
@@ -115,7 +137,7 @@ impl VideoOutput {
             area.checked_mul(4)
         };
         let pixels = planes.unwrap_or(&mut rgb.raw);
-        if pixels.is_empty() || expected != Some(pixels.len()) {
+        if !resident && (pixels.is_empty() || expected != Some(pixels.len())) {
             return;
         }
         let decoded = Instant::now();
@@ -127,7 +149,15 @@ impl VideoOutput {
         slot.frame.queued = started.saturating_duration_since(received);
         slot.frame.decode = decoded.saturating_duration_since(started);
         slot.frame.decoded_at = Some(decoded);
-        std::mem::swap(&mut slot.frame.pixels, pixels);
+        #[cfg(feature = "hwcodec")]
+        {
+            slot.frame.surface = surface;
+        }
+        if resident {
+            slot.frame.pixels.clear();
+        } else {
+            std::mem::swap(&mut slot.frame.pixels, pixels);
+        }
         let notify = !std::mem::replace(&mut slot.ready, true);
         drop(slot);
         if notify {
@@ -279,6 +309,20 @@ pub fn fps_preference(choice: &str, legacy: &str) -> Option<i32> {
     value.parse().ok().filter(|fps| (5..=120).contains(fps))
 }
 
+static FAST_DISPLAY: AtomicBool = AtomicBool::new(false);
+
+pub fn configure_display(accelerated: bool, immediate: bool) {
+    FAST_DISPLAY.store(accelerated && immediate, Ordering::Relaxed);
+}
+
+fn display_rate(fast: bool, pixels: i64) -> i32 {
+    if fast && (1..=2560 * 1440).contains(&pixels) {
+        120
+    } else {
+        60
+    }
+}
+
 fn target_fps(preference: Option<i32>, quality: &str, direct: bool, public: bool) -> i32 {
     let automatic = if direct && matches!(quality, "" | "low" | "balanced" | "best") {
         60
@@ -299,12 +343,23 @@ impl crate::client::LoginConfigHandler {
     pub(crate) fn native_fps(&self, quality: &str) -> i32 {
         let choice = self.get_option("directdesk-fps");
         let legacy = self.get_option("custom-fps");
-        let fps = target_fps(
-            fps_preference(&choice, &legacy),
+        let explicit = fps_preference(&choice, &legacy);
+        let mut fps = target_fps(
+            explicit,
             quality,
             self.direct == Some(true),
             crate::using_public_server(),
         );
+        if fps == 60 && explicit.is_none() {
+            if let Some(display) = self
+                .peer_info
+                .as_ref()
+                .and_then(|info| info.displays.get(info.current_display as usize))
+            {
+                let pixels = i64::from(display.width) * i64::from(display.height);
+                fps = display_rate(FAST_DISPLAY.load(Ordering::Relaxed), pixels);
+            }
+        }
         *self.custom_fps.lock().unwrap() = Some(fps as usize);
         fps
     }
@@ -372,6 +427,13 @@ impl DecoderThreads {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn virtual_seat_available() -> bool {
+    use std::{io::ErrorKind, os::unix::net::UnixStream};
+    let path = hbb_common::config::Config::ipc_path("");
+    matches!(UnixStream::connect(path), Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused))
+}
+
 pub fn shutdown() {
     DECODERS.shutdown();
     crate::directlink::worker_shutdown();
@@ -436,6 +498,16 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_display_keeps_large_or_software_views_within_budget() {
+        for pixels in [1920 * 1080, 2560 * 1440, 1440 * 2560] {
+            assert_eq!(display_rate(true, pixels), 120);
+            assert_eq!(display_rate(false, pixels), 60);
+        }
+        assert_eq!(display_rate(true, 3840 * 2160), 60);
+        assert_eq!(display_rate(true, 0), 60);
+    }
+
+    #[test]
     fn automatic_fps_follows_transport_and_quality() {
         for quality in ["", "low", "balanced", "best"] {
             assert_eq!(target_fps(None, quality, false, false), 30);
@@ -474,6 +546,8 @@ mod tests {
             display: 0,
             rgb: &mut rgb,
             nv12: Some(&mut packed),
+            #[cfg(feature = "hwcodec")]
+            surface: None,
             received: now,
             started: now,
         });
@@ -488,6 +562,8 @@ mod tests {
             display: 0,
             rgb: &mut rgb,
             nv12: Some(&mut packed),
+            #[cfg(feature = "hwcodec")]
+            surface: None,
             received: now,
             started: now,
         });
@@ -513,6 +589,8 @@ mod tests {
                 display,
                 rgb: &mut rgb,
                 nv12: None,
+                #[cfg(feature = "hwcodec")]
+                surface: None,
                 received: started - Duration::from_millis(3),
                 started,
             });

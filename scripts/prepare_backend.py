@@ -48,9 +48,14 @@ def prepare_codec():
     patch = ROOT / "patches/hwcodec-0.8.0-low-latency.patch"
     git(codec, "restore", "--source=HEAD", "--", "build.rs", "src/ffmpeg_ram/decode.rs",
         "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp", "cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp")
-    for header in ("vaapi_desktop.h", "cuda_readback.h"):
+    surfaces = codec / "src/ffmpeg_ram/decode"
+    surfaces.mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "src/gpu_surface.rs", surfaces / "gpu_surface.rs")
+    for header in ("vaapi_desktop.h", "cuda_readback.h", "desktop_surface.h",
+                   "d3d11_surface.h", "iosurface_desktop.h"):
         shutil.copyfile(ROOT / "src" / header, codec / "cpp/ffmpeg_ram" / header)
     git(codec, "apply", "--whitespace=nowarn", str(patch))
+    git(codec, "apply", "--whitespace=nowarn", str(ROOT / "patches/hwcodec-0.8.0-surfaces.patch"))
 
 
 def prepare_webrtc():
@@ -147,8 +152,11 @@ def main():
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-id-directory.patch"))
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-desktop.patch"))
     # Restore only the tracked files this overlay replaces. Generated FRB and build caches survive.
+    git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-interactive.patch"))
     desktop_patches = [ROOT / f"patches/rustdesk-1.5.4-{name}.patch"
-                       for name in ("directlink", "cross-screen", "lan-screen", "native", "recovery", "motion", "latency", "workspace")]
+                       for name in ("directlink", "cross-screen", "lan-screen", "native", "recovery", "motion", "latency", "workspace", "interactive", "gamepad")]
+    if args.mobile:
+        desktop_patches.append(ROOT / "patches/rustdesk-1.5.4-mobile.patch")
     paths = sorted({line.split(" b/", 1)[1] for patch in desktop_patches
                     for line in patch.read_text(encoding="utf-8").splitlines()
                     if line.startswith("diff --git ")})
@@ -185,6 +193,8 @@ socket2 = "0.6"
 """)
     manifest = manifest.replace('uuid = { version = "1.3"', 'uuid = { version = "=1.29.3"')
     manifest = manifest.replace('ctrlc = "3.2"', 'ctrlc = { version = "3.2", features = ["termination"] }')
+    windows = '[target.\'cfg(target_os = "windows")\'.dependencies]'
+    manifest = manifest.replace(windows, windows + '\nvigem-client = "=0.1.4"')
     linux = '[target.\'cfg(target_os = "linux")\'.dependencies]'
     manifest = manifest.replace(linux, linux + """
 screen-x11 = { package = "x11rb", version = "0.13", features = ["xtest", "xfixes"] }

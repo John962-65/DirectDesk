@@ -7,7 +7,7 @@ import time
 
 
 @contextlib.contextmanager
-def animation(width, height, *, display=None, hz=90):
+def animation(width, height, *, display=None, hz=90, fine_lines=False):
     # The caller has already isolated both the X server and network.
     x11 = ctypes.CDLL("libX11.so.6")
     display_type = ctypes.c_void_p
@@ -29,27 +29,38 @@ def animation(width, height, *, display=None, hz=90):
     root = x11.XDefaultRootWindow(screen)
     brush = x11.XCreateGC(screen, root, 0, None)
     stop = threading.Event()
+    mark = threading.Event()
 
     def draw():
         # Static opposite corners make an off-by-one update visible after conversion.
         for x, y, color in ((0, 0, 0x00ff00), (width - 64, height - 64, 0xff00ff)):
             x11.XSetForeground(screen, brush, color)
             x11.XFillRectangle(screen, root, brush, x, y, 64, 64)
+        # Single-pixel, nearly isoluminant ink on alternating columns.
+        # 4:2:0 averages the chroma of each pair into the same color.
+        if fine_lines:
+            for x in range(width):
+                x11.XSetForeground(screen, brush, 0xf02050 if x % 2 else 0x208080)
+                x11.XFillRectangle(screen, root, brush, x, 0, 1, height // 2)
         tick = 0
         while not stop.is_set():
             tick += 1
             for band in range(10):
                 x11.XSetForeground(screen, brush, (tick * 0x20503 + band * 0x1f3941) & 0xffffff)
-                y = 64 + (height - 128) * band // 10
+                top = height // 2 if fine_lines else 64
+                y = top + (height - top - 64) * band // 10
                 x11.XFillRectangle(screen, root, brush, (tick * 11) % width, y,
-                                   width // 4, (height - 128) // 10)
+                                   width // 4, (height - top - 64) // 10)
+            if mark.is_set():
+                x11.XSetForeground(screen, brush, 0x415ae2)
+                x11.XFillRectangle(screen, root, brush, 0, 0, width, height // 2)
             x11.XFlush(screen)
             stop.wait(1 / hz)
 
     worker = threading.Thread(target=draw)
     worker.start()
     try:
-        yield
+        yield mark.set
     finally:
         stop.set()
         worker.join()

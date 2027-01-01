@@ -1,5 +1,6 @@
 mod cursor;
 pub(crate) mod files;
+mod gamepad;
 mod input;
 mod tools;
 mod video;
@@ -92,6 +93,7 @@ pub struct Session {
     view: view::View,
     current: usize,
     input: Input,
+    controller: gamepad::Controller,
     cursor: cursor::Cursor,
     input_enabled: bool,
     route: String,
@@ -186,6 +188,7 @@ impl Session {
             view: view::View::default(),
             current: 0,
             input: Input::default(),
+            controller: Default::default(),
             cursor: Default::default(),
             input_enabled: true,
             route: "协商线路中".into(),
@@ -237,7 +240,7 @@ impl Session {
                 if ty == "success" {
                     return;
                 }
-                self.input.release(self.id);
+                self.release_input();
                 self.state = match ty {
                     "insecure-connection-nocancel-hasclose" => State::Insecure,
                     "input-password"
@@ -261,10 +264,13 @@ impl Session {
                     }
                 };
             }
+            "sync_platform_additions" => self.view.platform(&event),
             "peer_info" | "sync_peer_info" => {
                 self.displays =
                     serde_json::from_value(event_data(&event, "displays")).unwrap_or_default();
                 if name == "peer_info" {
+                    self.controller.supported =
+                        event_data(&event, "platform_additions")["directdesk_gamepad"] == 1;
                     self.current = text(&event, "current_display").parse().unwrap_or(0);
                     self.cursor.embedded = event_data(&event, "displays")
                         .get(self.current)
@@ -455,11 +461,13 @@ impl Session {
             if self
                 .renderer
                 .as_mut()
-                .is_some_and(|gpu| gpu.upload(&self.frame))
+                .is_some_and(|gpu| gpu.upload(&mut self.frame))
             {
                 self.texture = None;
                 self.upload = None;
                 self.tools.playback.submit(&self.frame, true);
+                // The registered textures own the pixels after unmap.
+                self.frame.surface = None;
                 return;
             }
             self.disable_nv12 = true;
@@ -467,7 +475,8 @@ impl Session {
         self.renderer = None;
         let options = egui::TextureOptions::LINEAR;
         let rgba = if self.frame.nv12 {
-            if !self.frame.convert_to_rgba(&mut self.fallback) {
+            if !self.frame.ensure_cpu_pixels() || !self.frame.convert_to_rgba(&mut self.fallback) {
+                self.deactivate();
                 self.state = State::Failed("解码画面失败，请尝试重新连接".into());
                 return;
             }
@@ -493,6 +502,7 @@ impl Session {
     }
 
     pub fn release_input(&mut self) {
+        self.controller.release(self.id);
         self.input.release(self.id);
         self.tools.clipboard.enable(self.id, false);
     }
@@ -518,7 +528,12 @@ impl Session {
         self.alias = None;
         self.requested = Instant::now();
         self.input_enabled = true;
+        self.controller = Default::default();
         api::session_reconnect(self.id, false);
+    }
+
+    pub fn pending_gpu_frame(&self) -> Option<Duration> {
+        self.tools.playback.pending_gpu_frame(Instant::now())
     }
 
     pub fn video_id(&self) -> Option<Uuid> {
@@ -604,6 +619,8 @@ impl Session {
             }
             if self.kind == Kind::Desktop {
                 self.tools.clipboard_menu(ui, self.id, self.input_enabled);
+                self.controller
+                    .menu(ui, self.id, self.input_enabled && self.tools.secure);
                 if ui.button("传输文件").clicked() {
                     self.request_files = true;
                 }
@@ -660,6 +677,7 @@ impl Session {
         if fresh {
             let max = ui.input(|i| i.max_texture_side);
             if self.frame.width > max || self.frame.height > max {
+                self.deactivate();
                 self.state = State::Failed("屏幕超过显卡纹理上限，请降低远端分辨率".into());
                 return;
             }
@@ -721,6 +739,8 @@ impl Session {
                 && !self.tools.show_chat
                 && !self.edge_captured
                 && !egui::Popup::is_any_open(ui.ctx());
+            self.controller
+                .poll(ui.ctx(), self.id, control && self.tools.secure);
             if control {
                 self.input
                     .send(self.id, &response, display, &self.tools.clipboard);
@@ -995,6 +1015,7 @@ struct Metrics {
     saved_relay: bool,
     delay: String,
     codec: String,
+    chroma: String,
     speed: String,
     fps: String,
     decoder_limit: Option<u32>,
@@ -1053,6 +1074,7 @@ impl Metrics {
         for (key, to) in [
             ("delay", &mut self.delay),
             ("codec_format", &mut self.codec),
+            ("chroma", &mut self.chroma),
             ("speed", &mut self.speed),
         ] {
             if !text(e, key).is_empty() {

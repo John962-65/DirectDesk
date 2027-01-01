@@ -1,0 +1,94 @@
+diff --git a/libs/base/protos/message.proto b/libs/base/protos/message.proto
+--- a/libs/base/protos/message.proto
++++ b/libs/base/protos/message.proto
+@@ -1056,5 +1056,7 @@
+     bytes directdesk_guest_prepare = 41;
+     // Authenticated desktop file clipboard. Old clients ignore this extension.
+     bytes directdesk_files = 42;
+-  }
+-}
++    // Complete controller snapshot or an empty release, desktop sessions only.
++    bytes directdesk_gamepad = 43;
++  }
++}
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -940,6 +940,15 @@
+                 }
+             }
+             Data::Message(msg) => {
++                #[cfg(feature = "native")]
++                if matches!(msg.union.as_ref(), Some(message::Union::DirectdeskGamepad(_)))
++                    && !(self.first_frame && self.is_connected && peer.is_secured()
++                        && self.handler.is_default()
++                        && *self.handler.server_keyboard_enabled.read().unwrap()
++                        && !self.handler.get_toggle_option("view-only".into()))
++                {
++                    return true;
++                }
+                 let msg = self.trusted_device.outgoing(msg);
+                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
+                 // round's queue before the round has logged in; it is dropped here, on the round
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -778,11 +778,17 @@
+         let mut handoff = crate::directlink::route::handoff::Host::default();
+         #[cfg(feature = "native")]
+         let mut desktop_files = crate::directlink::file_clipboard::Bridge::default();
++        #[cfg(feature = "native")]
++        let mut gamepad = crate::directlink::gamepad::Receiver::default();
+         let mut manual_disconnect = false;
+         loop {
+             // Leave one queue slot available for control traffic. Do not park
+             // the connection's read loop on backpressure from the video sender.
+             let video_capacity = conn.stream.desktop_sender();
++            #[cfg(feature = "native")]
++            if !conn.peer_keyboard_enabled() {
++                gamepad.release();
++            }
+             tokio::select! {
+                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+ 
+@@ -799,6 +805,15 @@
+                     if let Some(msg) = desktop_files.tick(conn.desktop_files_allowed()) {
+                         if conn.stream.send(&msg).await.is_err() { break; }
+                     }
++                }
++                _ = async {
++                    #[cfg(feature = "native")]
++                    gamepad.expiry().await;
++                    #[cfg(not(feature = "native"))]
++                    std::future::pending::<()>().await;
++                } => {
++                    #[cfg(feature = "native")]
++                    gamepad.release();
+                 }
+                 _ = unauthorized_evicted(&conn.unauthorized_id) => {
+                     conn.on_close("Timeout", true).await;
+@@ -1124,6 +1139,12 @@
+                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
+                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                                     #[cfg(feature = "native")]
++                                    if let Some(message::Union::DirectdeskGamepad(data)) = &msg_in.union {
++                                        gamepad.receive(data, conn.authorized && conn.is_authed_remote_conn()
++                                            && conn.stream.is_secured() && conn.peer_keyboard_enabled());
++                                        continue;
++                                    }
++                                    #[cfg(feature = "native")]
+                                     if let Some(message::Union::DirectdeskFiles(data)) = &msg_in.union {
+                                         if conn.authorized && conn.is_authed_remote_conn() && conn.stream.is_secured() {
+                                             if let Some(msg) = desktop_files.receive(data, conn.desktop_files_allowed(), true) {
+@@ -2219,6 +2240,11 @@
+         #[cfg(target_os = "macos")]
+         if camera::is_camera_supported() {
+             platform_additions.insert("support_view_camera".into(), json!(true));
++        }
++
++        #[cfg(feature = "native")]
++        if crate::directlink::gamepad::available() {
++            platform_additions.insert("directdesk_gamepad".into(), json!(1));
+         }
+ 
+         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]

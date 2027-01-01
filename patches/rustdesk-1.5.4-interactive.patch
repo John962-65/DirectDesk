@@ -1,0 +1,511 @@
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -780,6 +780,9 @@
+         let mut desktop_files = crate::directlink::file_clipboard::Bridge::default();
+         let mut manual_disconnect = false;
+         loop {
++            // Leave one queue slot available for control traffic. Do not park
++            // the connection's read loop on backpressure from the video sender.
++            let video_capacity = conn.stream.desktop_sender();
+             tokio::select! {
+                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+ 
+@@ -1192,7 +1195,12 @@
+                         break;
+                     }
+                 }
+-                Some((instant, value)) = rx_video.recv() => {
++                Some((instant, value)) = async {
++                    if let Some(sender) = video_capacity {
++                        drop(sender.reserve_many(2).await.ok()?);
++                    }
++                    rx_video.recv().await
++                } => {
+                     if !conn.video_ack_required {
+                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+diff --git a/src/client.rs b/src/client.rs
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1053,7 +1053,7 @@
+                             relay_server = ph.relay_server;
+                             #[cfg(feature = "native")]
+                             {
+-                                relay_server = crate::directlink::directory::select_relay(&rendezvous_server, relay_server);
++                                relay_server = crate::directlink::directory::fastest_relay(&rendezvous_server, relay_server).await;
+                             }
+                             peer_addr = AddrMangle::decode(&ph.socket_addr);
+                             feedback = ph.feedback;
+@@ -1083,7 +1083,7 @@
+                         #[cfg(feature = "native")]
+                         let rr = {
+                             let mut rr = rr;
+-                            rr.relay_server = crate::directlink::directory::select_relay(&rendezvous_server, rr.relay_server);
++                            rr.relay_server = crate::directlink::directory::offered_relay(&rendezvous_server, rr.relay_server).await;
+                             rr
+                         };
+                         log::info!(
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -815,6 +815,8 @@
+         }
+         let peer_addr_v6 = hbb_common::AddrMangle::decode(&fla.socket_addr_v6);
+         let relay_server = self.get_relay_server(fla.relay_server.clone());
++        #[cfg(feature = "native")]
++        let relay_server = crate::directlink::directory::fastest_relay(&self.host, relay_server).await;
+         remember_reported_relay(&relay_server, Instant::now());
+         let relay = use_ws() || Config::is_proxy();
+         let mut socket_addr_v6 = Default::default();
+@@ -1164,6 +1166,8 @@
+             .await;
+         }
+         let relay_server = self.get_relay_server(ph.relay_server);
++        #[cfg(feature = "native")]
++        let relay_server = crate::directlink::directory::fastest_relay(&self.host, relay_server).await;
+         remember_reported_relay(&relay_server, Instant::now());
+         // for ensure, websocket go relay directly
+         // A symmetric NAT relays the legacy transports but deliberately not WebRTC: the answer
+@@ -1388,6 +1392,10 @@
+ 
+     fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {
+         crate::common::check_relay_uuid(&rr.uuid)?;
++        #[cfg(feature = "native")]
++        if crate::directlink::directory::permitted_relay(&self.host, &rr.relay_server) {
++            return Ok(());
++        }
+         if !is_reported_relay(&rr.relay_server, now)
+             && check_port(&rr.relay_server, config::RELAY_PORT)
+                 != check_port(self.get_relay_server(String::new()), config::RELAY_PORT)
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -1112,14 +1112,23 @@
+                 },
+                 res = conn.stream.next() => {
+                     #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+-                    if res.is_none() && handoff.recover(conn.stream).await {
+-                        last_recv_time = Instant::now();
+-                        conn.hash.directdesk_handoff = true;
+-                        conn.last_test_delay = None;
+-                        #[cfg(feature = "native")]
+-                        video_service::VIDEO_QOS.lock().unwrap().route_changed(id);
+-                        conn.refresh_video_display(None);
+-                        continue;
++                    if res.is_none() && handoff.begin_resume() {
++                        // Work on the keyframe during the round trip. The sender
++                        // remains detached until recover verifies the barrier.
++                        if let Some(server) = conn.server.upgrade() {
++                            server.read().unwrap().set_video_service_opt(
++                                None, video_service::OPTION_RESUME, super::service::SERVICE_OPTION_VALUE_TRUE,
++                            );
++                        }
++                        video_service::notify_video_frame_fetched_by_conn_id(id, None);
++                        if handoff.recover(conn.stream).await {
++                            last_recv_time = Instant::now();
++                            conn.hash.directdesk_handoff = true;
++                            conn.last_test_delay = None;
++                            #[cfg(feature = "native")]
++                            video_service::VIDEO_QOS.lock().unwrap().route_changed(id);
++                            continue;
++                        }
+                     }
+                     if let Some(res) = res {
+                         match res {
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -63,6 +63,7 @@
+ };
+ 
+ pub const OPTION_REFRESH: &'static str = "refresh";
++pub const OPTION_RESUME: &str = "resume_authenticated_stream";
+ 
+ mod static_refresh;
+ #[cfg(all(feature = "native", feature = "hwcodec", target_os = "linux"))]
+@@ -619,6 +620,13 @@
+ }
+ 
+ fn run(vs: VideoService) -> ResultType<()> {
++    // Only an authenticated route change can request an immediate restart.
++    // Preserve the generic service's backoff for actual capture errors.
++    while vs.sp.ok() && capture_until_resume(vs.clone())? {}
++    Ok(())
++}
++
++fn capture_until_resume(vs: VideoService) -> ResultType<bool> {
+     let mut _raii = Raii::new(vs.idx, vs.sp.name());
+     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
+     //
+@@ -736,6 +744,7 @@
+         .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
+     log::info!("initial quality: {quality:?}");
+ 
++    sp.set_option_bool(OPTION_RESUME, false);
+     if sp.is_option_true(OPTION_REFRESH) {
+         sp.set_option_bool(OPTION_REFRESH, false);
+     }
+@@ -801,11 +810,15 @@
+         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
+         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
+         // one that never does is still switched away from by max_fail_times in handle_one_frame.
+-        if sp.is_option_true(OPTION_REFRESH)
++        let resume = sp.is_option_true(OPTION_RESUME);
++        if (resume || sp.is_option_true(OPTION_REFRESH))
+             && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
+         {
+             if vs.source.is_monitor() {
+                 let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
++            }
++            if resume {
++                return Ok(true);
+             }
+             log::info!("switch to refresh");
+             bail!("SWITCH");
+@@ -1139,7 +1152,7 @@
+         }
+     }
+ 
+-    Ok(())
++    Ok(false)
+ }
+ 
+ struct Raii {
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -328,7 +328,10 @@
+     }
+ }
+ 
++pub use hwcodec::ffmpeg_ram::decode::gpu_surface;
++
+ pub struct HwRamDecoder {
++    pub(crate) surface: Option<gpu_surface::Surface>,
+     decoder: Decoder,
+     pub info: CodecInfo,
+ }
+@@ -381,7 +384,7 @@
+             thread_count: codec_thread_num(16) as _,
+         };
+         match Decoder::new(ctx) {
+-            Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
++            Ok(decoder) => Ok(HwRamDecoder { decoder, info, surface: None }),
+             Err(_) => {
+                 HwCodecConfig::clear(false, false);
+                 Err(anyhow!(format!("Failed to create decoder")))
+@@ -411,6 +414,8 @@
+             } else {
+                 None
+             };
++        let mut surface = None;
++        let native = packed.is_some();
+         let mut converted = false;
+         let mut on_frame = |width: i32, height: i32, y: &[u8], sy: i32, uv: &[u8], suv: i32| {
+             if width < 1
+@@ -499,14 +504,22 @@
+         };
+         let owned = self
+             .decoder
+-            .decode_with_nv12(data, Some(&mut on_frame))
++            .decode_with_nv12(data, Some(&mut on_frame), native.then_some(&mut surface))
+             .map_err(|e| anyhow!("decode failed: {e}"))?;
++        if let Some(frame) = surface {
++            [rgb.w, rgb.h] = frame.dimensions();
++            self.surface = Some(frame);
++            return Ok(true);
++        }
+         for frame in owned.iter() {
+             HwRamDecoderImage { frame }.to_fmt(rgb, i420)?;
+             if let Some(buffer) = packed.as_deref_mut() {
+                 buffer.clear();
+             }
+             converted = true;
++        }
++        if converted {
++            self.surface = None;
+         }
+         Ok(converted)
+     }
+diff --git a/libs/scrap/src/common/codec.rs b/libs/scrap/src/common/codec.rs
+--- a/libs/scrap/src/common/codec.rs
++++ b/libs/scrap/src/common/codec.rs
+@@ -658,6 +658,16 @@
+     }
+ 
+     // rgb [in/out] fmt and stride must be set in ImageRgb
++    #[cfg(feature = "hwcodec")]
++    pub fn take_surface(&mut self) -> Option<gpu_surface::Surface> {
++        let decoder = match self.format {
++            CodecFormat::H264 => self.h264_ram.as_mut(),
++            CodecFormat::H265 => self.h265_ram.as_mut(),
++            _ => None,
++        }?;
++        decoder.surface.take()
++    }
++
+     pub fn handle_video_frame(
+         &mut self,
+         frame: &video_frame::Union,
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -3136,6 +3136,8 @@
+                     handler.on_native_frame(crate::native::Decoded {
+                         display,
+                         rgb: &mut video.rgb,
++                        #[cfg(feature = "hwcodec")]
++                        surface: video.decoder.take_surface(),
+                         nv12: video.decoder.native_nv12.as_mut(),
+                         received: _received,
+                         started: _started,
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -4193,7 +4193,9 @@
+                     }
+                     #[cfg(windows)]
+                     Some(misc::Union::ToggleVirtualDisplay(t)) => {
+-                        if !self.view_camera {
++                        if !self.view_camera && self.peer_keyboard_enabled()
++                            && !privacy_mode::is_in_privacy_mode()
++                        {
+                             self.toggle_virtual_display(t).await;
+                         }
+                     }
+diff --git a/libs/scrap/src/dxgi/hdr.rs b/libs/scrap/src/dxgi/hdr.rs
+--- a/libs/scrap/src/dxgi/hdr.rs
++++ b/libs/scrap/src/dxgi/hdr.rs
+@@ -5,26 +5,16 @@
+ //! brightness (DISPLAYCONFIG_SDR_WHITE_LEVEL) rather than at 1.0. The legacy
+ //! DuplicateOutput converts that to BGRA8 by clipping, which is the washed-out
+ //! picture reported for HDR hosts. This pass divides by the SDR white level,
+-//! clamps, and applies the sRGB transfer, so SDR content comes out exactly as
+-//! it would from an SDR desktop.
+-//!
+-//! It is a normalization, not a tone map: anything brighter than SDR white
+-//! (HDR video, HDR games) clips to white on the SDR viewer, where the local
+-//! HDR display would show it brighter than white. A roll-off would have to
+-//! move SDR white below 1.0 to make headroom, trading the accuracy of the SDR
+-//! content this pass exists for, so it is deliberately not done.
++//! and applies sRGB after an optional highlight shoulder. Above 75% of
++//! reference white, map the brightest component into the remaining range
++//! and scale RGB together to preserve hue. Normal UI midtones are linear.
+ //!
+ //! Windows 11 22H2 also composes Advanced Color SDR (WCG) desktops in FP16,
+ //! but there 1.0 is the display's reference white rather than 80 nits and no
+ //! SDR white level applies. IDXGIOutput6 tells the two apart, and for a
+ //! non-HDR output the pass only applies the scRGB -> sRGB transfer.
+ //!
+-//! The conversion is automatic and stays on the controlled side on purpose:
+-//! the controller renders through Flutter external textures, which are 8-bit
+-//! on every desktop platform, so there is nothing to gain from sending HDR.
+-//! Real HDR pass-through, if the renderer ever supports it, should follow the
+-//! Sunshine/Moonlight pattern instead: an `hdr` capability bit advertised by
+-//! the controller behind an explicit user toggle, negotiated like i444.
++//! The viewer receives an SDR stream, including when the host uses HDR.
+ 
+ use super::ComPtr;
+ use hbb_common::log;
+@@ -80,9 +70,16 @@
+ 
+ const PS_SRC: &str = "\
+ Texture2D<float4> src : register(t0);
+-cbuffer Params : register(b0) { float inv_sdr_white; float3 pad; };
++cbuffer Params : register(b0) { float inv_sdr_white; float shoulder; float2 pad; };
+ float4 main(float4 pos : SV_Position) : SV_Target {
+-    float3 lin = saturate(src.Load(int3(pos.xy, 0)).rgb * inv_sdr_white);
++    float3 lin = max(0.0, src.Load(int3(pos.xy, 0)).rgb * inv_sdr_white);
++    float peak = max(lin.r, max(lin.g, lin.b));
++    if (shoulder > 0.0 && peak > 0.75) {
++        float excess = peak - 0.75;
++        float mapped = 0.75 + excess / (1.0 + 4.0 * excess);
++        lin *= mapped / peak;
++    }
++    lin = saturate(lin);
+     float3 lo = lin * 12.92;
+     float3 hi = 1.055 * pow(lin, 1.0 / 2.4) - 0.055;
+     return float4(lerp(hi, lo, step(lin, 0.0031308)), 1.0);
+@@ -110,6 +107,7 @@
+     factory: ComPtr<IDXGIFactory1>,
+     output6: ComPtr<IDXGIOutput6>,
+     is_hdr: bool,
++    shoulder: bool,
+     // DISPLAYCONFIG units (1000 == 80 nits == scRGB 1.0). `None` when it could
+     // not be read, in which case 80 nits is assumed until it can.
+     sdr_white_level: Option<u32>,
+@@ -178,7 +176,8 @@
+                      assuming 80 nits until it can"
+                 );
+             }
+-            let init = params_data(sdr_white_level);
++            let shoulder = highlights_enabled(is_hdr);
++            let init = params_data(sdr_white_level, shoulder);
+             let desc = D3D11_BUFFER_DESC {
+                 ByteWidth: mem::size_of_val(&init) as _,
+                 Usage: D3D11_USAGE_DEFAULT,
+@@ -218,6 +217,7 @@
+                 factory,
+                 output6,
+                 is_hdr,
++                shoulder,
+                 sdr_white_level,
+                 queried_at: Instant::now(),
+             })
+@@ -349,7 +349,9 @@
+             None
+         };
+         // A transiently unreadable level keeps the last known one.
+-        if is_hdr == self.is_hdr && (level.is_none() || level == self.sdr_white_level) {
++        let shoulder = highlights_enabled(is_hdr);
++        let level = if is_hdr && self.is_hdr { level.or(self.sdr_white_level) } else { level };
++        if is_hdr == self.is_hdr && shoulder == self.shoulder && level == self.sdr_white_level {
+             return;
+         }
+         log::info!(
+@@ -364,7 +366,8 @@
+         }
+         self.is_hdr = is_hdr;
+         self.sdr_white_level = level;
+-        let data = params_data(level);
++        self.shoulder = shoulder;
++        let data = params_data(level, shoulder);
+         (*self.context.0).UpdateSubresource(
+             self.params.0 as *mut _,
+             0,
+@@ -376,12 +379,16 @@
+     }
+ }
+ 
++fn highlights_enabled(is_hdr: bool) -> bool {
++    is_hdr && hbb_common::config::Config::get_option("directdesk-hdr-highlights") != "N"
++}
++
+ // `None` is either a non-HDR (WCG) output, where 1.0 already is the display's
+ // reference white, or an HDR output whose level is unknown; both use 1.0.
+-fn params_data(sdr_white_level: Option<u32>) -> [f32; 4] {
++fn params_data(sdr_white_level: Option<u32>, shoulder: bool) -> [f32; 4] {
+     [
+-        1000.0 / sdr_white_level.unwrap_or(1000) as f32,
+-        0.0,
++        1000.0 / sdr_white_level.filter(|v| *v != 0).unwrap_or(1000) as f32,
++        if shoulder { 1.0 } else { 0.0 },
+         0.0,
+         0.0,
+     ]
+@@ -627,3 +634,18 @@
+     let end = |s: &[WCHAR]| s.iter().position(|&c| c == 0).unwrap_or(s.len());
+     a[..end(a)] == b[..end(b)]
+ }
++
++#[cfg(test)]
++mod directdesk_tests {
++    use super::*;
++
++    #[test]
++    fn white_level_and_shoulder_are_independent() {
++        assert_eq!(params_data(Some(2000), true), [0.5, 1.0, 0.0, 0.0]);
++        assert_eq!(params_data(Some(0), false), [1.0, 0.0, 0.0, 0.0]);
++        assert_eq!(params_data(None, true)[0], 1.0);
++        assert!(!highlights_enabled(false));
++        let compile = load_d3d_compile().expect("D3D compiler");
++        unsafe { compile_shader(compile, PS_SRC, b"ps_4_0\0").expect("HDR highlight shader"); }
++    }
++}
+diff --git a/src/server.rs b/src/server.rs
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -709,6 +709,11 @@
+             std::thread::spawn(move || {
+                 if let Err(err) = crate::ipc::start("") {
+                     log::error!("Failed to start ipc: {}", err);
++                    // A virtual seat cannot take over an existing physical desktop.
++                    #[cfg(all(target_os = "linux", feature = "native"))]
++                    if std::env::var_os("DIRECTDESK_VIRTUAL_SEAT").is_some() {
++                        std::process::exit(1);
++                    }
+                     if crate::is_server() {
+                         #[cfg(windows)]
+                         {
+diff --git a/src/core_main.rs b/src/core_main.rs
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -406,14 +406,19 @@
+             crate::directlink::service::start_session_agent();
+             #[cfg(target_os = "linux")]
+             {
+-                hbb_common::allow_err!(crate::platform::check_autostart_config());
++                let virtual_seat = std::env::var_os("DIRECTDESK_VIRTUAL_SEAT").is_some();
++                if !virtual_seat {
++                    hbb_common::allow_err!(crate::platform::check_autostart_config());
++                }
+                 #[cfg(not(feature = "flutter"))]
+                 std::process::Command::new("pkill")
+                     .arg("-f")
+                     .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
+                     .status()
+                     .ok();
+-                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
++                if !virtual_seat {
++                    hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
++                }
+             }
+             #[cfg(windows)]
+             crate::privacy_mode::restore_reg_connectivity(true, false);
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -96,7 +96,7 @@
+                     // and recording sessions on the default preset.
+                     quality: if cfg!(target_os = "linux")
+                         && config.name.ends_with("_nvenc")
+-                        && config.width >= 2560
++                        && config.width >= 1920
+                         && config.keyframe_interval.is_none()
+                         && config.quality <= 1.0
+                     {
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -1231,6 +1231,13 @@
+                     }
+                     rx_video.recv().await
+                 } => {
++                    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++                    if handoff.skip_stale_frame(instant, &value) {
++                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
++                            video_service::notify_video_frame_fetched(vf.display as usize, id, None);
++                        }
++                        continue;
++                    }
+                     if !conn.video_ack_required {
+                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -1114,6 +1114,11 @@
+             if vs.source.is_monitor() {
+                 check_privacy_mode_changed(&sp, display_idx, &c)?;
+             }
++            // A resume can race registration in DISPLAY_CONN_IDS. Recheck
++            // after registration and before waiting for an old-path ACK.
++            if sp.is_option_true(OPTION_RESUME) {
++                break;
++            }
+             frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
+             // break if all connections have received current frame
+             if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
+@@ -1121,6 +1126,11 @@
+             }
+         }
+         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
++        if sp.is_option_true(OPTION_RESUME)
++            && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
++        {
++            continue;
++        }
+ 
+         let elapsed = now.elapsed();
+         // may need to enable frame(timeout)

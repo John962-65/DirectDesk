@@ -1,0 +1,35 @@
+diff --git a/src/stream.rs b/src/stream.rs
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -159,6 +159,17 @@
+         }
+     }
+ 
++    /// A detached capacity check lets the host keep receiving inputs while
++    /// a large frame is waiting to leave. Only this session owns a producer.
++    pub fn desktop_sender(&self) -> Option<tokio::sync::mpsc::Sender<bytes::Bytes>> {
++        match self {
++            #[cfg(feature = "webrtc")]
++            Stream::WebRTC(s) => s.desktop_sender(),
++            Self::Desktop(s) => s.outgoing.clone(),
++            _ => None,
++        }
++    }
++
+     /// An opaque token that changes whenever bytes have arrived from the peer, a fragment of a
+     /// message that is still incomplete included. Compare successive samples; the value itself
+     /// means nothing. `None` where the transport reports no such thing.
+diff --git a/src/webrtc.rs b/src/webrtc.rs
+--- a/src/webrtc.rs
++++ b/src/webrtc.rs
+@@ -1410,6 +1410,10 @@
+         self.desktop = Some(DesktopQueue { tx, rx: Arc::new(Mutex::new(rx)) });
+     }
+ 
++    pub(crate) fn desktop_sender(&self) -> Option<mpsc::Sender<Bytes>> {
++        self.desktop.as_ref().map(|queue| queue.tx.clone())
++    }
++
+     pub fn detach_desktop(&mut self) {
+         self.desktop = None;
+     }

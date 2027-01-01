@@ -55,7 +55,7 @@ def deb(work, tree, tag, out, bundle):
     (control / "control").write_text(
         f"Package: directdesk\nVersion: {deb_version}\nSection: net\nPriority: optional\n"
         f"Architecture: amd64\nMaintainer: DirectDesk contributors <John962-65@users.noreply.github.com>\n"
-        f"Depends: {DEPENDS}\nHomepage: https://github.com/John962-65/DirectDesk\n"
+        f"Depends: {DEPENDS}\nSuggests: xvfb, xauth, x11-xserver-utils, dbus-daemon, x-session-manager, libsdl2-2.0-0\nHomepage: https://github.com/John962-65/DirectDesk\n"
         "Description: Remote desktop, private networking and LAN mouse sharing\n")
     for name in ("postinst", "prerm", "postrm"):
         install(LINUX / name, control / name, 0o755)

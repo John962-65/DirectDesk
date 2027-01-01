@@ -134,7 +134,7 @@ fn key_name(key: Key, modifiers: Modifiers) -> Option<String> {
     Some(format!("VK_{name}"))
 }
 
-fn key(id: Uuid, name: &str, down: bool, modifiers: Modifiers) {
+pub(super) fn key(id: Uuid, name: &str, down: bool, modifiers: Modifiers) {
     api::session_input_key(
         id,
         name.into(),

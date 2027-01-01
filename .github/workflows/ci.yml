@@ -185,6 +185,7 @@ jobs:
           cargo test --locked --release --lib -p directlink-core -p directlink-bridge -p directlink-platform
           if [[ "$RUNNER_OS" == Windows ]]; then
             cargo test --locked --release --lib --features "$features" -- --ignored --exact directlink::cross_screen::lan::clipboard::worker::tests::hosted_windows_clipboard_round_trip
+            cargo test --locked --release -p scrap --features hwcodec --lib -- dxgi::hdr::directdesk_tests::
           fi
           if [[ "$RUNNER_OS" == Linux ]]; then
             cargo test --locked --release -p scrap --features hwcodec --lib -- video_locality:: x11::capturer::changes:: nv12::
@@ -221,6 +222,9 @@ jobs:
           python3 ../../scripts/desktop_e2e.py "$binary" ../native
           python3 ../../scripts/desktop_e2e.py "$binary" ../native --outage
           python3 ../../scripts/desktop_e2e.py "$binary" ../native --service
+          for mode in 1920x1080@120 2560x1440@120 3840x2160@60; do
+            ../native/directdesk --check-virtual-display "$mode" | grep -F "$mode"
+          done
           for mode in guest native approval ice ice-click ice-click-forced ice-approval ice-nat ice-nat-tun ice-blocked ice-forced paired trusted fallback forced late slow congested interrupted; do
             python3 ../../scripts/desktop_e2e.py "$binary" ../native --id-mode "$mode"
           done

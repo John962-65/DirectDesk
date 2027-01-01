@@ -265,6 +265,14 @@ pub(crate) struct Host {
     recovery: recovery::Standby,
     pending: Option<Pending>,
     relay_samples: [u32; 3],
+    resume_video: Option<ResumeVideo>,
+}
+
+// A switch preserves input reliability, but the new route must never start
+// with a delta referencing frames that were discarded on the old route.
+struct ResumeVideo {
+    since: Instant,
+    ready: std::collections::HashSet<i32>,
 }
 
 pub(crate) enum Outcome {
@@ -297,6 +305,36 @@ impl Host {
         {
             self.pending = None;
         }
+    }
+
+    pub(crate) fn begin_resume(&mut self) -> bool {
+        if !self.recovery.active() {
+            return false;
+        }
+        self.resume_video = Some(ResumeVideo {
+            since: Instant::now(),
+            ready: Default::default(),
+        });
+        true
+    }
+
+    pub(crate) fn skip_stale_frame(&mut self, queued: Instant, msg: &Message) -> bool {
+        let (Some(resume), Some(message::Union::VideoFrame(frame))) =
+            (&mut self.resume_video, &msg.union)
+        else {
+            return false;
+        };
+        if queued < resume.since {
+            return true;
+        }
+        if resume.ready.contains(&frame.display) {
+            return false;
+        }
+        if is_keyframe(msg) {
+            resume.ready.insert(frame.display);
+            return false;
+        }
+        true
     }
 
     pub(crate) async fn recover(&mut self, stream: &mut Stream) -> bool {

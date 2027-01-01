@@ -39,6 +39,7 @@ impl Mode {
 
 #[derive(Default)]
 pub(super) struct View {
+    virtual_displays: Option<VirtualDisplays>,
     monitor: Option<usize>,
     modes: Vec<Mode>,
     original: Option<Mode>,
@@ -50,7 +51,70 @@ pub(super) struct View {
     zoom: Option<u16>,
 }
 
+#[derive(Debug, PartialEq)]
+enum VirtualDisplays {
+    Amyuni(u8),
+    Idd([bool; 4]),
+}
+
+impl VirtualDisplays {
+    fn read(data: &Value) -> Option<Self> {
+        match data["idd_impl"].as_str()? {
+            "amyuni_idd" => {
+                let count = data
+                    .get("amyuni_virtual_displays")
+                    .map_or(Some(0), Value::as_u64)?;
+                (count <= 4).then_some(Self::Amyuni(count as u8))
+            }
+            "rustdesk_idd" => {
+                let mut active = [false; 4];
+                if let Some(list) = data.get("rustdesk_virtual_displays") {
+                    for index in list.as_array()? {
+                        let i = usize::try_from(index.as_u64()?).ok()?.checked_sub(1)?;
+                        *active.get_mut(i)? = true;
+                    }
+                }
+                Some(Self::Idd(active))
+            }
+            _ => None,
+        }
+    }
+
+    fn menu(&self, ui: &mut Ui, id: Uuid) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("虚拟显示器");
+            let toggle = |ui: &mut Ui, index, on, label: &str, enabled| {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    api::session_toggle_virtual_display(id, index, on);
+                    ui.close();
+                }
+            };
+            match self {
+                Self::Amyuni(count) => {
+                    ui.label(count.to_string());
+                    toggle(ui, 0, true, "添加", *count < 4);
+                    toggle(ui, 0, false, "移除", *count > 0);
+                }
+                Self::Idd(active) => {
+                    for (i, &on) in active.iter().enumerate() {
+                        let label = format!("{} {}", if on { "移除" } else { "添加" }, i + 1);
+                        toggle(ui, i as i32 + 1, !on, &label, true);
+                    }
+                }
+            }
+        });
+        theme::note(
+            ui,
+            "由远端 Windows 服务管理，首次使用可能需要安装显示驱动。",
+        );
+    }
+}
+
 impl View {
+    pub fn platform(&mut self, event: &Value) {
+        self.virtual_displays = VirtualDisplays::read(&event_data(event, "platform_additions"));
+    }
+
     pub fn observe(&mut self, event: &Value, index: usize, display: Option<Display>) {
         let changed = self.monitor != Some(index);
         if changed || event["name"] == "peer_info" {
@@ -63,6 +127,7 @@ impl View {
         }
         if event["name"] == "peer_info" {
             self.mac = crate::backend::text(event, "platform").eq_ignore_ascii_case("mac os");
+            self.platform(event);
         }
         let Some(display) = display else {
             self.current = None;
@@ -152,6 +217,9 @@ impl View {
                 if !control {
                     theme::note(ui, "远端未允许控制，可调整本地缩放。");
                     return;
+                }
+                if let Some(displays) = &self.virtual_displays {
+                    displays.menu(ui, id);
                 }
                 if self.monitor != Some(index)
                     || !self.modes.iter().any(|m| Some(*m) != self.current)
@@ -302,6 +370,32 @@ fn take_fullscreen_key(events: &mut Vec<egui::Event>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn virtual_display_controls_follow_the_reported_driver_and_bounded_slots() {
+        use serde_json::json;
+        assert_eq!(VirtualDisplays::read(&json!({})), None);
+        assert_eq!(
+            VirtualDisplays::read(&json!({"idd_impl":"amyuni_idd"})),
+            Some(VirtualDisplays::Amyuni(0))
+        );
+        assert_eq!(
+            VirtualDisplays::read(&json!({"idd_impl":"amyuni_idd","amyuni_virtual_displays":5})),
+            None
+        );
+        assert_eq!(
+            VirtualDisplays::read(
+                &json!({"idd_impl":"rustdesk_idd","rustdesk_virtual_displays":[2,4]})
+            ),
+            Some(VirtualDisplays::Idd([false, true, false, true]))
+        );
+        assert_eq!(
+            VirtualDisplays::read(
+                &json!({"idd_impl":"rustdesk_idd","rustdesk_virtual_displays":[0]})
+            ),
+            None
+        );
+    }
 
     #[test]
     fn modes_follow_the_screen_and_confirmation_not_the_request() {

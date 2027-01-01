@@ -7,6 +7,8 @@ pub(crate) mod cross_screen;
 pub(crate) use cross_screen::lan::file_clipboard;
 mod desktop;
 pub(crate) mod directory;
+#[cfg(feature = "native")]
+pub mod gamepad;
 pub(crate) mod listener;
 pub(crate) mod proxy;
 pub(crate) mod route;

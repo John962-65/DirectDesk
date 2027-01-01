@@ -66,7 +66,7 @@ hw.audioInput=no
                              "-camera-back", "none", "-camera-front", "none"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.monotonic() + 300
+        deadline = time.monotonic() + 420
         while time.monotonic() < deadline and proc.poll() is None:
             if (adb("shell", "getprop", "sys.boot_completed", check=False).strip() == b"1"
                     and adb("shell", "getprop", "init.svc.bootanim", check=False).strip() == b"stopped"):
@@ -88,20 +88,21 @@ hw.audioInput=no
         subprocess.run(["adb", "kill-server"], capture_output=True)
 
 
-def control(label):
-    # Read the disposable emulator's accessibility tree. Never log field data.
+def nodes():
+    # Read only our disposable test app. Never log field data.
     shell("uiautomator", "dump", "/sdcard/dd-view.xml")
     root = ET.fromstring(adb("exec-out", "cat", "/sdcard/dd-view.xml"))
-    for node in root.iter("node"):
-        item = node.attrib
-        if item.get("package") != APP:
-            continue
+    return [node.attrib for node in root.iter("node") if node.get("package") == APP]
+
+
+def control(label, tree=None):
+    for item in nodes() if tree is None else tree:
         if label == "password":
             match = item.get("password") == "true"
         elif label == "id":
             match = item["class"].endswith("EditText") and item.get("password") == "false"
         else:
-            match = label in (item.get("text"), item.get("content-desc"))
+            match = label in (item.get("text"), item.get("content-desc"), item.get("tooltip"))
         if match:
             return item
     return None
@@ -114,18 +115,29 @@ def activate(item):
 
 
 def start_app():
-    shell("am", "start", "-W", "-n", ACTIVITY)
-    def editor():
-        field = control("id")
-        if not field:
-            # The launcher may finish starting after the first activity.
-            # Only bring our own disposable test app back to the front.
-            nodes = ET.fromstring(adb("exec-out", "cat", "/sdcard/dd-view.xml"))
-            if not any(n.attrib.get("package") == APP for n in nodes.iter("node")):
-                shell("am", "start", "-W", "-n", ACTIVITY)
-        return field
+    def focus():
+        shell("input", "keyevent", "KEYCODE_WAKEUP")
+        shell("wm", "dismiss-keyguard")
+        shell("am", "start", "-W", "-n", ACTIVITY)
 
-    return wait("ID field", editor, timeout=100)
+    focus()
+    last_focus = time.monotonic()
+
+    def editor():
+        nonlocal last_focus
+        tree = nodes()
+        # A cold boot can leave the launcher or keyguard in front. Avoid
+        # relaunching while the ARM translation layer starts the first view.
+        if not tree and time.monotonic() - last_focus > 12:
+            focus()
+            last_focus = time.monotonic()
+        return control("id", tree)
+
+    def summary():
+        tree = nodes()
+        return dict(app_nodes=len(tree), editable=sum(n["class"].endswith("EditText") for n in tree))
+
+    return wait("ID field", editor, timeout=120, on_timeout=summary)
 
 
 def configure(authority):
@@ -197,6 +209,17 @@ def check_session(host):
         wait("Android tap delivered to receiver", lambda: direction * (cursor_x() - 400) > 40, timeout=8,
              on_timeout=lambda: dict(first_tap=x == 188, center=cursor_x() == 400))
     print("PASS two single-finger taps moved the receiver's X11 pointer", flush=True)
+    activate(wait("open DirectDesk touchpad", lambda: control("触控板与快捷键"), timeout=20))
+    pad = wait("mobile virtual mouse", lambda: control("单指移动 · 双指滚动"), timeout=12)
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", pad["bounds"]))
+    x, y = (x1 + x2) // 2, (y1 + y2) // 2
+    before = cursor_x()
+    shell("input", "touchscreen", "swipe", str(x), str(y), str(x - 120), str(y), "400")
+    wait("touchpad moved remote pointer", lambda: cursor_x() < before - 25, timeout=8)
+    for name in ("左键", "右键", "Esc", "Tab"):
+        assert control(name), "unreachable mobile control"
+    activate(wait("collapse DirectDesk touchpad", lambda: control("收起触控板"), timeout=12))
+    print("PASS Android touchpad moved the remote pointer independently of absolute touch", flush=True)
     shell("am", "force-stop", APP)
 
 
@@ -204,10 +227,9 @@ def private(args):
     if [name for _, name in socket.if_nameindex()] != ["lo"] or os.stat("/proc/self/ns/net").st_ino == args.parent:
         raise RuntimeError("Private emulator network required")
     with emulator(), tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
-        # A slow cold boot can finish on the emulator's keyguard. Dismiss it
-        # on this disposable AVD before looking for the Flutter ID editor.
-        shell("input", "keyevent", "KEYCODE_WAKEUP")
-        shell("wm", "dismiss-keyguard")
+        # Only this in-memory AVD is changed. Long ARM cold starts can
+        # otherwise outlast the default screen timeout.
+        shell("settings", "put", "system", "screen_off_timeout", "1800000")
         adb("install", args.apk, timeout=120)
         start_app()
         activate(control("连接"))

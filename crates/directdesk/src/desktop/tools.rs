@@ -108,6 +108,7 @@ impl Tools {
                     api::session_set_custom_fps(id, selected_fps.unwrap_or(0));
                 }
                 ui.separator();
+                Self::color(ui, id, metrics);
                 self.playback.show(ui, &metrics.fps);
                 if let Some(limit) = metrics.decoder_limit {
                     theme::note(ui, format!("本机解码调节 · 暂时请求上限 {limit} FPS"));
@@ -118,6 +119,37 @@ impl Tools {
                     theme::note(ui, "高帧率取决于双方设备性能、屏幕刷新率和带宽。");
                 }
             });
+    }
+
+    fn color(ui: &mut Ui, id: Uuid, metrics: &super::Metrics) {
+        let get = |key: &str| api::session_get_option(id, key.into()).unwrap_or_default();
+        let mut full = get("i444") == "Y";
+        if ui
+            .checkbox(&mut full, "真彩 4:4:4")
+            .on_hover_text("优先保留彩色文字和细线。使用 VP9 或 AV1，需要双方支持，帧率可能下降。")
+            .changed()
+        {
+            let codec = get("codec-preference");
+            let (next, previous) = color_codec(full, &codec, &get("directdesk-color-previous"));
+            api::session_peer_option(id, "directdesk-color-previous".into(), previous);
+            api::session_peer_option(id, "codec-preference".into(), next);
+            api::session_peer_option(
+                id,
+                "i444".into(),
+                if full { "Y".into() } else { String::new() },
+            );
+            api::session_change_prefer_codec(id);
+        }
+        if full {
+            theme::note(
+                ui,
+                match metrics.chroma.as_str() {
+                    "4:4:4" => "已协商 4:4:4",
+                    "4:2:0" => "当前为 4:2:0，等待双方协商真彩",
+                    _ => "正在获取色彩采样状态",
+                },
+            );
+        }
     }
 
     pub fn permissions(&mut self, id: Uuid, event: &Value) {
@@ -406,4 +438,32 @@ impl Tools {
             }
         });
     }
+}
+
+// VP9 is the baseline software codec. Prefer an existing AV1 choice and
+// restore any explicit hardware preference when returning to motion mode.
+fn color_codec(enable: bool, current: &str, previous: &str) -> (String, String) {
+    if enable {
+        let selected = if current == "av1" { "av1" } else { "vp9" };
+        (selected.into(), current.into())
+    } else {
+        let restored = match previous {
+            "h264" | "h265" | "vp8" | "vp9" | "av1" => previous,
+            _ => "",
+        };
+        (restored.into(), String::new())
+    }
+}
+
+#[test]
+fn full_color_preserves_explicit_codec_and_restores_auto() {
+    for codec in ["", "vp9", "av1", "h265", "h264", "vp8"] {
+        let (enabled, saved) = color_codec(true, codec, "");
+        assert_eq!(enabled, if codec == "av1" { "av1" } else { "vp9" });
+        assert_eq!(
+            color_codec(false, &enabled, &saved),
+            (codec.into(), String::new())
+        );
+    }
+    assert_eq!(color_codec(false, "vp9", "invalid").0, "");
 }

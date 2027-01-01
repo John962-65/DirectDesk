@@ -2558,6 +2558,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "fontdb",
+ "libloading 0.8.4",
  "qrcodegen",
  "rfd",
  "rustdesk",
@@ -8253,6 +8254,7 @@ dependencies = [
  "ttf-parser",
  "url",
  "uuid",
+ "vigem-client",
  "virtual_display",
  "wallpaper",
  "wayland-client",
@@ -10438,6 +10440,15 @@ name = "version_check"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
+
+[[package]]
+name = "vigem-client"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b857e6f99efe1e1eb1e4dfb035de8ae7ec8ec56bd1928edcbd7c6e4427634d52"
+dependencies = [
+ "winapi 0.3.9",
+]
 
 [[package]]
 name = "virtual_display"

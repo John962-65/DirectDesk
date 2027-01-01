@@ -34,6 +34,8 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 两端打开 **代理与加速 → ID 服务器与中继 → 自定义 ID 与中继**。输入同一套 RustDesk 兼容的 ID 服务器（hbbs）、中继（hbbr）和服务端的签名公钥（id_ed25519.pub）。地址使用域名或 IP 加端口，例如 `id.example.org:21116` 和 `relay.example.org:21117`。IPv6 地址需加方括号。中继留空时，被控端默认使用 ID 端口加一，主控端采用会话协商的中继地址。只更换中继时保留原 ID 地址和公钥。
 
+桌面端可以用逗号分隔最多 6 个中继地址。新建会话时并发测试 TCP 连接，优先选用先成功的节点，结果缓存 15 秒。对端已经接入可用的候选中继时，会话优先复用该节点。使用应用内代理或 WebSocket 时按配置顺序选择。
+
 保存后请在两端重启 DirectDesk 客户端和后台服务，或重启设备。重新核对本机 ID。应用继续优先尝试直连。可点 **恢复默认配置** 后再次重启。切换签名公钥会切换已保存的设备和登录信息。私网配对使用单独的信令设置。
 
 ### 通过设备 ID 连接
@@ -140,11 +142,17 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 两端都使用新版 Linux x64、选择自建中继，且中继已经连通双方时，活跃的 UDP 直连连续三次探测超时会让会话暂时走中继。直连连续两次应答后，流量可回到原线路。隔离测试要求从模拟中断到解出新画面在 2 秒内。公网时延、丢包、拥塞和中继负载都会影响恢复速度。
 
-在远控工具栏打开 **画质**，分别选择 **流畅、均衡、高画质** 和 **自动、15、30、60、90、120 FPS**。选择自动时，三档画质在直连时都可协商至 60 FPS，中继时以 30 FPS 为上限，恢复直连后重新评估。手动帧率按设备保存。使用公共中继时，手动目标也受 30 FPS 上限约束。想用高刷屏时可先选 90 FPS，在持续移动窗口时对照「实际解码」与「提交绘制」，再尝试 120 FPS。网络拥塞、公共服务限制、显示刷新率、采集、编解码和绘制速度都会影响实际帧率。静止画面按需更新。
+在远控工具栏打开 **画质**，分别选择 **流畅、均衡、高画质** 和 **自动、15、30、60、90、120 FPS**。自动模式会结合硬件渲染和低延迟显示状态选择上限。直连时，支持的屏幕在 2560×1440 像素以内可请求 120 FPS，更高分辨率请求 60 FPS。中继时默认上限为 30 FPS，恢复直连后重新评估。手动帧率按设备保存。使用公共中继时，手动目标也受 30 FPS 上限约束。想用高刷屏时可先选 90 FPS，在持续移动窗口时对照「实际解码」与「提交绘制」，再尝试 120 FPS。网络拥塞、公共服务限制、显示刷新率、采集、编解码和绘制速度都会影响实际帧率。静止画面按需更新。
 
 菜单内可查看实际解码与提交绘制帧率，以及排队、解码和等待绘制耗时。解码队列积压时，控制端会临时请求降低发送帧率，并在「画质」中显示请求上限。恢复流畅后上限逐步回升，已保存的目标帧率始终保留。H.264 和 H.265 硬件解码时，若已有更新的画面在等待，控制端可只解码参考帧，省去过期画面的读回。录屏时保留完整帧序列。「实际解码」包括成功解码的参考帧，「提交绘制」统计应用交给渲染器的新画面。支持的硬件解码路径可直接上传 NV12，渲染不可用时转为 RGBA。工具菜单可切换本机指针和远端光标样式。
 
-在控制端打开 **代理与加速 → 低延迟显示**，可尝试缩短点击和拖动后等待画面的时间。此选项默认关闭。勾选或取消后，退出并重新打开主界面即可生效。开启后，主窗口会请求关闭垂直同步，显卡驱动或桌面合成器可能覆盖此设置。如果出现画面撕裂或功耗增加，可取消勾选后重新打开主界面。
+在控制端打开 **代理与加速 → 低延迟显示**，可尝试缩短点击和拖动后等待画面的时间。应用默认根据当前图形驱动自动选择，支持手动覆盖。勾选或取消后，退出并重新打开主界面即可生效。开启后，主窗口会请求关闭垂直同步，显卡驱动或桌面合成器可能覆盖此设置。如果出现画面撕裂或功耗增加，可取消勾选后重新打开主界面。
+
+**画质 → 真彩 4:4:4** 适合彩色文字、设计图和代码。开启后优先协商 VP9 或 AV1，请以菜单里的实际采样状态为准。关闭时恢复之前的编码偏好。Windows 被控端可在「代理与加速」调整 HDR 高光压缩，接收端以 SDR 显示。
+
+**手柄** 仅在已加密且获得键鼠权限的当前会话中工作。Windows 主控端使用 XInput，Linux 和 macOS 主控端使用 SDL2。选择「映射为键盘」后可自定义 A、B、X、Y，左摇杆对应 WASD。原生手柄透传需要被控端已具备可用的 Windows ViGEmBus 或 Linux uinput 权限。切换标签或窗口失焦会释放输入。
+
+**虚拟显示器** 可在支持 IDD 的 Windows 被控端通过「显示」添加或移除。Linux 无显示器工作站可安装桌面包和 Xvfb、xauth、xrandr、D-Bus、桌面会话组件，以空闲账号运行 `directdesk --check-virtual-display 2560x1440@120` 验证模式，再用 `directdesk --virtual-display 2560x1440@120` 启动临时桌面。支持 720p60、1080p60/120、1440p60/120 和 4K60。虚拟屏刷新率与远控帧率分别协商。注销临时桌面即可结束该会话。
 
 ### 远程开机
 
@@ -158,6 +166,8 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 ### Android 测试版
 
 ARM64 测试包使用独立应用标识 `org.directdesk.client`。核对摘要并安装后，在连接页输入、粘贴或选择最近连接的设备 ID，按提示输入访问密码或等待被控端确认。手机和电脑需使用同一 ID 服务。当前 Android 版本的验收范围为主控端 ID 连接、桌面画面和触控。私网配对和跨网开机助手使用桌面版。测试签名 APK 供预发布体验，切换到不同签名时需先卸载同应用标识的测试包。
+
+连接后点右下角触控板。单指移动，轻触单击，双指滚动，按住左键配合另一指拖动。可用快捷键栏发送 Esc、Tab、方向键和翻页键。收起或切到后台时自动松开按键。
 
 ### 校园网直连
 
@@ -184,15 +194,23 @@ DirectDesk combines the native RustDesk desktop session with a paired DirectLink
 
 **Display.** Toggle fullscreen with **F11** or **全屏**. Move the pointer to the top center to reveal the toolbar. In **显示**, choose fit, actual pixels, 125% or 150% for local viewing. Drag the scrollbars to pan. The wheel controls the remote app. With control permission, choose an advertised resolution to change the remote screen. **初始** marks the original mode. The remote desktop attempts to restore it when the last viewer disconnects.
 
-**Video.** In **画质**, choose smooth, balanced or high quality independently of automatic, 15, 30, 60, 90 or 120 FPS. All presets support automatic 60 FPS on direct paths. Automatic mode limits relayed sessions to 30 FPS and re-evaluates on a live upgrade. Manual targets persist per peer. Public relays also cap manual targets at 30 FPS. On a high-refresh display, try 90 FPS and compare decoded and submitted frames during sustained motion before selecting 120 FPS. Check actual decoded and submitted frames, queue, decode and render wait times in the same menu. Static screens use on-demand frames.
+**Video.** In **画质**, choose smooth, balanced or high quality independently of automatic, 15, 30, 60, 90 or 120 FPS. On a direct path, automatic mode can request 120 FPS through 2560×1440 with accelerated low-latency presentation, or 60 FPS at higher resolutions. Automatic mode limits relayed sessions to 30 FPS and re-evaluates on a live upgrade. Manual targets persist per peer. Public relays also cap manual targets at 30 FPS. On a high-refresh display, try 90 FPS and compare decoded and submitted frames during sustained motion before selecting 120 FPS. Check actual decoded and submitted frames, queue, decode and render wait times in the same menu. Static screens use on-demand frames.
 
 When decoding falls behind, the viewer requests a temporary frame rate limit and shows it in the quality menu. The limit rises as the queue drains. Your saved target stays in place. With H.264 or H.265 hardware decoding, the viewer can keep a reference frame on the GPU when a newer picture is waiting. Recording keeps the full sequence. Decoded FPS includes these reference frames. Submitted FPS counts new pictures passed to the renderer.
 
 Congestion, public relay policy, capture rate, codecs and display speed affect the delivered rate. Supported hardware paths upload NV12 directly with RGBA fallback.
 
-**Low-latency display.** On the controlling computer, enable **代理与加速 → 低延迟显示** to try reducing the time between input and visible feedback. This option is off by default. Exit and reopen the main window after changing it. When enabled, the main window requests presentation without vertical sync. The driver or compositor may override that request. If you notice tearing or higher power use, clear the checkbox and reopen the main window.
+**Low-latency display.** On the controlling computer, enable **代理与加速 → 低延迟显示** to try reducing the time between input and visible feedback. The default follows the active graphics driver. You can override it or restore automatic selection. Exit and reopen the main window after changing it. When enabled, the main window requests presentation without vertical sync. The driver or compositor may override that request. If you notice tearing or higher power use, clear the checkbox and reopen the main window.
+
+**Color and games.** Enable **画质 → 真彩 4:4:4** for fine color detail. Check the negotiated sampling mode before comparing results. Windows hosts can compress HDR highlights for SDR viewers. In **手柄**, select keyboard mapping or native forwarding for a secure, authorized desktop. Controllers use XInput on Windows and SDL2 on Linux and macOS. Native targets require an existing ViGEmBus on Windows or writable uinput on Linux.
+
+**Virtual displays.** Windows hosts with an available IDD expose virtual monitor controls under **显示**. A headless Linux desktop with Xvfb, xauth, xrandr, D-Bus and a session manager can run `directdesk --check-virtual-display 1920x1080@120`, then `directdesk --virtual-display 1920x1080@120` from an idle account. Sign out of that desktop to stop it.
+
+**Relay pool.** Separate up to six custom relay endpoints with commas. New sessions race TCP connections and cache the first successful endpoint for 15 seconds. A reachable allowed relay already paired by the host takes priority. Configured proxies and WebSocket sessions use the configured order.
 
 **Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **设备设置**. Verify the device public key shown in **安全与访问**, register one fixed target MAC and select **允许此设备请求代发**. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
+
+**Android touchpad.** Open the lower-right touchpad in an active session. Move with one finger, scroll with two, hold the left button to drag and use the shortcut bar for navigation.
 
 **Android preview.** Install the verified ARM64 test APK and enter, paste or select a recent computer ID. Complete the host's normal approval or password challenge. Both devices must use the same ID server. This preview covers outgoing ID sessions, video and touch input. Pairing and wake helpers use the desktop application. An APK signed by another key requires removing the test build with the same application ID first.
 

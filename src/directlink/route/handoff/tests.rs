@@ -93,6 +93,31 @@ async fn delayed_preface_still_requests_the_signed_live_handshake() -> ResultTyp
 }
 
 #[test]
+fn resumed_video_requires_a_fresh_keyframe_for_each_display() {
+    let started = Instant::now();
+    let mut host = Host::default();
+    let key = video(true, b"k");
+    let delta = video(false, b"p");
+    assert!(!host.skip_stale_frame(started, &delta));
+    host.resume_video = Some(ResumeVideo {
+        since: started,
+        ready: Default::default(),
+    });
+    assert!(host.skip_stale_frame(started - Duration::from_millis(1), &key));
+    assert!(!host.skip_stale_frame(started, &Message::new()));
+    assert!(host.skip_stale_frame(started, &delta));
+    assert!(!host.skip_stale_frame(started, &key));
+    assert!(!host.skip_stale_frame(started, &delta));
+    let mut other = (*delta).clone();
+    other.mut_video_frame().display = 1;
+    assert!(host.skip_stale_frame(started, &other));
+    let mut second = (*key).clone();
+    second.mut_video_frame().display = 1;
+    assert!(!host.skip_stale_frame(started, &second));
+    assert!(!host.skip_stale_frame(started, &other));
+}
+
+#[test]
 fn preview_requires_real_encoded_keyframe_bytes() {
     assert!(!is_keyframe(&Message::new()));
     assert!(!is_keyframe(&video(false, b"delta")));

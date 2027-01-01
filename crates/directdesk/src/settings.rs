@@ -80,6 +80,12 @@ impl Signaling {
 
 #[derive(Default)]
 pub struct Settings {
+    automatic_display: bool,
+    hardware_display: bool,
+    #[cfg(windows)]
+    hdr_highlights: Option<bool>,
+    #[cfg(windows)]
+    hdr_failed: bool,
     low_latency_at_start: bool,
     low_latency: bool,
     acceleration: Value,
@@ -107,10 +113,21 @@ impl Settings {
     fn with_display_option(value: &str) -> Self {
         let low_latency = value == "Y";
         Self {
+            automatic_display: matches!(value, "" | "auto"),
             low_latency_at_start: low_latency,
             low_latency,
             ..Self::default()
         }
+    }
+
+    pub fn resolve_display(&mut self, cc: &eframe::CreationContext<'_>) {
+        self.hardware_display = crate::display::accelerated(cc);
+        if self.automatic_display {
+            self.low_latency = self.hardware_display && crate::display::immediate(cc);
+            self.low_latency_at_start = self.low_latency;
+        }
+        engine::native::configure_display(self.hardware_display, self.low_latency);
+        engine::native::gpu_surface::enable_interop(crate::display::gpu_textures(cc));
     }
 
     // The window's swap interval is set when its OpenGL surface is created.
@@ -124,15 +141,51 @@ impl Settings {
 
     fn display_panel(&mut self, ui: &mut Ui) {
         if ui.checkbox(&mut self.low_latency, "低延迟显示").changed() {
+            self.automatic_display = false;
             api::main_set_local_option(
                 LOW_LATENCY_DISPLAY.into(),
                 if self.low_latency { "Y" } else { "N" }.into(),
             );
         }
-        theme::note(
-            ui,
-            "尝试关闭本机垂直同步，减少画面等待。可能出现画面撕裂或增加功耗。",
-        );
+        if self.automatic_display {
+            theme::note(
+                ui,
+                if self.low_latency {
+                    "自动 · 硬件渲染，优先减少显示等待"
+                } else {
+                    "自动 · 使用垂直同步"
+                },
+            );
+        } else if ui.small_button("恢复自动判断").clicked() {
+            self.automatic_display = true;
+            self.low_latency = self.hardware_display;
+            api::main_set_local_option(LOW_LATENCY_DISPLAY.into(), "auto".into());
+        }
+        theme::note(ui, "低延迟可能增加功耗或出现撕裂，可手动关闭。");
+        #[cfg(windows)]
+        {
+            let enabled = self.hdr_highlights.get_or_insert_with(|| {
+                api::main_get_option("directdesk-hdr-highlights".into()) != "N"
+            });
+            if ui.checkbox(enabled, "本机 HDR 高光压缩").changed() {
+                self.hdr_failed = api::main_set_option(
+                    "directdesk-hdr-highlights".into(),
+                    if *enabled { "Y" } else { "N" }.into(),
+                )
+                .is_err();
+                if self.hdr_failed {
+                    *enabled = !*enabled;
+                }
+            }
+            theme::note(
+                ui,
+                if self.hdr_failed {
+                    "设置保存失败，请检查本机服务。"
+                } else {
+                    "共享 Windows HDR 屏幕时保留更多高光层次，接收端以 SDR 显示。"
+                },
+            );
+        }
         if self.display_restart_pending() {
             ui.colored_label(theme::ACCENT, "退出并重新打开主界面后生效");
         }
@@ -337,7 +390,7 @@ impl Settings {
         }
         theme::note(
             ui,
-            "两端需使用同一组 hbbs、hbbr 和签名公钥。优先直连，失败时使用指定中继。",
+            "两端使用同一套 ID 服务与公钥。中继可填 1–6 个地址，用逗号分隔，建连时自动测速。",
         );
         for (caption, value, hint, public_key) in [
             (
@@ -365,7 +418,7 @@ impl Settings {
                     egui::TextEdit::singleline(value)
                         .password(public_key)
                         .hint_text(hint)
-                        .char_limit(if public_key { 48 } else { 260 })
+                        .char_limit(if public_key { 48 } else { 960 })
                         .desired_width(ui.available_width()),
                 );
                 theme::accessible_name(&response, caption);
@@ -570,11 +623,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_explicit_viewer_opt_in_disables_vsync() {
+    fn start_synchronized_until_auto_detect_confirms_the_renderer() {
         assert!(Settings::default().vsync(false));
         for value in ["", "N", "true", "y", "Y"] {
             let settings = Settings::with_display_option(value);
             assert_eq!(settings.vsync(false), value != "Y");
+            assert_eq!(settings.automatic_display, value.is_empty());
             assert!(settings.vsync(true));
             assert!(!settings.display_restart_pending());
         }
