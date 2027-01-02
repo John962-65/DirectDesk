@@ -38,11 +38,13 @@ mod isolated {
     use super::*;
     use crate::client::Interface;
     use base::message_proto::{login_response, message, video_frame, Message, Misc, TestDelay};
+    use hbb_common::tokio_util::sync::CancellationToken;
     use hbb_common::{protobuf::Message as _, rendezvous_proto::ConnType};
     use std::{
         io::{BufRead, BufReader, Write},
         os::unix::net::UnixStream,
     };
+    use tokio::task::JoinSet;
 
     fn challenge(
         executor: &tokio::runtime::Runtime,
@@ -429,19 +431,15 @@ mod isolated {
     // capture and input threads, which must not block the sole Tokio worker.
     struct IdService {
         runtime: tokio::runtime::Runtime,
-        listener: tokio::task::JoinHandle<ResultType<()>>,
+        stop_accepting: CancellationToken,
+        listener: tokio::task::JoinHandle<ResultType<JoinSet<()>>>,
         server: crate::server::ServerPtr,
     }
 
     impl IdService {
         fn stop(self) -> ResultType<()> {
-            use std::time::{Duration, Instant};
-
-            self.listener.abort();
-            match self.runtime.block_on(self.listener) {
-                Err(e) if e.is_cancelled() => {}
-                result => result??,
-            }
+            self.stop_accepting.cancel();
+            let sessions = self.runtime.block_on(self.listener)??;
             eprintln!("fixture shutdown: sessions");
             // Only desktop and camera connections subscribe to Server services.
             // File transfers have their own manager and can outlive the last drop.
@@ -457,26 +455,59 @@ mod isolated {
             for id in transfers {
                 crate::ui_cm_interface::close(id);
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while AUTHED_CONNS
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|c| matches!(c.conn_type, AuthConnType::Remote | AuthConnType::ViewCamera))
-            {
-                ensure!(Instant::now() < deadline, "fixture session did not drain");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            eprintln!("fixture shutdown: transport");
-            drop(self.runtime);
+            // AuthedConnID leaves AUTHED_CONNS before display restoration and
+            // transport teardown. Keep the runtime live until the tasks return.
+            self.runtime.block_on(drain_sessions(sessions))?;
             ensure!(
                 AUTHED_CONNS.lock().unwrap().is_empty(),
                 "fixture session survived shutdown"
             );
+            eprintln!("fixture shutdown: transport");
+            drop(self.runtime);
             eprintln!("fixture shutdown: capture");
             drop(self.server);
             Ok(())
         }
+    }
+
+    async fn drain_sessions(mut sessions: JoinSet<()>) -> ResultType<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(done) = sessions.join_next().await {
+                done?;
+            }
+            Ok(())
+        })
+        .await
+        .context("fixture session did not drain")?
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixture_waits_for_cleanup_after_session_removal() {
+        use tokio::{sync::oneshot, time::Duration};
+
+        let mut sessions = JoinSet::new();
+        let (removed, unregistered) = oneshot::channel();
+        let (finished, cleaned) = oneshot::channel();
+        sessions.spawn(async move {
+            removed.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            finished.send(()).unwrap();
+        });
+        sessions.spawn(async {});
+        unregistered.await.unwrap();
+        let mut drain = Box::pin(drain_sessions(sessions));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut drain)
+            .await
+            .is_err());
+        drain.await.unwrap();
+        cleaned.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixture_rejects_stuck_sessions() {
+        let mut sessions = JoinSet::new();
+        sessions.spawn(std::future::pending());
+        assert!(drain_sessions(sessions).await.is_err());
     }
 
     // Exercise the real signed-ID exchange inside the private desktop fixture.
@@ -528,7 +559,9 @@ mod isolated {
             let _entered = runtime.enter();
             crate::server::new()
         };
+        let stop_accepting = CancellationToken::new();
         let listener = runtime.spawn(serve_ids(
+            stop_accepting.clone(),
             server.clone(),
             directory,
             relay,
@@ -539,6 +572,7 @@ mod isolated {
             json!({"port":port, "relay":endpoint.port(), "direct": direct_port, "authority":crate::encode64(pk.0)}),
             IdService {
                 runtime,
+                stop_accepting,
                 listener,
                 server,
             },
@@ -546,12 +580,13 @@ mod isolated {
     }
 
     async fn serve_ids(
+        stop: CancellationToken,
         server: crate::server::ServerPtr,
         directory: std::net::TcpListener,
         relay: std::net::TcpListener,
         reply: hbb_common::rendezvous_proto::RendezvousMessage,
         direct: Option<std::net::TcpListener>,
-    ) -> ResultType<()> {
+    ) -> ResultType<JoinSet<()>> {
         use hbb_common::{
             rendezvous_proto::{
                 rendezvous_message, PunchHoleResponse, RendezvousMessage, TestNatResponse,
@@ -560,6 +595,7 @@ mod isolated {
         };
         let directory = tokio::net::TcpListener::from_std(directory)?;
         let relay = tokio::net::TcpListener::from_std(relay)?;
+        let mut sessions = JoinSet::new();
         let mut punch = None;
         let relay_started = Arc::new(tokio::sync::Notify::new());
         if let Some(direct) = direct {
@@ -575,9 +611,12 @@ mod isolated {
             msg.set_punch_hole_response(answer);
             punch = Some(msg);
             let display = server.clone();
-            tokio::spawn(async move {
+            let nat_stop = stop.clone();
+            sessions.spawn(async move {
                 let mut buf = [0u8; 1024];
-                while let Ok((n, addr)) = nat.recv_from(&mut buf).await {
+                while let Some(Ok((n, addr))) =
+                    nat_stop.run_until_cancelled(nat.recv_from(&mut buf)).await
+                {
                     if !matches!(
                         RendezvousMessage::parse_from_bytes(&buf[..n])
                             .ok()
@@ -596,8 +635,11 @@ mod isolated {
                     }
                 }
             });
-            tokio::spawn(async move {
-                if let Ok((socket, addr)) = direct.accept().await {
+            let direct_stop = stop.clone();
+            sessions.spawn(async move {
+                if let Some(Ok((socket, addr))) =
+                    direct_stop.run_until_cancelled(direct.accept()).await
+                {
                     let _ = crate::server::create_tcp_connection(
                         display,
                         Stream::from(socket, addr),
@@ -611,6 +653,11 @@ mod isolated {
         }
         loop {
             let (accepted, request_id) = tokio::select! {
+                _ = stop.cancelled() => return Ok(sessions),
+                Some(done) = sessions.join_next(), if !sessions.is_empty() => {
+                    done?;
+                    continue;
+                }
                 conn = directory.accept() => (conn?, true),
                 conn = relay.accept() => (conn?, false),
             };
@@ -622,9 +669,13 @@ mod isolated {
             let reply = reply.clone();
             let punch = punch.clone();
             let relay_started = relay_started.clone();
-            tokio::spawn(async move {
+            let request_stop = stop.clone();
+            sessions.spawn(async move {
                 let mut conn = Stream::from(socket, addr);
-                let Some(Ok(bytes)) = conn.next_timeout(5000).await else {
+                let Some(Some(Ok(bytes))) = request_stop
+                    .run_until_cancelled(conn.next_timeout(5000))
+                    .await
+                else {
                     return;
                 };
                 let Ok(msg) = RendezvousMessage::parse_from_bytes(&bytes) else {
