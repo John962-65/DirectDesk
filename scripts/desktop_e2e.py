@@ -472,12 +472,19 @@ def check_display_menu(screen, win, remote_display):
     screen.wait("zoom selected", lambda: not screen.find("远端分辨率"), timeout=4)
     assert receiver_dimensions(remote_display) == (640, 480)
 
-    def move_exactly():
-        run(["xdotool", "mousemove", "--window", win, "710", "410"])
-        pos = run(["xdotool", "getmouselocation", "--shell"], env=remote)
-        return abs(int(re.search(rb"^X=(\d+)$", pos, re.M)[1]) - 480) <= 2
+    # Mode acknowledgement can precede presentation of the resized frame.
+    # Moving repeatedly to one coordinate need not generate any new X events.
+    # Check two distinct positions after the menu closes, with real motion
+    # on each retry and the same two-pixel tolerance at both ends.
+    for local_x, expected_x in ((390, 160), (710, 480)):
+        def move_exactly():
+            run(["xdotool", "mousemove", "--window", win, str(local_x - 16), "410",
+                 "sleep", "0.04", "mousemove", "--window", win, str(local_x), "410",
+                 "sleep", "0.10"])
+            pos = run(["xdotool", "getmouselocation", "--shell"], env=remote)
+            return abs(int(re.search(rb"^X=(\d+)$", pos, re.M)[1]) - expected_x) <= 2
 
-    screen.wait("1:1 zoom pointer location", move_exactly, timeout=8)
+        screen.wait(f"1:1 zoom pointer at {expected_x}", move_exactly, timeout=8)
     check_full_color(screen, win, remote_display)
     press("显示")
     press("适应窗口")
