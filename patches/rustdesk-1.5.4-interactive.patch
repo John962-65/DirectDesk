@@ -509,3 +509,177 @@ diff --git a/src/server/video_service.rs b/src/server/video_service.rs
  
          let elapsed = now.elapsed();
          // may need to enable frame(timeout)
+diff --git a/libs/scrap/src/common/codec.rs b/libs/scrap/src/common/codec.rs
+--- a/libs/scrap/src/common/codec.rs
++++ b/libs/scrap/src/common/codec.rs
+@@ -61,6 +61,11 @@
+     fn new(cfg: EncoderCfg, i444: bool) -> ResultType<Self>
+     where
+         Self: Sized;
++
++    /// Return true only if the next submitted frame can start a new decoder chain.
++    fn request_keyframe(&mut self) -> bool {
++        false
++    }
+ 
+     fn encode_to_message(&mut self, frame: EncodeInput, ms: i64) -> ResultType<VideoFrame>;
+ 
+diff --git a/libs/scrap/src/common/vpxcodec.rs b/libs/scrap/src/common/vpxcodec.rs
+--- a/libs/scrap/src/common/vpxcodec.rs
++++ b/libs/scrap/src/common/vpxcodec.rs
+@@ -44,6 +44,7 @@
+ }
+ 
+ pub struct VpxEncoder {
++    force_keyframe: bool,
+     ctx: vpx_codec_ctx_t,
+     width: usize,
+     height: usize,
+@@ -171,6 +172,7 @@
+ 
+                 Ok(Self {
+                     ctx,
++                    force_keyframe: false,
+                     width: config.width as _,
+                     height: config.height as _,
+                     id: config.codec,
+@@ -182,7 +184,13 @@
+         }
+     }
+ 
++    fn request_keyframe(&mut self) -> bool {
++        self.force_keyframe = true;
++        true
++    }
++
+     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
++        let force_keyframe = self.force_keyframe;
+         let mut frames = Vec::new();
+         for ref frame in self
+             .encode(ms, input.yuv()?, STRIDE_ALIGN)
+@@ -195,6 +203,9 @@
+         }
+ 
+         // to-do: flush periodically, e.g. 1 second
++        if force_keyframe && !frames.iter().any(|f| f.key && !f.data.is_empty()) {
++            return Err(anyhow!("encoder missed recovery keyframe"));
++        }
+         if frames.len() > 0 {
+             Ok(VpxEncoder::create_video_frame(self.id, frames))
+         } else {
+@@ -263,12 +274,17 @@
+             data.as_ptr() as _,
+         ));
+ 
++        let flags = if std::mem::take(&mut self.force_keyframe) {
++            VPX_EFLAG_FORCE_KF
++        } else {
++            0
++        };
+         call_vpx!(vpx_codec_encode(
+             &mut self.ctx,
+             &image,
+             pts as _,
+             1, // Duration
+-            0, // Flags
++            flags as _,
+             VPX_DL_REALTIME as _,
+         ));
+ 
+diff --git a/libs/scrap/src/common/aom.rs b/libs/scrap/src/common/aom.rs
+--- a/libs/scrap/src/common/aom.rs
++++ b/libs/scrap/src/common/aom.rs
+@@ -49,6 +49,7 @@
+ }
+ 
+ pub struct AomEncoder {
++    force_keyframe: bool,
+     ctx: aom_codec_ctx_t,
+     width: usize,
+     height: usize,
+@@ -224,6 +225,7 @@
+                 webrtc::set_controls(&mut ctx, &c)?;
+                 Ok(Self {
+                     ctx,
++                    force_keyframe: false,
+                     width: config.width as _,
+                     height: config.height as _,
+                     i444,
+@@ -234,13 +236,22 @@
+         }
+     }
+ 
++    fn request_keyframe(&mut self) -> bool {
++        self.force_keyframe = true;
++        true
++    }
++
+     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
++        let force_keyframe = self.force_keyframe;
+         let mut frames = Vec::new();
+         for ref frame in self
+             .encode(ms, input.yuv()?, STRIDE_ALIGN)
+             .with_context(|| "Failed to encode")?
+         {
+             frames.push(Self::create_frame(frame));
++        }
++        if force_keyframe && !frames.iter().any(|f| f.key && !f.data.is_empty()) {
++            return Err(anyhow!("encoder missed recovery keyframe"));
+         }
+         if frames.len() > 0 {
+             Ok(Self::create_video_frame(frames))
+@@ -311,12 +322,17 @@
+         ));
+         let pts = webrtc::kTimeBaseDen / 1000 * ms;
+         let duration = webrtc::kTimeBaseDen / 1000;
++        let flags = if std::mem::take(&mut self.force_keyframe) {
++            AOM_EFLAG_FORCE_KF
++        } else {
++            0
++        };
+         call_aom!(aom_codec_encode(
+             &mut self.ctx,
+             &image,
+             pts as _,
+             duration as _, // Duration
+-            0,             // Flags
++            flags as _,
+         ));
+ 
+         Ok(EncodeFrames {
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -811,7 +811,13 @@
+         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
+         // one that never does is still switched away from by max_fail_times in handle_one_frame.
+         let resume = sp.is_option_true(OPTION_RESUME);
+-        if (resume || sp.is_option_true(OPTION_REFRESH))
++        let refresh = sp.is_option_true(OPTION_REFRESH);
++        // Reuse a warm software encoder when the next capture is fresh.
++        // Hardware, static desktops and codec errors retain the full restart.
++        let force_keyframe = resume && !refresh && encoder_warmed_up && encoder.request_keyframe();
++        if force_keyframe {
++            sp.set_option_bool(OPTION_RESUME, false);
++        } else if (resume || refresh)
+             && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
+         {
+             if vs.source.is_monitor() {
+@@ -982,6 +988,9 @@
+                             (encoded - converted).as_micros() as u64,
+                         ]);
+                     }
++                    if force_keyframe && result.send_conn_ids.is_empty() {
++                        return Ok(true);
++                    }
+                     static_refresh.on_frame_encoded(&result);
+                     frame_controller.set_send(now, result.send_conn_ids);
+                     send_counter += 1;
+@@ -1000,6 +1009,7 @@
+         };
+ 
+         match res {
++            Err(ref e) if force_keyframe && e.kind() == WouldBlock => return Ok(true),
+             Err(ref e) if e.kind() == WouldBlock => {
+                 #[cfg(windows)]
+                 if dxgi_recovery_started

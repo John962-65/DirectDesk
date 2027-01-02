@@ -19,7 +19,7 @@ REGISTRY_STREAM = "\u4840\u421b\u432a\u45f6\u4735"
 
 
 def validate_endpoint(endpoint, first, last):
-    if not isinstance(endpoint, str):
+    if not isinstance(endpoint, str) or "%" in endpoint:
         raise ValueError("Expected an endpoint")
     match = re.fullmatch(r"(\[[0-9A-Fa-f:.]+\]|[^:]+):([0-9]{1,5})", endpoint)
     if not match or not first <= int(match[2]) <= last:
@@ -42,8 +42,17 @@ def profile_text(raw):
         raise ValueError("Expected a server, public signing key and optional relay")
     validate_endpoint(profile.get("server"), 3, 65534)
     relay = profile.get("relay", "")
-    if relay != "":
-        validate_endpoint(relay, 1, 65535)
+    if not isinstance(relay, str):
+        raise ValueError("Expected a relay list")
+    if relay:
+        nodes = {}
+        for item in re.split("[,，]", relay):
+            endpoint = item.strip()
+            validate_endpoint(endpoint, 1, 65535)
+            nodes.setdefault(endpoint.lower(), endpoint)
+            if len(nodes) > 6:
+                raise ValueError("At most six distinct relays are supported")
+        profile["relay"] = ",".join(nodes.values())
     key = profile.get("key")
     if not isinstance(key, str):
         raise ValueError("Expected a public key")
@@ -100,10 +109,17 @@ def import_table(msi, name, rows):
     run("msibuild", msi, "-i", data)
 
 
-def customize(source, profile, target):
+def registry_settings(raw):
     # Registry.Value is an MSI formatted string. Preserve IPv6 brackets as
     # JSON escapes so Windows Installer cannot expand them as properties.
-    settings = profile_text(profile.read_bytes()).translate({ord("["): r"\u005b", ord("]"): r"\u005d"})
+    settings = profile_text(raw).translate({ord("["): r"\u005b", ord("]"): r"\u005d"})
+    if len(settings.encode()) > 1024:
+        raise ValueError("The installed directory profile exceeds 1024 bytes")
+    return settings
+
+
+def customize(source, profile, target):
+    settings = registry_settings(profile.read_bytes())
     if source.resolve() == target.resolve() or source.suffix.lower() != ".msi":
         raise ValueError("Choose separate input and output MSI files")
     if target.suffix.lower() != ".msi" or target.exists():

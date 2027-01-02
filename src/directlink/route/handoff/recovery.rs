@@ -24,8 +24,14 @@ const PULSE: Duration = Duration::from_millis(30);
 // A legacy peer echoes this standby challenge unchanged.
 const HEALTH: u64 = 1 << 63;
 const RECEIVING: u64 = 1 << 62;
+// A legacy viewer simply echoes this ordinary probe. Only a host sending
+// it on an authenticated standby can opt into a bounded RETURN payload.
+const INPUT_BARRIER: u64 = 1 << 61;
+const MAX_BARRIER_PAYLOAD: usize = 4096;
 const QUICK_GAP: Duration = Duration::from_millis(105);
-const VIDEO_WINDOW: Duration = Duration::from_millis(175);
+// A 12 FPS software stream needs 250 ms for four changed frames. Keep
+// the separate freshness test so a recent animation cannot arm an idle link.
+const VIDEO_WINDOW: Duration = Duration::from_millis(340);
 const MOTION_SAMPLES: usize = 4;
 const STALL: Duration = Duration::from_millis(900);
 // Allow a one-second burst plus a low-RTT SCTP retry and a missed pulse.
@@ -109,10 +115,7 @@ impl Liveness {
         self.observe_video(data, now);
         // Mouse (10), key (15), touch (26). The encoder keeps refreshing
         // an idle screen even when both directions are temporarily silent.
-        let input = matches!(
-            data,
-            [0x52 | 0x7a, ..] | [0xd2, 0x01, ..] | [0xda, 0x02, ..]
-        );
+        let input = reliable_input(data) || matches!(data, [0xda, 0x02, ..]);
         // A changing desktop also needs fast recovery during a complete
         // outage. Count new media only after two missed heartbeats, keeping
         // the longer grace period for idle links with a frame in flight.
@@ -291,6 +294,10 @@ fn ephemeral(data: &[u8]) -> bool {
     matches!(data, [0x32 | 0x5a, ..] | [0xda, 0x02, ..])
 }
 
+fn reliable_input(data: &[u8]) -> bool {
+    matches!(data, [0x52 | 0x7a, ..] | [0xd2, 0x01, ..])
+}
+
 fn clipboard(data: &[u8]) -> bool {
     // Message.clipboard (16) and multi_clipboards (28), length-delimited.
     matches!(data, [0x82 | 0xe2, 0x01, ..])
@@ -336,6 +343,60 @@ impl Journal {
             self.pending.push_back((self.sent, data));
         }
         Some(frame)
+    }
+
+    // Send a prefix of the journal with the viewer's barrier. Keep it in the
+    // journal until the host confirms delivery. On crossed barriers, the host
+    // has already sent its final count and the ordinary replay wins instead.
+    fn return_packet(&self, allow_input: bool) -> Bytes {
+        let mut payload = BytesMut::new();
+        let mut has_input = false;
+        if allow_input {
+            for (seq, record) in &self.pending {
+                if record.is_empty() || payload.len() + 10 + record.len() > MAX_BARRIER_PAYLOAD {
+                    break;
+                }
+                payload.put_u64(*seq);
+                payload.put_u16(record.len() as u16);
+                payload.extend_from_slice(record);
+                has_input |= reliable_input(record);
+            }
+        }
+        envelope(
+            RETURN,
+            self.delivered,
+            if has_input { &payload } else { &[] },
+        )
+    }
+
+    // Direct reads stop at RETURN. A missing ACK can leave an event in both
+    // transports. Advance the receipt only for newly queued records, so a busy
+    // desktop still receives the remaining suffix via normal replay.
+    fn accept_prefix(
+        &mut self,
+        mut payload: BytesMut,
+        incoming: &mpsc::Sender<BytesMut>,
+    ) -> ResultType<()> {
+        let mut previous = 0;
+        while !payload.is_empty() {
+            ensure!(payload.len() >= 10, "truncated recovery prefix");
+            let sequence = payload.get_u64();
+            let len = usize::from(payload.get_u16());
+            ensure!(
+                sequence > previous && len > 0 && len <= payload.len(),
+                "invalid recovery prefix"
+            );
+            previous = sequence;
+            let data = payload.split_to(len);
+            ensure!(!ephemeral(&data), "unexpected media in recovery prefix");
+            if sequence > self.delivered {
+                if incoming.try_send(data).is_err() {
+                    break;
+                }
+                self.delivered = sequence;
+            }
+        }
+        Ok(())
     }
 
     fn acknowledge(&mut self, count: u64) -> ResultType<()> {
@@ -453,15 +514,21 @@ async fn start_paths(
     }
 }
 
-async fn control(relay: &mut Stream) -> ResultType<(u8, u64)> {
+async fn control(relay: &mut Stream) -> ResultType<(u8, u64, BytesMut)> {
     let mut record = super::packet(relay).await?;
-    ensure!(record.len() == 9, "invalid standby packet");
-    Ok((record.get_u8(), record.get_u64()))
+    ensure!(
+        record.len() == 9
+            || ((10..=9 + MAX_BARRIER_PAYLOAD).contains(&record.len()) && record[0] == RETURN),
+        "invalid standby packet"
+    );
+    Ok((record.get_u8(), record.get_u64(), record))
 }
 
 async fn read_barrier(relay: &mut Stream) -> ResultType<u64> {
     loop {
-        let (kind, value) = control(relay).await?;
+        // Our final delivery count is already on the wire. Discard any
+        // crossed prefix: the peer will replay past the count we sent.
+        let (kind, value, _) = control(relay).await?;
         match kind {
             RETURN => return Ok(value),
             PROBE | REPLY => continue,
@@ -485,6 +552,10 @@ async fn run(
 ) -> ResultType<Stream> {
     let host = started.is_none();
     let (mut backup, first) = start_paths(&mut relay, &incoming, host, direct.next()).await;
+    if host && backup {
+        backup = send_control(&mut relay, PROBE, INPUT_BARRIER).await;
+    }
+    let mut allow_input = false;
     let mut health = Liveness::new(Instant::now());
     let mut quality = Quality::default();
     let mut journal = Journal::default();
@@ -519,17 +590,24 @@ async fn run(
             }
             result = control(&mut relay), if backup => {
                 match result {
-                    Ok((RETURN, ack)) => {
+                    Ok((RETURN, ack, prefix)) => {
+                        journal.acknowledge(ack)?;
+                        ensure!(host || prefix.is_empty(), "unexpected recovery prefix");
+                        journal.accept_prefix(prefix, &incoming)?;
                         peer_return = Some(ack);
                         break "peer_requested";
                     }
-                    Ok((PROBE, seq)) => {
+                    Ok((PROBE, seq, _)) => {
+                        if !host && seq == INPUT_BARRIER {
+                            allow_input = true;
+                            continue;
+                        }
                         let Some(answer) = health.answer(seq, Instant::now()) else {
                             break "peer_missing_records";
                         };
                         backup = send_control(&mut relay, REPLY, answer).await;
                     }
-                    Ok((REPLY, seq)) => {
+                    Ok((REPLY, seq, _)) => {
                         health.reply(seq);
                         if health.stalled(Instant::now()) {
                             break "interactive_stall";
@@ -652,7 +730,11 @@ async fn run(
     drop(incoming);
     timeout(RESUME_LIMIT, async {
         relay
-            .send_raw(envelope(RETURN, journal.delivered, &[]).to_vec())
+            .send_raw(
+                journal
+                    .return_packet(allow_input && peer_return.is_none())
+                    .to_vec(),
+            )
             .await?;
         let ack = match peer_return {
             Some(ack) => ack,
@@ -748,6 +830,22 @@ mod tests {
             path.observe_video(&[0x32; 150], last + i * PULSE);
         }
         assert!(!path.stalled(last + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn slow_video_uses_the_fast_barrier_only_while_frames_are_fresh() {
+        let now = Instant::now();
+        let mut path = Liveness::new(now);
+        for i in 0..4 {
+            let at = now + Duration::from_millis(85 * i);
+            path.observe_video(&[0x32; 512], at);
+            path.progress(at);
+        }
+        let last = now + Duration::from_millis(255);
+        assert!(!path.stalled(last + 2 * PULSE));
+        assert!(path.stalled(last + 3 * PULSE));
+        path.progress(last + Duration::from_millis(70));
+        assert!(!path.stalled(last + Duration::from_millis(300)));
     }
 
     #[test]
@@ -854,6 +952,76 @@ mod tests {
             assert!(!quality.reply(stale, fast));
             assert_eq!(quality.reply(current, fast), index == 3);
         }
+    }
+
+    #[test]
+    fn early_input_ack_is_exactly_the_prefix_delivered_to_the_desktop() {
+        let mut viewer = Journal::default();
+        for data in [
+            b"\x7adown".as_slice(),
+            b"\x5aaudio",
+            b"\x7aup",
+            b"\x52click",
+        ] {
+            viewer.record(Bytes::from_static(data), true).unwrap();
+        }
+        // A direct key-down already arrived, but its ACK was lost.
+        let mut host = Journal {
+            delivered: 1,
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(1);
+        assert_eq!(viewer.return_packet(false).len(), 9);
+        let mut batch = BytesMut::from(viewer.return_packet(true).as_ref());
+        batch.advance(9);
+        host.accept_prefix(batch, &tx).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), b"\x7aup"[..]);
+        assert_eq!(host.delivered, 3);
+        viewer.acknowledge(host.delivered).unwrap();
+        // The queue filled. The subsequent click is still replayed normally.
+        assert_eq!(viewer.pending.len(), 1);
+        assert_eq!(viewer.pending[0].1.as_ref(), b"\x52click");
+    }
+
+    #[tokio::test]
+    async fn simultaneous_return_replays_from_the_original_final_count() {
+        let (mut viewer, mut host) = tcp_pair().await;
+        let mut journal = Journal::default();
+        journal
+            .record(Bytes::from_static(b"\x7akey"), true)
+            .unwrap();
+        host.send_raw(envelope(RETURN, 0, &[]).to_vec())
+            .await
+            .unwrap();
+        viewer
+            .send_raw(journal.return_packet(true).to_vec())
+            .await
+            .unwrap();
+        assert_eq!(read_barrier(&mut host).await.unwrap(), 0);
+        journal
+            .acknowledge(read_barrier(&mut viewer).await.unwrap())
+            .unwrap();
+        assert_eq!(journal.pending.len(), 1);
+    }
+
+    #[test]
+    fn recovery_prefix_is_bounded_and_cannot_skip_a_large_clipboard() {
+        let mut viewer = Journal::default();
+        let mut data = vec![0x82; MAX_BARRIER_PAYLOAD];
+        data[1] = 1;
+        viewer.record(Bytes::from(data), true).unwrap();
+        viewer
+            .record(Bytes::from_static(b"\x52mouse"), true)
+            .unwrap();
+        assert_eq!(viewer.return_packet(true).len(), 9);
+        viewer.acknowledge(1).unwrap();
+        assert!(viewer.return_packet(true).len() > 9);
+        let mut host = Journal::default();
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(host
+            .accept_prefix(BytesMut::from(&b"short"[..]), &tx)
+            .is_err());
+        assert_eq!(host.delivered, 0);
     }
 
     #[test]

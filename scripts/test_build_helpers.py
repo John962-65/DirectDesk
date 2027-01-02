@@ -90,6 +90,22 @@ class WindowsInstallState(unittest.TestCase):
             with self.subTest(fields=list(extra)), self.assertRaises(ValueError):
                 configure_id_msi.profile_text(json.dumps({**profile, **extra}))
 
+    def test_guest_relay_pool_matches_desktop_and_survives_msi_formatting(self):
+        def settings(relay):
+            profile = {"server": "id.example.org:22116", "key": base64.b64encode(bytes(range(32))).decode(),
+                       "relay": relay}
+            return configure_id_msi.registry_settings(json.dumps(profile))
+
+        nodes = [f"relay{i}.invalid:8443" for i in range(5)] + ["[2001:db8::4]:1234"]
+        value = settings("， ".join(nodes) + ",RELAY1.invalid:8443")
+        self.assertNotIn("[", value)
+        self.assertEqual(json.loads(value)["relay"], ",".join(nodes))
+        overlong = ",".join(f"{'a' * 60}.{'b' * 60}.{'c' * 60}.{i}.invalid:80" for i in range(6))
+        for invalid in (",".join(nodes + ["extra.invalid:80"]), "a.invalid:80,", "a.invalid:80,bad",
+                        "[fe80::1%1]:1234", "a.invalid:80,[INSTALLDIR]:80", overlong):
+            with self.subTest(relay=invalid), self.assertRaises(ValueError):
+                settings(invalid)
+
     def test_registry_order_uses_numeric_string_ids(self):
         # The rc.6 installer reuses ID 3 after keys 589 and 593. FileCost
         # rejects the appended row with error 2211 even if the text exports match.

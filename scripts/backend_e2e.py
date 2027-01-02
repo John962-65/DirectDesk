@@ -170,9 +170,18 @@ class Instance:
 
     def exit(self):
         self.call("fixture_exit")
-        code = self.child.wait(timeout=20)
-        if code:
-            raise RuntimeError(f"test instance exited with status {code}")
+        try:
+            code = self.child.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            code = None
+        if code != 0:
+            # Avoid embedding raw native logs or subprocess arguments in CI.
+            fd = self.errors.fileno()
+            tail = os.pread(fd, 8192, max(0, os.fstat(fd).st_size - 8192))
+            phases = re.findall(rb"fixture shutdown: (listener|sessions|transport|capture|worker|complete)\b", tail)
+            phase = phases[-1].decode() if phases else "unknown"
+            outcome = "timed out" if code is None else f"exited with status {code}"
+            raise RuntimeError(f"fixture shutdown {outcome} during {phase}")
 
 
 def release_check(fd, timeout=10):

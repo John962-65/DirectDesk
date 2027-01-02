@@ -425,14 +425,64 @@ mod isolated {
         Ok(())
     }
 
+    // Keep the last server handle on the fixture thread. Its destructor joins
+    // capture and input threads, which must not block the sole Tokio worker.
+    struct IdService {
+        runtime: tokio::runtime::Runtime,
+        listener: tokio::task::JoinHandle<ResultType<()>>,
+        server: crate::server::ServerPtr,
+    }
+
+    impl IdService {
+        fn stop(self) -> ResultType<()> {
+            use std::time::{Duration, Instant};
+
+            self.listener.abort();
+            match self.runtime.block_on(self.listener) {
+                Err(e) if e.is_cancelled() => {}
+                result => result??,
+            }
+            eprintln!("fixture shutdown: sessions");
+            // Only desktop and camera connections subscribe to Server services.
+            // File transfers have their own manager and can outlive the last drop.
+            use crate::server::{AuthConnType, AUTHED_CONNS};
+            self.server.write().unwrap().close_connections();
+            let transfers: Vec<_> = AUTHED_CONNS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.conn_type == AuthConnType::FileTransfer)
+                .map(|c| c.conn_id)
+                .collect();
+            for id in transfers {
+                crate::ui_cm_interface::close(id);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while AUTHED_CONNS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c.conn_type, AuthConnType::Remote | AuthConnType::ViewCamera))
+            {
+                ensure!(Instant::now() < deadline, "fixture session did not drain");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            eprintln!("fixture shutdown: transport");
+            drop(self.runtime);
+            ensure!(
+                AUTHED_CONNS.lock().unwrap().is_empty(),
+                "fixture session survived shutdown"
+            );
+            eprintln!("fixture shutdown: capture");
+            drop(self.server);
+            Ok(())
+        }
+    }
+
     // Exercise the real signed-ID exchange inside the private desktop fixture.
     // In the native race the relay connects first. Only then release
     // the other, signed TCP result from the same ID service.
-    fn id_service(
-        race: bool,
-        nat: bool,
-        override_relay: bool,
-    ) -> ResultType<(Value, tokio::runtime::Runtime)> {
+    fn id_service(race: bool, nat: bool, override_relay: bool) -> ResultType<(Value, IdService)> {
         use hbb_common::{
             config::Config,
             rendezvous_proto::{IdPk, RelayResponse, RendezvousMessage},
@@ -470,20 +520,33 @@ mod isolated {
         response.set_pk(sign::sign(&identity.write_to_bytes()?, &sk).into());
         let mut reply = RendezvousMessage::new();
         reply.set_relay_response(response);
-        // The fixture owns this runtime. Dropping it releases the last Server
-        // handles and joins video services before process-wide codec teardown.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()?;
-        runtime.spawn(serve_ids(directory, relay, reply, race.then_some(direct)));
+        let server = {
+            let _entered = runtime.enter();
+            crate::server::new()
+        };
+        let listener = runtime.spawn(serve_ids(
+            server.clone(),
+            directory,
+            relay,
+            reply,
+            race.then_some(direct),
+        ));
         Ok((
             json!({"port":port, "relay":endpoint.port(), "direct": direct_port, "authority":crate::encode64(pk.0)}),
-            runtime,
+            IdService {
+                runtime,
+                listener,
+                server,
+            },
         ))
     }
 
     async fn serve_ids(
+        server: crate::server::ServerPtr,
         directory: std::net::TcpListener,
         relay: std::net::TcpListener,
         reply: hbb_common::rendezvous_proto::RendezvousMessage,
@@ -497,7 +560,6 @@ mod isolated {
         };
         let directory = tokio::net::TcpListener::from_std(directory)?;
         let relay = tokio::net::TcpListener::from_std(relay)?;
-        let server = crate::server::new();
         let mut punch = None;
         let relay_started = Arc::new(tokio::sync::Notify::new());
         if let Some(direct) = direct {
@@ -651,7 +713,7 @@ mod isolated {
         let mut lines = BufReader::new(stream.try_clone()?).lines();
         let mut held = None;
         let mut ice = None;
-        let mut directory_runtime = None;
+        let mut directory_service = None;
         let wall_start = std::time::SystemTime::now();
         let monotonic_start = std::time::Instant::now();
         while let Some(line) = lines.next().transpose()? {
@@ -777,9 +839,9 @@ mod isolated {
                     } else {
                         LocalConfig::set_option("enable-webrtc".into(), "N".into());
                     }
-                    let (directory, runtime) =
+                    let (directory, service) =
                         id_service(q["race"] == true, nat, q["override_relay"] == true)?;
-                    directory_runtime = Some(runtime);
+                    directory_service = Some(service);
                     if nat && q["tcp_observer"] == true {
                         let port = directory["port"].as_u64().context("directory port")?;
                         Config::set_option(
@@ -854,8 +916,14 @@ mod isolated {
                 break;
             }
         }
-        drop(directory_runtime);
+        eprintln!("fixture shutdown: listener");
+        let stopped = directory_service.map(IdService::stop).transpose();
+        if stopped.is_ok() {
+            eprintln!("fixture shutdown: worker");
+        }
         worker::shutdown();
+        stopped?;
+        eprintln!("fixture shutdown: complete");
         Ok(())
     }
 }

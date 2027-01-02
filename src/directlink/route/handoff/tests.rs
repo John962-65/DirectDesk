@@ -38,6 +38,50 @@ async fn sockets() -> ResultType<(Stream, Stream)> {
 }
 
 #[test]
+fn software_recovery_produces_a_fresh_keyframe_once() {
+    use scrap::{
+        aom::AomEncoderConfig,
+        codec::{Encoder, EncoderCfg},
+        vpxcodec::{VpxEncoderConfig, VpxVideoCodecId},
+        EncodeInput,
+    };
+    let vpx = |codec| {
+        EncoderCfg::VPX(VpxEncoderConfig {
+            width: 128,
+            height: 128,
+            quality: 1.0,
+            codec,
+            keyframe_interval: None,
+        })
+    };
+    let av1 = EncoderCfg::AOM(AomEncoderConfig {
+        width: 128,
+        height: 128,
+        quality: 1.0,
+        keyframe_interval: None,
+    });
+    for config in [vpx(VpxVideoCodecId::VP8), vpx(VpxVideoCodecId::VP9), av1] {
+        let mut encoder = Encoder::new(config.clone(), false).unwrap();
+        let pixels = vec![128; 128 * 128 * 3 / 2];
+        for i in 0..4 {
+            if i == 2 {
+                assert!(encoder.request_keyframe());
+            }
+            let frame = encoder
+                .encode_to_message(EncodeInput::YUV(&pixels), i * 33)
+                .unwrap();
+            let mut message = Message::new();
+            message.set_video_frame(frame);
+            assert_eq!(
+                is_keyframe(&message),
+                i == 0 || i == 2,
+                "{config:?} frame {i}"
+            );
+        }
+    }
+}
+
+#[test]
 fn latency_has_a_small_margin_and_a_hard_cap() {
     for (relay, limit) in [(0, 75), (10, 30), (100, 125), (280, 300), (u32::MAX, 300)] {
         assert!(acceptable(relay, limit));

@@ -14,7 +14,10 @@ SERVERS = ("test.invalid:22116", "updated.invalid:22116")
 
 
 def profile(server):
-    return {"server": server, "key": base64.b64encode(bytes(range(32))).decode()}
+    settings = {"server": server, "key": base64.b64encode(bytes(range(32))).decode()}
+    if server == SERVERS[1]:
+        settings["relay"] = "first.invalid:22117,second.invalid:22117,[2001:db8::1]:22117"
+    return settings
 
 
 def prepare(source, output):

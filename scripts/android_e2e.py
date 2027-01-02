@@ -44,7 +44,7 @@ def emulator():
 avd.ini.displayname=DirectDeskTest
 abi.type=x86_64
 hw.cpu.arch=x86_64
-hw.cpu.ncore=4
+hw.cpu.ncore=6
 hw.keyboard=yes
 hw.ramSize=4096
 hw.gpu.enabled=yes
@@ -63,15 +63,18 @@ hw.audioInput=no
     subprocess.run(["adb", "start-server"], capture_output=True, check=True)
     proc = subprocess.Popen([sdk / "emulator/emulator", "-avd", "ddtest", "-port", "5566",
                              "-no-window", "-no-audio", "-no-snapshot", "-no-metrics",
-                             "-no-boot-anim", "-gpu", "swiftshader_indirect", "-accel", "on",
+                             "-no-boot-anim", "-feature", "-Vulkan", "-gpu", "swiftshader_indirect", "-accel", "on",
                              "-camera-back", "none", "-camera-front", "none"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 420
         while time.monotonic() < deadline and proc.poll() is None:
-            if (adb("shell", "getprop", "sys.boot_completed", check=False).strip() == b"1"
-                    and adb("shell", "getprop", "init.svc.bootanim", check=False).strip() == b"stopped"):
-                break
+            # adbd may be online before the shell is usable on a cold boot.
+            # Keep the overall boot deadline while retrying read-only probes.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                if (adb("shell", "getprop", "sys.boot_completed", check=False, timeout=8).strip() == b"1"
+                        and adb("shell", "getprop", "init.svc.bootanim", check=False, timeout=8).strip() == b"stopped"):
+                    break
             time.sleep(2)
         else:
             raise RuntimeError("Android 14 emulator failed to boot")
@@ -94,7 +97,10 @@ def nodes():
     # accessibility tree from the previous screen.
     path = "/sdcard/dd-view.xml"
     shell("rm", "-f", path)
-    adb("shell", "uiautomator", "dump", path, check=False)
+    try:
+        adb("shell", "uiautomator", "dump", path, check=False, timeout=12)
+    except subprocess.TimeoutExpired:
+        return []
     xml = adb("exec-out", "cat", path, check=False)
     try:
         root = ET.fromstring(xml)
@@ -226,12 +232,21 @@ Gtk.main()
         subprocess.run(["xdotool", "windowfocus", "--sync", win], check=True, timeout=5)
         for label in ("Esc", "Tab", "Ctrl+A"):
             if label == "Ctrl+A":
-                tab = control("Tab")
+                tab = wait("shortcut row", lambda: control("Tab"), timeout=24)
                 _, top, _, bottom = map(int, re.findall(r"\d+", tab["bounds"]))
                 y = str((top + bottom) // 2)
-                shell("input", "touchscreen", "swipe", "510", y, "70", y, "110")
-                time.sleep(1)
-            activate(wait("mobile key " + label, lambda: control(label), timeout=10))
+                # The simulated fling distance depends on the frame rate.
+                # Start within the shortcut row and stop when the whole
+                # target is visible, even on a slow software renderer.
+                for _ in range(6):
+                    item = control(label)
+                    if item:
+                        left, _, right, _ = map(int, re.findall(r"\d+", item["bounds"]))
+                        if right - left > 65:
+                            break
+                    shell("input", "touchscreen", "swipe", "415", y, "105", y, "400")
+                    time.sleep(0.6)
+            activate(wait("mobile key " + label, lambda: control(label), timeout=30))
             assert select.select([app.stdout], [], [], 5)[0], "missing key " + label
             assert app.stdout.readline().strip() == label.encode(), "unexpected key"
     print("PASS Android Esc, Tab and Ctrl+A reached the isolated receiver", flush=True)
@@ -250,7 +265,7 @@ def check_session(host):
     field = control("password")
     assert field and len(field.get("text", "")) == len(password)
     del password
-    activate(control("OK"))
+    shell("input", "keyevent", "66")
     wait("first Android frame", lambda: shows((204, 38, 156)), timeout=50)
     subprocess.run(["xsetroot", "-solid", "#26b66f"], check=True)
     wait("second Android frame", lambda: shows((38, 182, 111)), timeout=15)
@@ -275,8 +290,9 @@ def check_session(host):
     before = cursor_x()
     shell("input", "touchscreen", "swipe", str(x), str(y), str(x - 120), str(y), "400")
     wait("touchpad moved remote pointer", lambda: cursor_x() < before - 25, timeout=8)
+    tree = wait("mobile control buttons", lambda: nodes(), timeout=30)
     for name in ("左键", "右键", "Esc", "Tab"):
-        assert control(name), "unreachable mobile control"
+        assert control(name, tree), "unreachable mobile control"
     check_keys()
     activate(wait("collapse DirectDesk touchpad", lambda: control("收起触控板"), timeout=12))
     print("PASS Android touchpad moved the remote pointer independently of absolute touch", flush=True)
