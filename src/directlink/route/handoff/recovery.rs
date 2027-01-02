@@ -53,13 +53,13 @@ const READY: &[u8] = b"DD standby 1";
 
 struct Liveness {
     received: Instant,
+    byte_progress: Option<u64>,
     challenge: u64,
     pending: bool,
     asymmetric: bool,
     pending_input: Option<u64>,
     motion_bytes: usize,
     recent_video: VecDeque<Instant>,
-    unconfirmed: Option<(u64, Instant)>,
     established: bool,
 }
 
@@ -67,13 +67,13 @@ impl Liveness {
     fn new(now: Instant) -> Self {
         Self {
             received: now,
+            byte_progress: None,
             challenge: HEALTH,
             pending: false,
             asymmetric: false,
             pending_input: None,
             motion_bytes: 0,
             recent_video: VecDeque::with_capacity(MOTION_SAMPLES),
-            unconfirmed: None,
             established: false,
         }
     }
@@ -84,6 +84,17 @@ impl Liveness {
         self.asymmetric = false;
         self.motion_bytes = 0;
         self.established = true;
+    }
+
+    // A keyframe can span multiple heartbeat intervals. Inspect partial
+    // reads before processing either a timeout or a standby reply.
+    fn observe_bytes(&mut self, current: Option<u64>, now: Instant) -> bool {
+        if self.byte_progress == current {
+            return false;
+        }
+        self.byte_progress = current;
+        self.progress(now);
+        true
     }
 
     // Track both viewing and sending. If the last ACK was lost, the
@@ -129,9 +140,6 @@ impl Liveness {
         if input {
             self.pending_input = Some(sequence);
         }
-        if input || data.first() == Some(&0x32) {
-            self.unconfirmed.get_or_insert((sequence, now));
-        }
     }
 
     fn acknowledge(&mut self, through: u64) {
@@ -140,9 +148,6 @@ impl Liveness {
             .is_some_and(|sequence| sequence <= through)
         {
             self.pending_input = None;
-        }
-        if self.unconfirmed.is_some_and(|(seq, _)| seq <= through) {
-            self.unconfirmed = None;
         }
     }
 
@@ -159,21 +164,15 @@ impl Liveness {
         Some(self.challenge)
     }
 
-    // A peer signaling silence over the authenticated standby while its
-    // direct records still arrive without acknowledging our input or frame
-    // has a one-way outage. Start the normal replay barrier in the reply's
-    // place. No reliable data is replayed until the final counts cross.
-    fn answer(&self, seq: u64, now: Instant) -> Option<u64> {
-        if seq & HEALTH == 0 || !self.established || self.age(now) >= 2 * PULSE {
-            return Some(seq);
+    // A delayed standby probe can cross a video burst that has already
+    // reached its destination. Only its originator can tell whether the
+    // receive gap is still open. Its challenge expires on byte progress.
+    fn answer(&self, seq: u64, now: Instant) -> u64 {
+        if seq & HEALTH != 0 && self.established && self.age(now) < 2 * PULSE {
+            seq | RECEIVING
+        } else {
+            seq
         }
-        if self
-            .unconfirmed
-            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= PULSE)
-        {
-            return None;
-        }
-        Some(seq | RECEIVING)
     }
 
     fn reply(&mut self, seq: u64) {
@@ -601,7 +600,7 @@ async fn run(
     let mut last_keep = Instant::now();
     // The marker on the relay can take longer than a direct round trip.
     let mut deadline = Instant::now() + Duration::from_secs(4);
-    let mut progress = direct.rx_progress();
+    health.byte_progress = direct.rx_progress();
     let mut oversized = None;
     let mut peer_return = None;
     direct.set_send_timeout(SILENCE.as_millis() as u64);
@@ -633,17 +632,19 @@ async fn run(
                             allow_input = true;
                             continue;
                         }
-                        let Some(answer) = health.answer(seq, Instant::now()) else {
-                            break "peer_missing_records";
-                        };
+                        let answer = health.answer(seq, Instant::now());
                         backup = send_control(&mut relay, REPLY, answer).await;
                     }
                     Ok((REPLY, seq, _)) => {
+                        let now = Instant::now();
+                        if health.observe_bytes(direct.rx_progress(), now) {
+                            deadline = now + SILENCE;
+                        }
                         health.reply(seq);
-                        if health.stalled(Instant::now()) {
+                        if health.stalled(now) {
                             break "interactive_stall";
                         }
-                        if quality.reply(seq, Instant::now()) {
+                        if quality.reply(seq, now) {
                             break "faster_relay";
                         }
                     }
@@ -680,7 +681,7 @@ async fn run(
                 if let Some(started) = started.take() {
                     let _ = started.send(());
                 }
-                progress = direct.rx_progress();
+                health.byte_progress = direct.rx_progress();
                 deadline = Instant::now() + SILENCE;
                 continue;
             }
@@ -694,13 +695,8 @@ async fn run(
                 frame
             }
             _ = tokio::time::sleep_until(health.next_check(deadline)), if backup => {
-                // A fragmented keyframe can take several pulses to complete.
-                // Recheck actual byte progress before acting on silence.
                 let now = Instant::now();
-                let current = direct.rx_progress();
-                if current != progress {
-                    health.progress(now);
-                    progress = current;
+                if health.observe_bytes(direct.rx_progress(), now) {
                     deadline = now + SILENCE;
                 } else if now >= deadline {
                     break "no_progress";
@@ -716,11 +712,9 @@ async fn run(
                 continue;
             }
             _ = tick.tick() => {
-                let current = direct.rx_progress();
-                if current != progress {
-                    health.progress(Instant::now());
-                    progress = current;
-                    deadline = Instant::now() + SILENCE;
+                let now = Instant::now();
+                if health.observe_bytes(direct.rx_progress(), now) {
+                    deadline = now + SILENCE;
                 }
                 if !writes.is_empty() {
                     continue;
@@ -829,7 +823,7 @@ mod tests {
         assert!(!rx.stalled(gap + QUICK_GAP));
         let mut peer = Liveness::new(now);
         peer.progress(gap + QUICK_GAP);
-        rx.reply(peer.answer(next, gap + QUICK_GAP).unwrap());
+        rx.reply(peer.answer(next, gap + QUICK_GAP));
         assert!(rx.stalled(gap + QUICK_GAP));
         for event in [&[0x52][..], &[0x7a], &[0xd2, 1]] {
             rx.progress(now);
@@ -921,22 +915,33 @@ mod tests {
     }
 
     #[test]
-    fn one_way_barrier_needs_fresh_inbound_and_unacknowledged_output() {
-        let now = Instant::now();
-        let mut path = Liveness::new(now);
-        path.progress(now);
-        let later = now + 3 * PULSE;
-        for data in [&[0x7a][..], &[0x32]] {
-            path.sent(data, 5, now);
-            assert_eq!(path.answer(HEALTH, later), Some(HEALTH));
-            path.progress(later);
-            path.acknowledge(4);
-            assert_eq!(path.answer(7, later), Some(7));
-            assert_eq!(path.answer(HEALTH, later), None);
-            path.acknowledge(5);
-            assert_eq!(path.answer(HEALTH, later), Some(HEALTH | RECEIVING));
-            path.progress(now);
-        }
+    fn delayed_standby_probe_cannot_retire_a_busy_video_path() {
+        let start = Instant::now();
+        let mut viewer = Liveness::new(start);
+        let mut host = Liveness::new(start);
+        viewer.progress(start);
+        host.progress(start);
+        let seq = viewer.probe(start + 2 * PULSE).unwrap();
+        host.sent(&[0x32; 1024], 5, start);
+        let later = start + 3 * PULSE;
+        host.progress(later);
+        assert_eq!(host.answer(7, later), 7);
+        let answer = host.answer(seq, later);
+        assert_eq!(answer, seq | RECEIVING);
+        assert_eq!(host.answer(seq, later + 2 * PULSE), seq);
+
+        // The delayed video arrives before its older standby reply.
+        assert!(viewer.observe_bytes(Some(128), later));
+        assert!(!viewer.observe_bytes(Some(128), later + PULSE));
+        viewer.reply(answer);
+        assert!(!viewer.stalled(later + QUICK_GAP));
+
+        // With a fresh unanswered gap the same signal confirms a one-way cut.
+        let probe_at = later + 2 * PULSE;
+        let next = viewer.probe(probe_at).unwrap();
+        host.progress(probe_at);
+        viewer.reply(host.answer(next, probe_at));
+        assert!(viewer.stalled(later + QUICK_GAP));
     }
 
     async fn tcp_pair() -> (Stream, Stream) {
