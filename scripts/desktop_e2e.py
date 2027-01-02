@@ -1332,7 +1332,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             if ice:
                 options += f'ice-servers = "{servers}"\n'
             (client_config / "directdesk" / "DirectDesk2.toml").write_text(options)
-        if id_mode == "ice-nat-quality" and video:
+        nvenc_recovery = id_mode == "ice-nat-recovery" and "DIRECTDESK_LAB_REQUIRE_HW" in os.environ
+        if (id_mode == "ice-nat-quality" and video) or nvenc_recovery:
             # Force the same codec for each controlled RTT comparison.
             test_peers = client_config / "directdesk/peers"
             test_peers.mkdir(exist_ok=True)
@@ -1972,6 +1973,10 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                     check_file_clipboard(screen, win, remote_display, root)
                     assert screen.find("直连", exact=True)
                     idle = standby_bytes()
+                    if nvenc_recovery:
+                        screen.wait("NVENC after display and 4:4:4 changes",
+                                    lambda: host.call("fixture_encoder")["encoder"].endswith("_nvenc"))
+                        refreshes = host.call("fixture_encoder")["intra_refreshes"]
                     from video_bench import animation, recovery_marker
                     painted = stack.enter_context(recovery_marker(win))
                     for side in ("client", "host", "both", "motion"):
@@ -2025,6 +2030,9 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                         screen.see("中继", exact=True)
                         assert elapsed is not None
                         assert windows() == [win] and not screen.find("输入访问密码")
+                        if nvenc_recovery:
+                            count = host.call("fixture_encoder")["intra_refreshes"]
+                            assert count > refreshes, f"{side} outage rebuilt NVENC or missed the IDR"
                         verify_resumed_relay(idle)
                         nat_lab.allow_peer_traffic()
                         run(["xsetroot", "-display", remote_display, "-solid", "#29b53d"])
@@ -2032,6 +2040,12 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                         idle = standby_bytes()
                         check_pointer("recovered")
                         assert 0 <= standby_bytes() - idle <= 256
+                        if nvenc_recovery:
+                            stats = host.call("fixture_encoder")
+                            assert stats["encoder"].endswith("_nvenc")
+                            refreshes = stats["intra_refreshes"]
+                            assert refreshes > count, f"{side} direct preview rebuilt NVENC or missed the IDR"
+                            print("PASS NVENC recovery keyframes", refreshes, flush=True)
                         print(f"PASS {side} outage, relay video confirmed in {elapsed:.2f}s, "
                               "return to direct without login", flush=True)
                 print(f"PASS {id_mode} keeps real video and mouse input in the original guest session", flush=True)
@@ -2584,8 +2598,8 @@ def main():
         args.nvidia = not args.vaapi
     if args.outage and (args.id_mode or args.service or args.video or args.nvidia):
         p.error("--outage runs a standalone three-node scenario")
-    if args.nvidia and args.id_mode not in (None, "late", "ice-nat-quality"):
-        p.error("--nvidia supports device card, late and ice-nat-quality ID tests")
+    if args.nvidia and args.id_mode not in (None, "late", "ice-nat-quality", "ice-nat-recovery"):
+        p.error("--nvidia supports device card, late, ice-nat-quality and ice-nat-recovery tests")
     if args.service and (args.nvidia or args.id_mode not in (None, "paired", "trusted", "late")):
         p.error("--service supports standalone attachment or the paired, trusted and late ID modes")
     binary, bundle = args.test_binary.resolve(strict=True), args.bundle.resolve(

@@ -45,6 +45,10 @@ Use `--video-seconds 45` to collect 45 samples per preset, up to 20 seconds of f
 
 On native desktop OpenGL with an NVIDIA driver, CUDA maps the two video textures for a device-side copy. When registration fails, the viewer can stage packed NV12 in one reusable pixel unpack buffer up to 12.66 MiB per active renderer. Check playback after switching between 1080p, 4K and a rotated display. A failed mapping retries the current frame with direct plane uploads. Intel, software OpenGL and OpenGL ES use direct plane uploads. The Xvfb checks exercise the software path. For NVIDIA performance measurements, verify the viewer's OpenGL renderer as well as the video codec.
 
+On NVIDIA Linux X11 hosts, the H.264 and HEVC encoders can pin the two completed X11 slots and upload the changed rectangle into a writable CUDA surface. The first upload, a replaced surface and an invalid rectangle all require a full frame. On the same host, run `cargo test --locked --release -p scrap --features hwcodec --lib -- --ignored nvenc_recovery_frame_decodes_without_history` in `build/rustdesk`. The test drops earlier packets, decodes each requested IDR with a fresh decoder, and checks the updated pixels and static background.
+
+From the repository root, run `python3 scripts/desktop_e2e.py <librustdesk-test-binary> <release-bundle> --id-mode ice-nat-recovery --relay-delay-ms 50 --nvidia` to check that the same NVENC instance supplies independent frames on both failover and direct preview. Recording and encoders without forced IDR support retain the restart path.
+
 The fullscreen check leaves a live video tab in the background and closes the application with Alt+F4. The viewer must exit successfully within eight seconds and release its standby connection. Use the following variant to exercise the private UDP path with NVDEC. It checks the same exit while a decoder is active and waits for both EasyTier processes by their own PID handles. The regular device-card check covers leaving and rejoining a network.
 
 ```sh

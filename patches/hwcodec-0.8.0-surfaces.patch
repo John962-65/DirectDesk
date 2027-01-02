@@ -330,3 +330,86 @@ diff --git a/src/ffmpeg_ram/encode.rs b/src/ffmpeg_ram/encode.rs
 +            Ok(std::mem::take(&mut *self.frames))
          }
      }
+diff --git a/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp b/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp
+--- a/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp
++++ b/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp
+@@ -133,6 +133,8 @@
+   AVPixelFormat hw_pixfmt_ = AV_PIX_FMT_NONE;
+   AVBufferRef *hw_device_ctx_ = NULL;
+   AVFrame *hw_frame_ = NULL;
++  bool supports_idr_ = false;
++  bool request_idr_ = false;
+ #if defined(__linux__) && !defined(__ANDROID__)
+   bool x11_complete_ = false;
+ #endif
+@@ -280,6 +282,10 @@
+     util_encode::set_gpu(c_->priv_data, name_, gpu_);
+     util_encode::force_hw(c_->priv_data, name_);
+     util_encode::set_others(c_->priv_data, name_);
++    // A recovery I-picture must start a new prediction chain. Opt in only
++    // when this encoder explicitly supports forcing an IDR.
++    supports_idr_ = (name_ == "h264_nvenc" || name_ == "hevc_nvenc") &&
++                    av_opt_set_int(c_->priv_data, "forced-idr", 1, 0) == 0;
+     if (name_.find("mediacodec") != std::string::npos) {
+       if (mc_name_.length() > 0) {
+         LOG_INFO(std::string("mediacodec codec_name: ") + mc_name_);
+@@ -435,7 +441,14 @@
+     int ret;
+     bool encoded = false;
+     frame->pts = ms;
+-    if ((ret = avcodec_send_frame(c_, frame)) < 0) {
++    const bool recovery = request_idr_;
++    request_idr_ = false;
++    if (recovery)
++      frame->pict_type = AV_PICTURE_TYPE_I;
++    ret = avcodec_send_frame(c_, frame);
++    if (recovery)
++      frame->pict_type = AV_PICTURE_TYPE_NONE;
++    if (ret < 0) {
+       LOG_ERROR(std::string("avcodec_send_frame failed, ret = ") + av_err2str(ret));
+       return ret;
+     }
+@@ -452,6 +465,11 @@
+         LOG_ERROR(std::string("avcodec_receive_packet failed, pkt size is 0"));
+         goto _exit;
+       }
++      // A delayed packet from before the outage cannot resume decoding.
++      // Let the caller rebuild if the driver did not honor the request.
++      if (recovery && !encoded &&
++          (!(pkt_->flags & AV_PKT_FLAG_KEY) || pkt_->pts != ms))
++        goto _exit;
+       encoded = true;
+       callback_(pkt_->data, pkt_->size, pkt_->pts,
+                 pkt_->flags & AV_PKT_FLAG_KEY, obj);
+@@ -573,6 +591,13 @@
+ }
+ #endif
+ 
++extern "C" int dd_request_idr(FFmpegRamEncoder *encoder) {
++  if (!encoder || !encoder->supports_idr_)
++    return 0;
++  encoder->request_idr_ = true;
++  return 1;
++}
++
+ extern "C" void ffmpeg_ram_free_encoder(FFmpegRamEncoder *encoder) {
+   try {
+     if (!encoder)
+diff --git a/src/ffmpeg_ram/encode.rs b/src/ffmpeg_ram/encode.rs
+--- a/src/ffmpeg_ram/encode.rs
++++ b/src/ffmpeg_ram/encode.rs
+@@ -128,6 +128,14 @@
+             }
+             Ok(&mut *self.frames)
+         }
++    }
++
++    pub fn request_idr(&mut self) -> bool {
++        extern "C" {
++            fn dd_request_idr(encoder: *mut c_void) -> c_int;
++        }
++        // SAFETY: the encoder is exclusively owned and alive until Drop.
++        unsafe { dd_request_idr(self.codec) == 1 }
+     }
+ 
+     #[cfg(target_os = "linux")]

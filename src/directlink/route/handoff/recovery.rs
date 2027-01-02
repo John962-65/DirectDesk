@@ -56,7 +56,7 @@ struct Liveness {
     challenge: u64,
     pending: bool,
     asymmetric: bool,
-    interactive: bool,
+    pending_input: Option<u64>,
     motion_bytes: usize,
     recent_video: VecDeque<Instant>,
     unconfirmed: Option<(u64, Instant)>,
@@ -70,7 +70,7 @@ impl Liveness {
             challenge: HEALTH,
             pending: false,
             asymmetric: false,
-            interactive: false,
+            pending_input: None,
             motion_bytes: 0,
             recent_video: VecDeque::with_capacity(MOTION_SAMPLES),
             unconfirmed: None,
@@ -82,7 +82,6 @@ impl Liveness {
         self.received = now;
         self.pending = false;
         self.asymmetric = false;
-        self.interactive = false;
         self.motion_bytes = 0;
         self.established = true;
     }
@@ -124,13 +123,24 @@ impl Liveness {
             // Budget their bytes separately from a real burst of motion.
             self.motion_bytes = self.motion_bytes.saturating_add(data.len());
         }
-        self.interactive |= input || self.motion_bytes >= 8 * 1024;
+        // A heartbeat or a late fragment of an earlier frame proves receive
+        // progress, but it cannot acknowledge a key pressed during the cut.
+        // Keep the short deadline until the last input sequence is covered.
+        if input {
+            self.pending_input = Some(sequence);
+        }
         if input || data.first() == Some(&0x32) {
             self.unconfirmed.get_or_insert((sequence, now));
         }
     }
 
     fn acknowledge(&mut self, through: u64) {
+        if self
+            .pending_input
+            .is_some_and(|sequence| sequence <= through)
+        {
+            self.pending_input = None;
+        }
         if self.unconfirmed.is_some_and(|(seq, _)| seq <= through) {
             self.unconfirmed = None;
         }
@@ -178,7 +188,7 @@ impl Liveness {
         }
         if self.moving() {
             Some(self.received + 3 * PULSE)
-        } else if self.asymmetric || self.interactive {
+        } else if self.asymmetric || self.pending_input.is_some() || self.motion_bytes >= 8 * 1024 {
             Some(self.received + QUICK_GAP)
         } else {
             None
@@ -826,9 +836,32 @@ mod tests {
             rx.sent(event, 2, now);
             assert!(!rx.stalled(gap - Duration::from_millis(1)));
             assert!(rx.stalled(gap));
+            rx.acknowledge(2);
             rx.progress(gap);
             assert!(!rx.stalled(gap + QUICK_GAP));
         }
+    }
+
+    #[test]
+    fn late_progress_does_not_retire_newer_input_during_a_duplex_cut() {
+        let now = Instant::now();
+        let mut path = Liveness::new(now);
+        path.progress(now);
+        path.sent(&[0x52], 3, now);
+        path.sent(&[0x7a], 4, now + PULSE);
+        path.acknowledge(3);
+        let last_byte = now + 2 * PULSE;
+        path.progress(now + PULSE);
+        path.progress(last_byte);
+        let probe = last_byte + 2 * PULSE;
+        assert!(path.probe(probe).is_some());
+        let due = last_byte + QUICK_GAP;
+        assert_eq!(path.next_check(now + SILENCE), due);
+        assert!(!path.stalled(due - Duration::from_millis(1)));
+        assert!(path.stalled(due));
+        path.acknowledge(4);
+        path.progress(due);
+        assert!(!path.stalled(due + QUICK_GAP));
     }
 
     #[test]

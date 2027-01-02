@@ -270,6 +270,76 @@ pub mod x11 {
             }
         }
 
+        #[cfg(feature = "hwcodec")]
+        #[test]
+        #[ignore = "requires H.264 and HEVC on an NVIDIA GPU"]
+        fn nvenc_recovery_frame_decodes_without_history() {
+            use crate::{
+                codec::{EncoderApi, EncoderCfg},
+                hwcodec::{HwRamEncoder, HwRamEncoderConfig},
+                EncodeInput,
+            };
+            use base::message_proto::video_frame::Union;
+            use hwcodec::{
+                ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+                ffmpeg_ram::decode::{DecodeContext, Decoder},
+            };
+
+            let (width, height) = (1920, 1080);
+            for codec in ["h264", "hevc"] {
+                let config = HwRamEncoderConfig {
+                    name: format!("{codec}_nvenc"),
+                    mc_name: None,
+                    width,
+                    height,
+                    quality: 0.6,
+                    keyframe_interval: None,
+                    x11_upload: true,
+                };
+                let mut enc = HwRamEncoder::new(EncoderCfg::HWRAM(config), false).unwrap();
+                assert_eq!(enc.yuvfmt().pixfmt, Pixfmt::BGRA);
+                let mut pixels = vec![0; width * height * 4];
+                for ms in [0, 17, 34, 51, 68] {
+                    let recover = ms == 34 || ms == 68;
+                    if recover {
+                        assert!(enc.request_keyframe());
+                    }
+                    // Drop every packet preceding each recovery. Only the inner
+                    // square changes. A second IDR uses the static replay path.
+                    let input = if ms == 34 {
+                        for y in 500..600 {
+                            pixels[(y * width + 900) * 4..(y * width + 1000) * 4].fill(255);
+                        }
+                        EncodeInput::X11(&pixels, [900, 500, 100, 100])
+                    } else {
+                        EncodeInput::YUV(&pixels)
+                    };
+                    let frame = enc.encode_to_message(input, ms).unwrap();
+                    let frames = match frame.union.unwrap() {
+                        Union::H264s(v) | Union::H265s(v) => v.frames,
+                        _ => panic!("unexpected codec"),
+                    };
+                    let packet = &frames[0];
+                    assert_eq!(packet.pts, ms);
+                    assert_eq!(packet.key, ms == 0 || recover);
+                    if !recover {
+                        continue;
+                    }
+                    let mut decoder = Decoder::new(DecodeContext {
+                        name: codec.into(),
+                        device_type: AV_HWDEVICE_TYPE_CUDA,
+                        thread_count: 1,
+                    })
+                    .unwrap();
+                    let output = &decoder.decode(&packet.data).unwrap()[0];
+                    assert_eq!((output.width, output.height), (1920, 1080));
+                    let luma = &output.data[0];
+                    assert!(luma[550 * output.linesize[0] as usize + 950] > 200);
+                    assert!(luma[0] < 40);
+                }
+            }
+        }
+
         fn format() -> EncodeYuvFormat {
             EncodeYuvFormat {
                 pixfmt: Pixfmt::NV12,

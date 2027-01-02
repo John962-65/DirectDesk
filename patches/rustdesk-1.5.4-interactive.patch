@@ -1131,3 +1131,198 @@ diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
              frames.push(EncodedVideoFrame {
                  data: Bytes::from(frame.data),
                  pts: frame.pts,
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -146,6 +146,10 @@
+             }
+             _ => Err(anyhow!("encoder type mismatch")),
+         }
++    }
++
++    fn request_keyframe(&mut self) -> bool {
++        self.config.keyframe_interval.is_none() && self.encoder.request_idr()
+     }
+ 
+     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -815,8 +815,8 @@
+         // one that never does is still switched away from by max_fail_times in handle_one_frame.
+         let resume = sp.is_option_true(OPTION_RESUME);
+         let refresh = sp.is_option_true(OPTION_REFRESH);
+-        // Reuse a warm software encoder when the next capture is fresh.
+-        // Hardware, static desktops and codec errors retain the full restart.
++        // Reuse an encoder that can start an independent prediction chain.
++        // Explicit refreshes and unsupported encoders still reopen capture.
+         let force_keyframe = resume && !refresh && encoder_warmed_up && encoder.request_keyframe();
+         if force_keyframe {
+             sp.set_option_bool(OPTION_RESUME, false);
+@@ -1023,7 +1023,6 @@
+         };
+ 
+         match res {
+-            Err(ref e) if force_keyframe && e.kind() == WouldBlock => return Ok(true),
+             Err(ref e) if e.kind() == WouldBlock => {
+                 #[cfg(windows)]
+                 if dxgi_recovery_started
+@@ -1065,29 +1064,34 @@
+                 };
+                 #[cfg(not(all(target_os = "linux", feature = "hwcodec")))]
+                 let pinned: Option<&[u8]> = None;
++                if force_keyframe && pinned.is_none() {
++                    return Ok(true);
++                }
+                 let yuv = pinned.unwrap_or(&yuv);
+-                if !encoder.latency_free() && !yuv.is_empty() {
+-                    // yun.len() > 0 means the frame is not texture.
+-                    if repeat_encode_counter < repeat_encode_max {
+-                        repeat_encode_counter += 1;
+-                        let send_conn_ids = handle_one_frame(
+-                            display_idx,
+-                            &sp,
+-                            EncodeInput::YUV(yuv),
+-                            ms,
+-                            &mut encoder,
+-                            recorder.clone(),
+-                            &mut encode_fail_counter,
+-                            &mut first_frame,
+-                            &mut encoder_warmed_up,
+-                            capture_width,
+-                            capture_height,
+-                        )?
+-                        .send_conn_ids;
+-                        static_refresh.on_encoded(!send_conn_ids.is_empty());
+-                        frame_controller.set_send(now, send_conn_ids);
+-                        send_counter += 1;
++                let repeat = !encoder.latency_free() && !yuv.is_empty()
++                    && repeat_encode_counter < repeat_encode_max;
++                if force_keyframe || repeat {
++                    repeat_encode_counter += 1;
++                    let send_conn_ids = handle_one_frame(
++                        display_idx,
++                        &sp,
++                        EncodeInput::YUV(yuv),
++                        ms,
++                        &mut encoder,
++                        recorder.clone(),
++                        &mut encode_fail_counter,
++                        &mut first_frame,
++                        &mut encoder_warmed_up,
++                        capture_width,
++                        capture_height,
++                    )?
++                    .send_conn_ids;
++                    if force_keyframe && send_conn_ids.is_empty() {
++                        return Ok(true);
+                     }
++                    static_refresh.on_encoded(!send_conn_ids.is_empty());
++                    frame_controller.set_send(now, send_conn_ids);
++                    send_counter += 1;
+                 }
+                 static_refresh.try_encode(
+                     yuv,
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -600,12 +600,12 @@
+ // The isolated benchmark records the actual encoder and completed stages.
+ // Store durations only. No screen contents or device identifiers are retained.
+ #[cfg(all(test, target_os = "linux", feature = "flutter"))]
+-static ENCODER_TIMES: Mutex<(String, std::collections::VecDeque<[u64; 3]>)> =
+-    Mutex::new((String::new(), std::collections::VecDeque::new()));
++static ENCODER_TIMES: Mutex<(String, std::collections::VecDeque<[u64; 3]>, usize)> =
++    Mutex::new((String::new(), std::collections::VecDeque::new(), 0));
+ 
+ #[cfg(all(test, target_os = "linux", feature = "flutter"))]
+ pub(crate) fn encoder_sample() -> hbb_common::serde_json::Value {
+-    let (name, frames) = &*ENCODER_TIMES.lock().unwrap();
++    let (name, frames, intra_refreshes) = &*ENCODER_TIMES.lock().unwrap();
+     let mut stages = Vec::new();
+     if !frames.is_empty() {
+         for stage in 0..3 {
+@@ -615,7 +615,7 @@
+         }
+     }
+     hbb_common::serde_json::json!({
+-        "encoder": name, "capture_convert_encode_us": stages,
++        "encoder": name, "capture_convert_encode_us": stages, "intra_refreshes": intra_refreshes,
+     })
+ }
+ 
+@@ -796,6 +796,7 @@
+             sample.0.insert_str(0, "x11-");
+         }
+         sample.1.clear();
++        sample.2 = 0;
+     }
+ 
+     while sp.ok() {
+@@ -1005,6 +1006,10 @@
+                     if force_keyframe && result.send_conn_ids.is_empty() {
+                         return Ok(true);
+                     }
++                    #[cfg(all(test, target_os = "linux", feature = "flutter"))]
++                    if force_keyframe {
++                        ENCODER_TIMES.lock().unwrap().2 += 1;
++                    }
+                     static_refresh.on_frame_encoded(&result);
+                     frame_controller.set_send(now, result.send_conn_ids);
+                     send_counter += 1;
+@@ -1088,6 +1093,10 @@
+                     .send_conn_ids;
+                     if force_keyframe && send_conn_ids.is_empty() {
+                         return Ok(true);
++                    }
++                    #[cfg(all(test, target_os = "linux", feature = "flutter"))]
++                    if force_keyframe {
++                        ENCODER_TIMES.lock().unwrap().2 += 1;
+                     }
+                     static_refresh.on_encoded(!send_conn_ids.is_empty());
+                     frame_controller.set_send(now, send_conn_ids);
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -1115,12 +1115,7 @@
+                     if res.is_none() && handoff.begin_resume() {
+                         // Work on the keyframe during the round trip. The sender
+                         // remains detached until recover verifies the barrier.
+-                        if let Some(server) = conn.server.upgrade() {
+-                            server.read().unwrap().set_video_service_opt(
+-                                None, video_service::OPTION_RESUME, super::service::SERVICE_OPTION_VALUE_TRUE,
+-                            );
+-                        }
+-                        video_service::notify_video_frame_fetched_by_conn_id(id, None);
++                        conn.request_handoff_frame();
+                         if handoff.recover(conn.stream).await {
+                             last_recv_time = Instant::now();
+                             conn.hash.directdesk_handoff = true;
+@@ -1168,7 +1163,7 @@
+                                         match handoff.handle(&msg_in, &conn.hash, conn.stream, SEND_TIMEOUT_VIDEO).await {
+                                             Outcome::Ordinary => {}
+                                             Outcome::Preview => {
+-                                                conn.refresh_video_display(None);
++                                                conn.request_handoff_frame();
+                                                 continue;
+                                             }
+                                             Outcome::Switched => {
+@@ -4926,6 +4921,18 @@
+         ((failure, time), res)
+     }
+ 
++    // Both the direct preview and the return to standby need an independent
++    // frame. The capture worker can keep its active surfaces on either route.
++    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++    fn request_handoff_frame(&self) {
++        if let Some(server) = self.server.upgrade() {
++            server.read().unwrap().set_video_service_opt(
++                None, video_service::OPTION_RESUME, super::service::SERVICE_OPTION_VALUE_TRUE,
++            );
++        }
++        video_service::notify_video_frame_fetched_by_conn_id(self.inner.id(), None);
++    }
++
+     fn refresh_video_display(&self, display: Option<usize>) {
+         video_service::refresh();
+         self.server.upgrade().map(|s| {
