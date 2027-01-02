@@ -1048,3 +1048,86 @@ diff --git a/libs/scrap/src/x11/capturer.rs b/libs/scrap/src/x11/capturer.rs
              if let Some(next) = self.next_region() {
                  self.pending = Some((self.request_image(next), next, Instant::now()));
                  unsafe { xcb_flush(self.display.server().raw()) };
+diff --git a/libs/scrap/src/common/x11.rs b/libs/scrap/src/common/x11.rs
+--- a/libs/scrap/src/common/x11.rs
++++ b/libs/scrap/src/common/x11.rs
+@@ -22,8 +22,15 @@
+         let width = self.width();
+         let height = self.height();
+         let pixfmt = self.0.display().pixfmt();
++        #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++        let screen = self.0.display().rect();
+         let (image, rect) = self.0.frame_with_region(interval)?;
+-        let frame = Frame::PixelBuffer(PixelBuffer::new(image, pixfmt, width, height));
++        let mut pixels = PixelBuffer::new(image, pixfmt, width, height);
++        #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++        if rect != screen {
++            pixels.region = Some(((i32::from(screen.x), i32::from(screen.y)), rect));
++        }
++        let frame = Frame::PixelBuffer(pixels);
+         Ok((frame, rect))
+     }
+ }
+@@ -50,6 +57,8 @@
+     width: usize,
+     height: usize,
+     stride: Vec<usize>,
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    pub(super) region: Option<((i32, i32), x11::Rect)>,
+ }
+ 
+ impl<'a> PixelBuffer<'a> {
+@@ -63,6 +72,8 @@
+             width,
+             height,
+             stride,
++            #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++            region: None,
+         }
+     }
+ }
+diff --git a/libs/scrap/src/common/mod.rs b/libs/scrap/src/common/mod.rs
+--- a/libs/scrap/src/common/mod.rs
++++ b/libs/scrap/src/common/mod.rs
+@@ -219,6 +219,11 @@
+                     {
+                         bail!("unexpected X11 capture layout");
+                     }
++                    if let Some((origin, rect)) = pixelbuffer.region {
++                        if let Some(area) = crate::nv12::x11::Damage::local(origin, rect, &yuvfmt) {
++                            return Ok(EncodeInput::X11(pixelbuffer.data(), area.upload_region()));
++                        }
++                    }
+                     return Ok(EncodeInput::YUV(pixelbuffer.data()));
+                 }
+                 convert_to_yuv(&pixelbuffer, yuvfmt, yuv, mid_data)?;
+@@ -231,6 +236,8 @@
+ 
+ pub enum EncodeInput<'a> {
+     YUV(&'a [u8]),
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    X11(&'a [u8], [u32; 4]),
+     Texture((*mut c_void, usize)),
+     #[cfg(all(windows, feature = "vram"))]
+     Repeat,
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -151,10 +151,13 @@
+     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
+         let mut vf = VideoFrame::new();
+         let mut frames = Vec::new();
+-        for frame in self
+-            .encode(input.yuv()?, ms)
+-            .with_context(|| "Failed to encode")?
+-        {
++        let encoded = match input {
++            #[cfg(target_os = "linux")]
++            EncodeInput::X11(pixels, region) => self.encoder.encode_x11(pixels, ms, region)
++                .map_err(|code| anyhow!("X11 encode failed: {}", code)),
++            _ => self.encode(input.yuv()?, ms),
++        };
++        for frame in encoded.with_context(|| "Failed to encode")? {
+             frames.push(EncodedVideoFrame {
+                 data: Bytes::from(frame.data),
+                 pts: frame.pts,

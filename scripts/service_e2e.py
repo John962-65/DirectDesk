@@ -212,17 +212,29 @@ def private(binary, bins, accounts):
         time.sleep(3)
         assert host.node()[0] == pid
         fault.unlink()
-        wait("healthy RPC and original child", lambda: host.call("status")["runtime"]["phase"] == "online")
+        # Online is cached and deliberately survives a transient RPC failure.
+        # Keep the fault clear across a full supervisor poll (1 s when
+        # unhealthy, 2 s when healthy), verifying live RPC on both sides.
+        def healthy():
+            assert host.node()[0] == pid
+            return any(peer["id"] == client.uuid for peer in host.peers())
+
+        wait("service sees peer after transient RPC failure", healthy)
+        recovered = time.monotonic()
         login("frame", password=agent.call("fixture_password"))
+        wait("successful supervisor interval",
+             lambda: time.monotonic() - recovered >= 2.1 and healthy())
         assert host.node()[0] == pid
         observed.unlink()
         previous = os.pidfd_open(pid)
         stack.callback(os.close, previous)
-        fault.touch()
         started = time.monotonic()
+        fault.touch()
         wait("second RPC failure observed", observed.exists)
         release_check(previous, timeout=45)
-        assert time.monotonic() - started >= 12
+        elapsed = time.monotonic() - started
+        assert elapsed >= 12, f"premature restart after {elapsed:.3f} seconds"
+        print(f"MEASURE continuous RPC outage before restart {elapsed:.3f} s", flush=True)
         fault.unlink()
         wait("service rebuilt its child", lambda: host.node()[0] != pid)
         wait("restored runtime", lambda: host.call("status")["runtime"]["phase"] == "online")

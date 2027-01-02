@@ -125,6 +125,16 @@ pub mod x11 {
             })
         }
 
+        #[cfg(feature = "hwcodec")]
+        pub(crate) fn upload_region(self) -> [u32; 4] {
+            [
+                self.left as u32,
+                self.top as u32,
+                (self.right - self.left) as u32,
+                (self.bottom - self.top) as u32,
+            ]
+        }
+
         pub fn union(self, other: Self) -> Self {
             Self {
                 left: self.left.min(other.left),
@@ -228,6 +238,35 @@ pub mod x11 {
             ] {
                 let frame = Frame::PixelBuffer(PixelBuffer::new(pixels, fmt, width, height));
                 assert!(frame.to(layout.clone(), &mut output, &mut scratch).is_err());
+            }
+        }
+
+        #[cfg(feature = "hwcodec")]
+        #[test]
+        fn x11_upload_clips_to_the_capture_origin_and_rejects_unsafe_rectangles() {
+            let layout = format();
+            let origin = (-64, 26);
+            let patch = Rect {
+                x: -61,
+                y: 31,
+                w: 12,
+                h: 3,
+            };
+            let region = Damage::local(origin, patch, &layout).unwrap();
+            assert_eq!(region.upload_region(), [2, 4, 14, 4]);
+            for rect in [
+                Rect { x: -65, ..patch },
+                Rect { w: 0, ..patch },
+                Rect { h: 31, ..patch },
+                Rect { x: -1, ..patch },
+                Rect {
+                    x: -64,
+                    y: 26,
+                    w: 64,
+                    h: 32,
+                },
+            ] {
+                assert!(Damage::local(origin, rect, &layout).is_none());
             }
         }
 

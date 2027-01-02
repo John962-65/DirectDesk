@@ -47,6 +47,7 @@ def prepare_codec():
         raise RuntimeError("Unexpected hwcodec externals")
     patch = ROOT / "patches/hwcodec-0.8.0-low-latency.patch"
     git(codec, "restore", "--source=HEAD", "--", "build.rs", "src/ffmpeg_ram/decode.rs",
+        "src/ffmpeg_ram/encode.rs",
         "cpp/common/ffmpeg_ffi.h", "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp",
         "cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp")
     surfaces = codec / "src/ffmpeg_ram/decode"

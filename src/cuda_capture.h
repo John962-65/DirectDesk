@@ -54,7 +54,8 @@ CaptureCuda &capture_cuda() {
 
 // cuMemcpy2D completes the host read before returning. The next XCB request
 // may overwrite this slot as soon as encode() releases its borrowed frame.
-int upload_x11(AVFrame *dst, const uint8_t *data, int length) {
+int upload_x11(AVFrame *dst, const uint8_t *data, int length,
+               const uint32_t *region = nullptr) {
   auto &api = capture_cuda();
   if (!api.ready || !data || !dst || !dst->hw_frames_ctx || !dst->data[0] ||
       dst->format != AV_PIX_FMT_CUDA || dst->width <= 0 || dst->height <= 0 ||
@@ -77,6 +78,17 @@ int upload_x11(AVFrame *dst, const uint8_t *data, int length) {
   copy.srcPitch = copy.WidthInBytes = dst->width * 4;
   copy.dstPitch = dst->linesize[0];
   copy.Height = dst->height;
+  // An invalid rectangle is a full refresh. Validate before arithmetic
+  // so even a wrapped origin cannot address pixels outside either plane.
+  const auto width = static_cast<uint32_t>(dst->width);
+  const auto height = static_cast<uint32_t>(dst->height);
+  if (region && region[0] < width && region[1] < height && region[2] &&
+      region[3] && region[2] <= width - region[0] && region[3] <= height - region[1]) {
+    copy.srcXInBytes = copy.dstXInBytes = region[0] * 4;
+    copy.srcY = copy.dstY = region[1];
+    copy.WidthInBytes = region[2] * 4;
+    copy.Height = region[3];
+  }
   CUcontext current;
   auto status = api.copy(&copy);
   return api.pop(&current) == CUDA_SUCCESS && status == CUDA_SUCCESS ? 0 : -1;
