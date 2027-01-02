@@ -54,22 +54,86 @@ async fn reachable(node: &str) -> bool {
         .is_ok()
 }
 
-// A RelayResponse can refer to an already paired socket on the host.
-// Prefer that node if it is allowed and reachable. If it refuses the
-// connection, use the configured pool without forwarding the peer ID.
+// Resolve the configured default synchronously. Probing belongs in the
+// fallback future, so it cannot consume the direct punch window.
 #[cfg(feature = "native")]
-pub(crate) async fn offered_relay(server: &str, offered: String) -> String {
+pub(crate) fn select_relay(server: &str, offered: String) -> String {
+    preferred(&pool(server), offered)
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn connect_offered<T, Retry>(
+    server: &str,
+    offered: &str,
+    paired: impl std::future::Future<Output = hbb_common::ResultType<T>>,
+    coordinate: impl FnOnce(String) -> Retry,
+) -> hbb_common::ResultType<T>
+where
+    Retry: std::future::Future<Output = hbb_common::ResultType<T>>,
+{
     let nodes = pool(server);
     if nodes.len() < 2 || Config::is_proxy() || config::use_ws() {
-        return preferred(&nodes, offered);
+        return paired.await;
     }
-    if nodes.iter().any(|node| node.eq_ignore_ascii_case(&offered)) && reachable(&offered).await {
-        return offered;
+
+    // A UUID already offered by the host is paired on that specific hbbr.
+    // Use the real socket once. Only a new hbbs request can move BOTH ends.
+    let selected = paired_or_backup(&nodes, offered, paired, reachable).await?;
+    match selected {
+        Relay::Paired(stream) => Ok(stream),
+        Relay::Backup(node) => coordinate(node.to_owned()).await,
     }
-    race(&nodes, reachable)
-        .await
-        .map(str::to_owned)
-        .unwrap_or_else(|| preferred(&nodes, offered))
+}
+
+#[cfg(feature = "native")]
+enum Relay<'a, T> {
+    Paired(T),
+    Backup(&'a str),
+}
+
+#[cfg(feature = "native")]
+async fn paired_or_backup<'a, T, Probe>(
+    nodes: &[&'a str],
+    offered: &str,
+    paired: impl std::future::Future<Output = hbb_common::ResultType<T>>,
+    dial: impl Fn(&'a str) -> Probe,
+) -> hbb_common::ResultType<Relay<'a, T>>
+where
+    Probe: std::future::Future<Output = bool>,
+{
+    use hbb_common::{anyhow::anyhow, tokio};
+    use std::time::Duration;
+
+    let others: Vec<_> = nodes
+        .iter()
+        .copied()
+        .filter(|node| !node.eq_ignore_ascii_case(offered))
+        .collect();
+    let backups = race(&others, dial);
+    tokio::pin!(backups, paired);
+    let failure = if others.len() == nodes.len() {
+        // Never poll a connection to an endpoint outside the configured pool.
+        anyhow!("relay outside the configured pool")
+    } else {
+        // A fast paired connection costs just one handshake. Start the other
+        // probes if it stalls and give it priority while they are in flight.
+        match tokio::time::timeout(Duration::from_millis(120), &mut paired).await {
+            Ok(Ok(stream)) => return Ok(Relay::Paired(stream)),
+            Ok(Err(error)) => error,
+            Err(_) => tokio::select! {
+                biased;
+                result = &mut paired => match result {
+                    Ok(stream) => return Ok(Relay::Paired(stream)),
+                    Err(error) => error,
+                },
+                winner = &mut backups => return match winner {
+                    Some(node) => Ok(Relay::Backup(node)),
+                    None => paired.await.map(Relay::Paired),
+                },
+            },
+        }
+    };
+    backups.await.map(Relay::Backup).ok_or(failure)
 }
 
 #[cfg(feature = "native")]
@@ -524,6 +588,62 @@ mod tests {
         .await;
         assert_eq!(winner, Some("fast"));
         assert_eq!(race(&["dead"], |_| async { false }).await, None);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test(start_paused = true)]
+    async fn offered_socket_is_reused_and_stays_available_if_probes_fail() {
+        use tokio::time::{sleep, Duration};
+
+        let nodes = ["one.test:1", "two.test:2"];
+        let connected = paired_or_backup(&nodes, "ONE.TEST:1", async { Ok(9) }, |_| async {
+            panic!("healthy session should not start probes")
+        })
+        .await
+        .unwrap();
+        assert!(matches!(connected, Relay::Paired(9)));
+
+        let slow = async {
+            sleep(Duration::from_millis(900)).await;
+            Ok(11)
+        };
+        let result = paired_or_backup(&nodes, nodes[0], slow, |_| std::future::pending())
+            .await
+            .unwrap();
+        assert!(matches!(result, Relay::Paired(11)));
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test(start_paused = true)]
+    async fn only_a_new_relay_can_replace_a_failed_or_stalled_pairing() {
+        use tokio::time::{Duration, Instant};
+
+        let nodes = ["one.test:1", "two.test:2", "three.test:3"];
+        let dial = |node| {
+            assert_ne!(node, nodes[0]);
+            std::future::ready(node == nodes[2])
+        };
+        let failure = async { Err::<(), _>(hbb_common::anyhow::anyhow!("refused")) };
+        let result = paired_or_backup(&nodes, nodes[0], failure, dial)
+            .await
+            .unwrap();
+        assert!(matches!(result, Relay::Backup("three.test:3")));
+
+        let before = Instant::now();
+        let stalled = std::future::pending::<hbb_common::ResultType<()>>();
+        let result = paired_or_backup(&nodes, nodes[0], stalled, dial)
+            .await
+            .unwrap();
+        assert!(matches!(result, Relay::Backup("three.test:3")));
+        assert_eq!(before.elapsed(), Duration::from_millis(120));
+
+        let blocked = async { panic!("unlisted relay was contacted") };
+        let result: Relay<'_, ()> = paired_or_backup(&nodes, "unlisted.test:4", blocked, |node| {
+            std::future::ready(node == nodes[2])
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Relay::Backup("three.test:3")));
     }
 
     #[test]

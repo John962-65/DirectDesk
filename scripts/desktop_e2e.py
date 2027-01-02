@@ -1515,8 +1515,8 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             edit_relay("bad:0")
             screen.click("保存 ID 与中继")
             screen.see("请填写有效的中继地址")
-            # First endpoint refuses the connection. Only the second one
-            # reaches the signed fixture, and the duplicate is ignored.
+            # The offered node refuses connections. The alternate only accepts
+            # a fresh ID-coordinated UUID. A duplicate does not add a node.
             edit_relay(f'{directory}:1, {directory}:{authority["relay"]}, {directory}:1')
             screen.click("保存 ID 与中继")
             screen.see("已选择自建服务")
@@ -2024,7 +2024,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                         run([*host_tc, "qdisc", "del", "dev", "wan0", "root"])
                     check_pointer("after congestion")
                     assert screen.find("直连", exact=True)
-                    print("PASS input arrived during video backpressure", flush=True)
+                    print("PASS fresh relay pairing and input during video backpressure", flush=True)
                     # Keep UDP working but slower than the 100 ms test relay.
                     def delay_path(enabled):
                         for device in ("client", "host"):

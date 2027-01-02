@@ -28,45 +28,103 @@ diff --git a/src/server/connection.rs b/src/server/connection.rs
 diff --git a/src/client.rs b/src/client.rs
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -1053,7 +1053,7 @@
-                             relay_server = ph.relay_server;
-                             #[cfg(feature = "native")]
-                             {
--                                relay_server = crate::directlink::directory::select_relay(&rendezvous_server, relay_server);
-+                                relay_server = crate::directlink::directory::fastest_relay(&rendezvous_server, relay_server).await;
-                             }
-                             peer_addr = AddrMangle::decode(&ph.socket_addr);
-                             feedback = ph.feedback;
-@@ -1083,7 +1083,7 @@
+@@ -1080,6 +1080,10 @@
+                         }
+                     }
+                     Some(rendezvous_message::Union::RelayResponse(rr)) => {
++                        #[cfg(feature = "native")]
++                        let offered = rr.relay_server.clone();
++                        #[cfg(feature = "native")]
++                        let switch_code = interface.get_switch_code();
                          #[cfg(feature = "native")]
                          let rr = {
                              let mut rr = rr;
--                            rr.relay_server = crate::directlink::directory::select_relay(&rendezvous_server, rr.relay_server);
-+                            rr.relay_server = crate::directlink::directory::offered_relay(&rendezvous_server, rr.relay_server).await;
-                             rr
-                         };
-                         log::info!(
+@@ -1168,6 +1172,22 @@
+                             &key,
+                             conn_type,
+                             my_addr.is_ipv4(),
++                        );
++                        #[cfg(feature = "native")]
++                        let fut = crate::directlink::directory::connect_offered(
++                            &rendezvous_server,
++                            &offered,
++                            fut,
++                            |node| Self::request_relay(
++                                &peer,
++                                node,
++                                &rendezvous_server,
++                                !signed_id_pk.is_empty(),
++                                &key,
++                                &token,
++                                conn_type,
++                                &switch_code,
++                            ),
+                         );
+                         connect_futures.push(
+                             async move {
+@@ -1512,6 +1532,14 @@
+             && !signed_id_pk.is_empty()
+             && connect_timeout > Self::relay_fallback_delay_ms()
+             && crate::directlink::directory::manages(rendezvous_server);
++        // Probe the configured pool only if the relay attempt is polled.
++        // An unreachable relay must not delay a direct TCP/UDP/ICE attempt.
++        #[cfg(feature = "native")]
++        let relay_target = || crate::directlink::directory::fastest_relay(
++            rendezvous_server, relay_server.to_owned(),
++        );
++        #[cfg(not(feature = "native"))]
++        let relay_target = || std::future::ready(relay_server.to_owned());
+         let mut direct_futures = Vec::new();
+         if allow_tcp_punch {
+             let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
+@@ -1586,7 +1614,7 @@
+                 let relay = async {
+                     let stream = Self::request_relay(
+                         peer_id,
+-                        relay_server.to_owned(),
++                        relay_target().await,
+                         rendezvous_server,
+                         true,
+                         key,
+@@ -1634,7 +1662,7 @@
+                 let switch_code = interface.get_switch_code();
+                 conn = Self::request_relay(
+                     peer_id,
+-                    relay_server.to_owned(),
++                    relay_target().await,
+                     rendezvous_server,
+                     !signed_id_pk.is_empty(),
+                     key,
+@@ -1671,7 +1699,7 @@
+                 drop(webrtc_guard.take());
+                 match Self::request_relay(
+                     peer_id,
+-                    relay_server.to_owned(),
++                    relay_target().await,
+                     rendezvous_server,
+                     !signed_id_pk.is_empty(),
+                     key,
 diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
 --- a/src/rendezvous_mediator.rs
 +++ b/src/rendezvous_mediator.rs
-@@ -815,6 +815,8 @@
+@@ -849,6 +849,8 @@
+             }
          }
-         let peer_addr_v6 = hbb_common::AddrMangle::decode(&fla.socket_addr_v6);
-         let relay_server = self.get_relay_server(fla.relay_server.clone());
+         let uuid = Uuid::new_v4().to_string();
 +        #[cfg(feature = "native")]
 +        let relay_server = crate::directlink::directory::fastest_relay(&self.host, relay_server).await;
-         remember_reported_relay(&relay_server, Instant::now());
-         let relay = use_ws() || Config::is_proxy();
-         let mut socket_addr_v6 = Default::default();
-@@ -1164,6 +1166,8 @@
-             .await;
-         }
-         let relay_server = self.get_relay_server(ph.relay_server);
-+        #[cfg(feature = "native")]
-+        let relay_server = crate::directlink::directory::fastest_relay(&self.host, relay_server).await;
-         remember_reported_relay(&relay_server, Instant::now());
-         // for ensure, websocket go relay directly
-         // A symmetric NAT relays the legacy transports but deliberately not WebRTC: the answer
+         self.create_relay(
+             fla.socket_addr.into(),
+             relay_server,
+@@ -1172,6 +1174,8 @@
+         // connection this branch has already called relay-only. Do not gate the answerer on
+         // nat_type to make the two agree.
+         if relay_v4 {
++            #[cfg(feature = "native")]
++            let relay_server = crate::directlink::directory::fastest_relay(&self.host, relay_server).await;
+             let uuid = Uuid::new_v4().to_string();
+             return self
+                 .create_relay(
 @@ -1388,6 +1392,10 @@
  
      fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {

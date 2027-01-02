@@ -28,7 +28,10 @@ const RECEIVING: u64 = 1 << 62;
 // it on an authenticated standby can opt into a bounded RETURN payload.
 const INPUT_BARRIER: u64 = 1 << 61;
 const MAX_BARRIER_PAYLOAD: usize = 4096;
-const QUICK_GAP: Duration = Duration::from_millis(105);
+// A sudden one-way delay increase can postpone every heartbeat that was
+// about to arrive. Even an immediate standby echo only describes the other
+// direction. Allow one 135 ms queue step and the next pulse before moving.
+const QUICK_GAP: Duration = Duration::from_millis(180);
 // A 12 FPS software stream needs 250 ms for four changed frames. Keep
 // the separate freshness test so a recent animation cannot arm an idle link.
 const VIDEO_WINDOW: Duration = Duration::from_millis(340);
@@ -185,9 +188,11 @@ impl Liveness {
         if !self.established {
             return None;
         }
-        if self.moving() {
-            Some(self.received + 3 * PULSE)
-        } else if self.asymmetric || self.pending_input.is_some() || self.motion_bytes >= 8 * 1024 {
+        if self.moving()
+            || self.asymmetric
+            || self.pending_input.is_some()
+            || self.motion_bytes >= 8 * 1024
+        {
             Some(self.received + QUICK_GAP)
         } else {
             None
@@ -970,9 +975,37 @@ mod tests {
         }
         let last = now + Duration::from_millis(255);
         assert!(!path.stalled(last + 2 * PULSE));
-        assert!(path.stalled(last + 3 * PULSE));
+        assert!(path.stalled(last + QUICK_GAP));
         path.progress(last + Duration::from_millis(70));
         assert!(!path.stalled(last + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn a_fast_standby_does_not_mistake_a_latency_step_for_an_outage() {
+        let start = Instant::now();
+        for (moving, input) in [(false, false), (true, false), (false, true)] {
+            let mut path = Liveness::new(start);
+            for i in 0..4 {
+                let at = start + i * PULSE;
+                path.progress(at);
+                if moving {
+                    path.observe_video(&[0x32; 1200], at);
+                }
+            }
+            let last = path.received;
+            if input {
+                path.sent(&[0x7a], 1, last);
+            }
+            let seq = path.probe(last + 2 * PULSE).unwrap();
+            path.reply(seq | RECEIVING);
+            // A heartbeat in flight moves behind a newly queued 135 ms delay.
+            let arrived = last + PULSE + Duration::from_millis(135);
+            assert!(!path.stalled(arrived));
+            assert!(path.stalled(last + Duration::from_millis(200)));
+            path.progress(arrived);
+            path.acknowledge(1);
+            assert!(!path.stalled(last + Duration::from_millis(200)));
+        }
     }
 
     #[test]

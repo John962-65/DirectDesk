@@ -34,7 +34,7 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 两端打开 **代理与加速 → ID 服务器与中继 → 自定义 ID 与中继**。输入同一套 RustDesk 兼容的 ID 服务器（hbbs）、中继（hbbr）和服务端的签名公钥（id_ed25519.pub）。地址使用域名或 IP 加端口，例如 `id.example.org:21116` 和 `relay.example.org:21117`。IPv6 地址需加方括号。中继留空时，被控端默认使用 ID 端口加一，主控端采用会话协商的中继地址。只更换中继时保留原 ID 地址和公钥。
 
-桌面端可以用逗号分隔最多 6 个中继地址。新建会话时并发测试 TCP 连接，优先选用先成功的节点，结果缓存 15 秒。对端已经接入可用的候选中继时，会话优先复用该节点。使用应用内代理或 WebSocket 时按配置顺序选择。
+桌面端可以用逗号分隔最多 6 个中继地址。直连打洞独立进行。需要中继时，程序并发测试 TCP 连接，优先选用先成功的节点，结果缓存 15 秒。如果被控端已接入列表内的节点，主控端优先连接该节点。连接失败或迟迟没有响应时，主控端会尝试其他候选节点，通过 ID 服务协调双方接入同一节点。使用应用内代理或 WebSocket 时按配置顺序选择。
 
 保存后请在两端重启 DirectDesk 客户端和后台服务，或重启设备。重新核对本机 ID。应用继续优先尝试直连。可点 **恢复默认配置** 后再次重启。切换签名公钥会切换已保存的设备和登录信息。私网配对使用单独的信令设置。
 
@@ -208,7 +208,7 @@ Congestion, public relay policy, capture rate, codecs and display speed affect t
 
 **Virtual displays.** Windows hosts with an available IDD expose virtual monitor controls under **显示**. A headless Linux desktop with Xvfb, xauth, xrandr, D-Bus and a session manager can run `directdesk --check-virtual-display 1920x1080@120`, then `directdesk --virtual-display 1920x1080@120` from an idle account. Sign out of that desktop to stop it.
 
-**Relay pool.** Separate up to six custom relay endpoints with commas. New sessions race TCP connections and cache the first successful endpoint for 15 seconds. A reachable allowed relay already paired by the host takes priority. Configured proxies and WebSocket sessions use the configured order.
+**Relay pool.** Separate up to six custom relay endpoints with commas. Direct connections start independently. When a relay is needed, DirectDesk races TCP connections and caches the first successful endpoint for 15 seconds. If the host has already joined a listed relay, the controller tries that node first. If the connection fails or stalls, the controller tests the other nodes and asks the ID service to reconnect both peers on the chosen relay. Configured proxies and WebSocket sessions use the configured order.
 
 **Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **设备设置**. Verify the device public key shown in **安全与访问**, register one fixed target MAC and select **允许此设备请求代发**. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
 

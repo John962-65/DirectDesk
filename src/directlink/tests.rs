@@ -596,6 +596,11 @@ mod isolated {
         let directory = tokio::net::TcpListener::from_std(directory)?;
         let relay = tokio::net::TcpListener::from_std(relay)?;
         let mut sessions = JoinSet::new();
+        // Only the relay the host actually dialed can match the offered UUID.
+        // A fallback to our alternate listener needs a new, coordinated UUID.
+        let endpoint = relay.local_addr()?.to_string();
+        let tickets = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let paired = reply.relay_response().relay_server == endpoint;
         let mut punch = None;
         let relay_started = Arc::new(tokio::sync::Notify::new());
         if let Some(direct) = direct {
@@ -670,6 +675,8 @@ mod isolated {
             let punch = punch.clone();
             let relay_started = relay_started.clone();
             let request_stop = stop.clone();
+            let tickets = tickets.clone();
+            let endpoint = endpoint.clone();
             sessions.spawn(async move {
                 let mut conn = Stream::from(socket, addr);
                 let Some(Some(Ok(bytes))) = request_stop
@@ -702,9 +709,23 @@ mod isolated {
                         }
                     }
                     Some(rendezvous_message::Union::RequestRelay(req))
+                        if request_id
+                            && req.id == "123456789"
+                            && req.secure
+                            && req.relay_server == endpoint
+                            && req.uuid != reply.relay_response().uuid
+                            && Uuid::parse_str(&req.uuid).is_ok() =>
+                    {
+                        tickets.lock().unwrap().insert(req.uuid);
+                        let mut authorized = RendezvousMessage::new();
+                        authorized.set_relay_response(Default::default());
+                        let _ = conn.send(&authorized).await;
+                    }
+                    Some(rendezvous_message::Union::RequestRelay(req))
                         if !request_id
                             && req.id == "123456789"
-                            && req.uuid == reply.relay_response().uuid =>
+                            && ((paired && req.uuid == reply.relay_response().uuid)
+                                || tickets.lock().unwrap().remove(&req.uuid)) =>
                     {
                         relay_started.notify_one();
                         let _ = crate::server::create_tcp_connection(
