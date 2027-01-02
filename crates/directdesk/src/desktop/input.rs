@@ -40,12 +40,24 @@ impl PasteGesture {
         !std::mem::take(&mut self.handled) && (command || recent)
     }
 
+    fn published(&mut self, state: engine::native::ClipboardState) -> bool {
+        // Use a single snapshot. The worker can publish the files between
+        // checking for completion and deciding whether to discard the gesture.
+        if state.busy() {
+            return false;
+        }
+        let pending = self.pending.take();
+        state == engine::native::ClipboardState::Pasted
+            && pending.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(8))
+    }
+
     fn send(&mut self, clipboard: &engine::native::FileClipboard, id: Uuid) -> bool {
         if clipboard.paste(id) {
             if self.pending.is_none()
                 && matches!(
                     clipboard.state(),
                     engine::native::ClipboardState::Sending(_)
+                        | engine::native::ClipboardState::Pasted
                 )
             {
                 self.pending = Some(std::time::Instant::now());
@@ -246,18 +258,8 @@ impl Input {
         }) {
             self.paste.pending = None;
         }
-        if clipboard.state() == engine::native::ClipboardState::Pasted
-            && self
-                .paste
-                .pending
-                .take()
-                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(8))
-            && clipboard.take_paste()
-        {
+        if self.paste.published(clipboard.state()) && clipboard.take_paste() {
             self.shortcut(id, "VK_V");
-        }
-        if !clipboard.state().busy() {
-            self.paste.pending = None;
         }
         if !focus {
             self.release(id);
@@ -447,6 +449,26 @@ mod tests {
         assert!(!gesture.release(true));
         gesture.command = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         assert!(!gesture.release(false));
+    }
+
+    #[test]
+    fn only_a_fresh_completed_file_transfer_consumes_the_pending_shortcut() {
+        use engine::native::ClipboardState::*;
+        let now = std::time::Instant::now();
+        let mut gesture = PasteGesture {
+            pending: Some(now),
+            ..Default::default()
+        };
+        assert!(!gesture.published(Sending(100)));
+        assert!(gesture.published(Pasted));
+        assert!(!gesture.published(Pasted));
+        for state in [Failed, Off, Unavailable, Ready, Copied] {
+            gesture.pending = Some(now);
+            assert!(!gesture.published(state));
+            assert!(!gesture.published(Pasted));
+        }
+        gesture.pending = Some(now - std::time::Duration::from_secs(9));
+        assert!(!gesture.published(Pasted));
     }
 
     #[test]

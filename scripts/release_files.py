@@ -46,6 +46,7 @@ def licenses():
         "hwcodec-0.8.0-low-latency.patch": ROOT / "patches/hwcodec-0.8.0-low-latency.patch",
         "vaapi_desktop.h": ROOT / "src/vaapi_desktop.h",
         "cuda_readback.h": ROOT / "src/cuda_readback.h",
+        "cuda_capture.h": ROOT / "src/cuda_capture.h",
         "hwcodec-0.8.0-surfaces.patch": ROOT / "patches/hwcodec-0.8.0-surfaces.patch",
         "desktop_surface.h": ROOT / "src/desktop_surface.h",
         "d3d11_surface.h": ROOT / "src/d3d11_surface.h",

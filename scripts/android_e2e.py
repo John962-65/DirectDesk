@@ -31,7 +31,7 @@ def shell(*args):
 
 
 @contextlib.contextmanager
-def emulator():
+def emulator(width, height, density):
     sdk = Path(os.environ["ANDROID_HOME"])
     image = "system-images/android-34/google_apis/x86_64/"
     if not (sdk / image / "system.img").is_file():
@@ -49,9 +49,9 @@ hw.keyboard=yes
 hw.ramSize=4096
 hw.gpu.enabled=yes
 hw.gpu.mode=swiftshader_indirect
-hw.lcd.width=720
-hw.lcd.height=1440
-hw.lcd.density=320
+hw.lcd.width={width}
+hw.lcd.height={height}
+hw.lcd.density={density}
 disk.dataPartition.size=4G
 image.sysdir.1={image}
 tag.id=google_apis
@@ -92,7 +92,7 @@ hw.audioInput=no
         subprocess.run(["adb", "kill-server"], capture_output=True)
 
 
-def nodes():
+def nodes(package=APP):
     # Only query the disposable AVD. Failed dumps must never reuse a stale
     # accessibility tree from the previous screen.
     path = "/sdcard/dd-view.xml"
@@ -106,7 +106,7 @@ def nodes():
         root = ET.fromstring(xml)
     except ET.ParseError:
         return []
-    return [node.attrib for node in root.iter("node") if node.get("package") == APP]
+    return [node.attrib for node in root.iter("node") if node.get("package") == package]
 
 
 def control(label, tree=None):
@@ -186,10 +186,21 @@ def configure(authority):
         shell("restorecon", path)
 
 
-def shows(color):
+def dismiss_fullscreen_guide():
+    # Android 14 can place a dimmed system overlay above the first video
+    # frame on a fresh tablet. Only acknowledge this exact system tutorial.
+    system = nodes("android")
+    if any(n.get("resource-id") == "android:id/immersive_cling_title" for n in system):
+        for node in system:
+            if node.get("resource-id") == "android:id/ok":
+                activate(node)
+                return
+
+
+def shows(color, size):
     raw = adb("exec-out", "screencap")
     width, height = struct.unpack_from("<II", raw)
-    assert (width, height) == (720, 1440)
+    assert (width, height) == size
     pixels = memoryview(raw)[-width * height * 4:]
     red, green, blue = color
     hits = sum(abs(pixels[i] - red) + abs(pixels[i + 1] - green) +
@@ -197,7 +208,7 @@ def shows(color):
     return hits > 12000
 
 
-def check_keys():
+def check_keys(landscape):
     # Observe only a synthetic field inside this Xvfb. The fixture reports
     # expected key names, never user content or arbitrary key codes.
     receiver = """
@@ -233,18 +244,18 @@ Gtk.main()
         for label in ("Esc", "Tab", "Ctrl+A"):
             if label == "Ctrl+A":
                 tab = wait("shortcut row", lambda: control("Tab"), timeout=24)
-                _, top, _, bottom = map(int, re.findall(r"\d+", tab["bounds"]))
-                y = str((top + bottom) // 2)
-                # The simulated fling distance depends on the frame rate.
-                # Start within the shortcut row and stop when the whole
-                # target is visible, even on a slow software renderer.
+                left, top, right, bottom = map(int, re.findall(r"\d+", tab["bounds"]))
+                x, y = (left + right) // 2, (top + bottom) // 2
+                # The tablet wraps shortcuts into a vertical scroller.
+                # Keep the swipe inside the keys, clear of the touchpad.
+                swipe = (x, top + 145, x, top + 14) if landscape else (415, y, 105, y)
                 for _ in range(6):
                     item = control(label)
                     if item:
-                        left, _, right, _ = map(int, re.findall(r"\d+", item["bounds"]))
-                        if right - left > 65:
+                        left, top, right, bottom = map(int, re.findall(r"\d+", item["bounds"]))
+                        if right - left >= 60 and bottom - top >= 36:
                             break
-                    shell("input", "touchscreen", "swipe", "415", y, "105", y, "400")
+                    shell("input", "touchscreen", "swipe", *map(str, swipe), "400")
                     time.sleep(0.6)
             activate(wait("mobile key " + label, lambda: control(label), timeout=30))
             assert select.select([app.stdout], [], [], 5)[0], "missing key " + label
@@ -252,7 +263,7 @@ Gtk.main()
     print("PASS Android Esc, Tab and Ctrl+A reached the isolated receiver", flush=True)
 
 
-def check_session(host):
+def check_session(host, width, height):
     configure(host.call("fixture_id_service"))
     activate(start_app())
     shell("input", "text", "123456789")
@@ -266,9 +277,17 @@ def check_session(host):
     assert field and len(field.get("text", "")) == len(password)
     del password
     shell("input", "keyevent", "66")
-    wait("first Android frame", lambda: shows((204, 38, 156)), timeout=50)
+
+    def frame(color):
+        if shows(color, (width, height)):
+            return True
+        if width > height:
+            dismiss_fullscreen_guide()
+        return False
+
+    wait("first Android frame", lambda: frame((204, 38, 156)), timeout=50)
     subprocess.run(["xsetroot", "-solid", "#26b66f"], check=True)
-    wait("second Android frame", lambda: shows((38, 182, 111)), timeout=15)
+    wait("second Android frame", lambda: frame((38, 182, 111)), timeout=15)
     print("PASS signed ID login, native password authentication and two Android desktop frames", flush=True)
     def cursor_x():
         output = subprocess.check_output(["xdotool", "getmouselocation", "--shell"])
@@ -278,10 +297,11 @@ def check_session(host):
     # Start in the middle, so both taps must actually move the pointer.
     subprocess.run(["xdotool", "mousemove", "400", "300"], check=True)
     time.sleep(1)
-    for x, direction in [(188, -1), (513, 1)]:
-        shell("input", "touchscreen", "tap", str(x), "713")
+    for direction in (-1, 1):
+        x = width // 2 + direction * 175
+        shell("input", "touchscreen", "tap", str(x), str(height // 2))
         wait("Android tap delivered to receiver", lambda: direction * (cursor_x() - 400) > 40, timeout=8,
-             on_timeout=lambda: dict(first_tap=x == 188, center=cursor_x() == 400))
+             on_timeout=lambda: dict(first_tap=direction < 0, center=cursor_x() == 400))
     print("PASS two single-finger taps moved the receiver's X11 pointer", flush=True)
     activate(wait("open DirectDesk touchpad", lambda: control("触控板与快捷键"), timeout=20))
     pad = wait("mobile virtual mouse", lambda: control("单指移动 · 双指滚动"), timeout=12)
@@ -293,7 +313,7 @@ def check_session(host):
     tree = wait("mobile control buttons", lambda: nodes(), timeout=30)
     for name in ("左键", "右键", "Esc", "Tab"):
         assert control(name, tree), "unreachable mobile control"
-    check_keys()
+    check_keys(width > height)
     activate(wait("collapse DirectDesk touchpad", lambda: control("收起触控板"), timeout=12))
     print("PASS Android touchpad moved the remote pointer independently of absolute touch", flush=True)
     shell("am", "force-stop", APP)
@@ -302,7 +322,8 @@ def check_session(host):
 def private(args):
     if [name for _, name in socket.if_nameindex()] != ["lo"] or os.stat("/proc/self/ns/net").st_ino == args.parent:
         raise RuntimeError("Private emulator network required")
-    with emulator(), tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
+    width, height, density = (1280, 800, 160) if args.tablet else (720, 1440, 320)
+    with emulator(width, height, density), tempfile.TemporaryDirectory(dir="/tmp") as tmp, contextlib.ExitStack() as stack:
         # Only this in-memory AVD is changed. Long ARM cold starts can
         # otherwise outlast the default screen timeout.
         shell("settings", "put", "system", "screen_off_timeout", "1800000")
@@ -327,7 +348,7 @@ def private(args):
         host.call("set_controlled", enabled=True)
         subprocess.run(["xsetroot", "-solid", "#cc269c"], check=True)
         try:
-            check_session(host)
+            check_session(host, width, height)
         finally:
             host.exit()
             release_check(fd)
@@ -339,6 +360,7 @@ def main():
     parser.add_argument("test_binary", type=Path)
     parser.add_argument("bins", type=Path)
     parser.add_argument("apk", type=Path)
+    parser.add_argument("--tablet", action="store_true", help="run with a landscape 1280×800 tablet")
     parser.add_argument("--parent", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent is not None:
@@ -367,6 +389,8 @@ def main():
                     "python3", Path(__file__).resolve(), args.test_binary.resolve(strict=True),
                     args.bins.resolve(strict=True), args.apk.resolve(strict=True),
                     "--parent", str(os.stat("/proc/self/ns/net").st_ino)])
+    if args.tablet:
+        command.append("--tablet")
     subprocess.run(command, check=True, timeout=660)
 
 

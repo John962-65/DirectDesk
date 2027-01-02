@@ -683,3 +683,368 @@ diff --git a/src/server/video_service.rs b/src/server/video_service.rs
              Err(ref e) if e.kind() == WouldBlock => {
                  #[cfg(windows)]
                  if dxgi_recovery_started
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -891,9 +891,20 @@
+         } else {
+             prepared
+         };
++        #[cfg(target_os = "linux")]
++        let resume_idle = force_keyframe && vs.source.is_monitor() && is_x11()
++            && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID && !yuv.is_empty();
+         let captured_frame = match prepared {
+             Some(result) => result.map(|_| None),
+             None => c.frame(spf).map(Some),
++        };
++        #[cfg(target_os = "linux")]
++        let captured_frame = match captured_frame {
++            // On X11, WouldBlock means there was no new damage. The last
++            // buffer belongs to this display and the same capture generation.
++            // Encode it as a keyframe instead of reopening an idle display.
++            Err(ref e) if resume_idle && e.kind() == WouldBlock => Ok(None),
++            other => other,
+         };
+         let res = match captured_frame {
+             Ok(frame) => {
+diff --git a/libs/scrap/src/x11/capturer.rs b/libs/scrap/src/x11/capturer.rs
+--- a/libs/scrap/src/x11/capturer.rs
++++ b/libs/scrap/src/x11/capturer.rs
+@@ -13,6 +13,8 @@
+     buffer: *mut u8,
+     #[cfg(target_os = "linux")]
+     changes: Option<changes::Changes>,
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    pinned: Option<ptr::NonNull<libc::c_void>>,
+ 
+     size: usize,
+     offset: usize,
+@@ -72,6 +74,8 @@
+             } else {
+                 None
+             },
++            #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++            pinned: None,
+             display,
+             shmid,
+             xcbid,
+@@ -82,6 +86,34 @@
+             pending: None,
+         };
+         Ok(c)
++    }
++
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    pub fn pin_bgra(&mut self) -> bool {
++        if self.display.pixfmt() != crate::Pixfmt::BGRA {
++            return false;
++        }
++        if self.pinned.is_none() {
++            extern "C" {
++                fn dd_pin_x11(address: *mut libc::c_void, size: usize) -> *mut libc::c_void;
++            }
++            // SAFETY: the segment holds two complete slots. It stays mapped
++            // until Drop releases the registration, even on capture errors.
++            self.pinned = ptr::NonNull::new(unsafe {
++                dd_pin_x11(self.buffer.cast(), self.size * 2)
++            });
++        }
++        self.pinned.is_some()
++    }
++
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    pub fn last_pinned_frame(&self) -> Option<&[u8]> {
++        if self.pinned.is_none() || !self.have_previous {
++            return None;
++        }
++        // SAFETY: pending XCB writes only target self.offset. The shared
++        // borrow prevents another capture while the encoder reads this slot.
++        Some(unsafe { slice::from_raw_parts(self.buffer.add(self.size - self.offset), self.size) })
+     }
+ 
+     pub fn display(&self) -> &Display {
+@@ -216,6 +248,13 @@
+             if let Some((cookie, rect, _)) = self.pending.take() {
+                 let _ = self.receive(cookie, rect);
+             }
++            #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++            if let Some(pin) = self.pinned.take() {
++                extern "C" {
++                    fn dd_unpin_x11(pin: *mut libc::c_void);
++                }
++                dd_unpin_x11(pin.as_ptr());
++            }
+             // Detach segment from XCB.
+             xcb_shm_detach(self.display.server().raw(), self.xcbid);
+             // Detach segment from our space.
+diff --git a/libs/scrap/src/common/mod.rs b/libs/scrap/src/common/mod.rs
+--- a/libs/scrap/src/common/mod.rs
++++ b/libs/scrap/src/common/mod.rs
+@@ -130,6 +130,11 @@
+ }
+ 
+ pub trait TraitCapturer {
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    fn x11_capture(&mut self) -> Option<&mut crate::x11::Capturer> {
++        None
++    }
++
+     #[cfg(target_os = "linux")]
+     fn wait_for_damage(&self, _timeout: std::time::Duration) -> bool {
+         false
+@@ -203,6 +208,19 @@
+     ) -> ResultType<EncodeInput<'a>> {
+         match self {
+             Frame::PixelBuffer(pixelbuffer) => {
++                #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++                if yuvfmt.pixfmt == Pixfmt::BGRA {
++                    let row = yuvfmt.w.checked_mul(4);
++                    if pixelbuffer.pixfmt() != Pixfmt::BGRA
++                        || pixelbuffer.width() != yuvfmt.w
++                        || pixelbuffer.height() != yuvfmt.h
++                        || row.and_then(|n| n.checked_mul(yuvfmt.h)) != Some(pixelbuffer.data().len())
++                        || row != pixelbuffer.stride().first().copied()
++                    {
++                        bail!("unexpected X11 capture layout");
++                    }
++                    return Ok(EncodeInput::YUV(pixelbuffer.data()));
++                }
+                 convert_to_yuv(&pixelbuffer, yuvfmt, yuv, mid_data)?;
+                 Ok(EncodeInput::YUV(yuv))
+             }
+diff --git a/libs/scrap/src/common/linux.rs b/libs/scrap/src/common/linux.rs
+--- a/libs/scrap/src/common/linux.rs
++++ b/libs/scrap/src/common/linux.rs
+@@ -37,6 +37,14 @@
+ }
+ 
+ impl TraitCapturer for Capturer {
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    fn x11_capture(&mut self) -> Option<&mut crate::x11::Capturer> {
++        match self {
++            Self::X11(capture) => capture.x11_capture(),
++            Self::WAYLAND(_) => None,
++        }
++    }
++
+     fn wait_for_damage(&self, timeout: Duration) -> bool {
+         matches!(self, Self::X11(capture) if capture.wait_for_damage(timeout))
+     }
+diff --git a/libs/scrap/src/common/x11.rs b/libs/scrap/src/common/x11.rs
+--- a/libs/scrap/src/common/x11.rs
++++ b/libs/scrap/src/common/x11.rs
+@@ -29,6 +29,11 @@
+ }
+ 
+ impl TraitCapturer for Capturer {
++    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++    fn x11_capture(&mut self) -> Option<&mut crate::x11::Capturer> {
++        Some(&mut self.0)
++    }
++
+     #[cfg(target_os = "linux")]
+     fn wait_for_damage(&self, timeout: Duration) -> bool {
+         self.0.wait_for_damage(timeout)
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -50,6 +50,8 @@
+     pub height: usize,
+     pub quality: f32,
+     pub keyframe_interval: Option<usize>,
++    #[cfg(target_os = "linux")]
++    pub x11_upload: bool,
+ }
+ 
+ pub struct HwRamEncoder {
+@@ -117,6 +119,20 @@
+                         )))
+                     }
+                 };
++                #[cfg(target_os = "linux")]
++                if config.x11_upload && ctx.quality == Quality_Low {
++                    let mut upload = ctx.clone();
++                    upload.pixfmt = AVPixelFormat::AV_PIX_FMT_BGR0;
++                    if let Ok(encoder) = Encoder::new(upload) {
++                        return Ok(HwRamEncoder {
++                            encoder,
++                            format,
++                            pixfmt: AVPixelFormat::AV_PIX_FMT_BGR0,
++                            bitrate,
++                            config,
++                        });
++                    }
++                }
+                 match Encoder::new(ctx.clone()) {
+                     Ok(encoder) => Ok(HwRamEncoder {
+                         encoder,
+@@ -163,10 +179,10 @@
+     }
+ 
+     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
+-        let pixfmt = if self.pixfmt == AVPixelFormat::AV_PIX_FMT_NV12 {
+-            Pixfmt::NV12
+-        } else {
+-            Pixfmt::I420
++        let pixfmt = match self.pixfmt {
++            AVPixelFormat::AV_PIX_FMT_NV12 => Pixfmt::NV12,
++            AVPixelFormat::AV_PIX_FMT_BGR0 => Pixfmt::BGRA,
++            _ => Pixfmt::I420,
+         };
+         let stride = self
+             .encoder
+diff --git a/src/server/video_service/static_refresh.rs b/src/server/video_service/static_refresh.rs
+--- a/src/server/video_service/static_refresh.rs
++++ b/src/server/video_service/static_refresh.rs
+@@ -744,6 +744,8 @@
+             ("hevc_mediacodec", HardwareBackend::MediaCodec),
+         ] {
+             let config = EncoderCfg::HWRAM(scrap::hwcodec::HwRamEncoderConfig {
++                #[cfg(target_os = "linux")]
++                x11_upload: false,
+                 name: name.to_owned(),
+                 mc_name: None,
+                 width: 1920,
+diff --git a/src/server/video_service.rs b/src/server/video_service.rs
+--- a/src/server/video_service.rs
++++ b/src/server/video_service.rs
+@@ -691,7 +691,7 @@
+     let client_record = video_qos.record();
+     drop(video_qos);
+     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
+-        &c,
++        &mut c,
+         sp.name(),
+         quality,
+         client_record,
+@@ -711,7 +711,7 @@
+                 keyframe_interval: None,
+             }));
+             setup_encoder(
+-                &c,
++                &mut c,
+                 sp.name(),
+                 quality,
+                 client_record,
+@@ -792,6 +792,9 @@
+     if let EncoderCfg::HWRAM(hw) = &encoder_cfg {
+         let mut sample = ENCODER_TIMES.lock().unwrap();
+         sample.0 = hw.name.clone();
++        if encoder.yuvfmt().pixfmt == scrap::Pixfmt::BGRA {
++            sample.0.insert_str(0, "x11-");
++        }
+         sample.1.clear();
+     }
+ 
+@@ -1052,14 +1055,25 @@
+                         }
+                     }
+                 }
+-                if !encoder.latency_free() && yuv.len() > 0 {
++                // X11 can replay the most recent completed buffer for static
++                // detail refresh without allocating an extra desktop bitmap.
++                #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++                let pinned = if encoder.yuvfmt().pixfmt == scrap::Pixfmt::BGRA {
++                    c.x11_capture().and_then(|cap| cap.last_pinned_frame())
++                } else {
++                    None
++                };
++                #[cfg(not(all(target_os = "linux", feature = "hwcodec")))]
++                let pinned: Option<&[u8]> = None;
++                let yuv = pinned.unwrap_or(&yuv);
++                if !encoder.latency_free() && !yuv.is_empty() {
+                     // yun.len() > 0 means the frame is not texture.
+                     if repeat_encode_counter < repeat_encode_max {
+                         repeat_encode_counter += 1;
+                         let send_conn_ids = handle_one_frame(
+                             display_idx,
+                             &sp,
+-                            EncodeInput::YUV(&yuv),
++                            EncodeInput::YUV(yuv),
+                             ms,
+                             &mut encoder,
+                             recorder.clone(),
+@@ -1076,7 +1090,7 @@
+                     }
+                 }
+                 static_refresh.try_encode(
+-                    &yuv,
++                    yuv,
+                     spf,
+                     quality,
+                     now,
+@@ -1219,7 +1233,7 @@
+ }
+ 
+ fn setup_encoder(
+-    c: &CapturerInfo,
++    c: &mut CapturerInfo,
+     name: String,
+     quality: f32,
+     client_record: bool,
+@@ -1235,7 +1249,7 @@
+     Arc<Mutex<Option<Recorder>>>,
+ )> {
+     let encoder_cfg = get_encoder_config(
+-        &c,
++        c,
+         name.to_string(),
+         quality,
+         client_record || record_incoming,
+@@ -1251,7 +1265,7 @@
+ }
+ 
+ fn get_encoder_config(
+-    c: &CapturerInfo,
++    c: &mut CapturerInfo,
+     _name: String,
+     quality: f32,
+     record: bool,
+@@ -1284,6 +1298,12 @@
+             #[cfg(feature = "hwcodec")]
+             if let Some(hw) = HwRamEncoder::try_get(negotiated_codec) {
+                 return EncoderCfg::HWRAM(HwRamEncoderConfig {
++                    #[cfg(target_os = "linux")]
++                    x11_upload: cfg!(feature = "native")
++                        && hw.name.ends_with("_nvenc") && _source.is_monitor()
++                        && !record && quality <= 1.0 && (1920..=4096).contains(&c.width)
++                        && c.height <= 4096 && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
++                        && c.x11_capture().is_some_and(|capture| capture.pin_bgra()),
+                     name: hw.name,
+                     mc_name: hw.mc_name,
+                     width: c.width,
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -564,6 +564,7 @@
+         let bytes_per_row = (rgb.w * 4 + dst_align - 1) & !(dst_align - 1);
+         rgb.raw.resize(rgb.h * bytes_per_row, 0);
+         match frame.pixfmt {
++            AVPixelFormat::AV_PIX_FMT_BGR0 => bail!("encoder-only input format"),
+             AVPixelFormat::AV_PIX_FMT_NV12 => {
+                 // I420ToARGB is much faster than NV12ToARGB in tests on Windows
+                 if cfg!(windows) {
+diff --git a/libs/scrap/src/x11/capturer.rs b/libs/scrap/src/x11/capturer.rs
+--- a/libs/scrap/src/x11/capturer.rs
++++ b/libs/scrap/src/x11/capturer.rs
+@@ -222,13 +222,13 @@
+             return Err(io::ErrorKind::InvalidData.into());
+         }
+ 
+-        // On interactive desktops prefetching at the start of the frame
+-        // period gives the encoder last tick's mouse position. Only overlap
+-        // the grab with encoding at 4K, where the work can exceed one tick.
+-        if self.have_previous
+-            && self.size >= 3840 * 2160 * 4
+-            && interval <= Duration::from_millis(21)
+-        {
++        // Overlap at most one outstanding XCB request with encoding. At
++        // 120 Hz even a pinned 1440p grab and NVENC can exceed one tick.
++        // Queue only on actual damage, never on a slower interactive desktop.
++        let overlap = self.size >= 3840 * 2160 * 4 && interval <= Duration::from_millis(21);
++        #[cfg(all(target_os = "linux", feature = "hwcodec"))]
++        let overlap = overlap || (self.pinned.is_some() && interval <= Duration::from_millis(10));
++        if self.have_previous && overlap {
+             if let Some(next) = self.next_region() {
+                 self.pending = Some((self.request_image(next), next, Instant::now()));
+                 unsafe { xcb_flush(self.display.server().raw()) };

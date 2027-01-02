@@ -52,7 +52,11 @@ impl Pipeline {
         // even when each stage fits comfortably on its own.
         let overlap =
             info.width >= 1920 && (hw.name.ends_with("_vaapi") || hw.name.ends_with("_nvenc"));
-        if !overlap || info.privacy_mode_id != INVALID_PRIVACY_MODE_CONN_ID || !super::is_x11() {
+        if !overlap
+            || format.pixfmt != Pixfmt::NV12
+            || info.privacy_mode_id != INVALID_PRIVACY_MODE_CONN_ID
+            || !super::is_x11()
+        {
             return None;
         }
         let nvidia = hw.name.ends_with("_nvenc");

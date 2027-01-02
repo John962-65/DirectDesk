@@ -916,13 +916,15 @@ mod isolated {
                 break;
             }
         }
-        eprintln!("fixture shutdown: listener");
-        let stopped = directory_service.map(IdService::stop).transpose();
-        if stopped.is_ok() {
-            eprintln!("fixture shutdown: worker");
-        }
+        // Paired ID sessions run on the private listener's worker, not the
+        // ID server. Release that owner before checking the process-wide
+        // authorized connection list in IdService::stop.
+        eprintln!("fixture shutdown: worker");
         worker::shutdown();
-        stopped?;
+        eprintln!("fixture shutdown: listener");
+        if let Some(service) = directory_service {
+            service.stop()?;
+        }
         eprintln!("fixture shutdown: complete");
         Ok(())
     }

@@ -47,11 +47,12 @@ def prepare_codec():
         raise RuntimeError("Unexpected hwcodec externals")
     patch = ROOT / "patches/hwcodec-0.8.0-low-latency.patch"
     git(codec, "restore", "--source=HEAD", "--", "build.rs", "src/ffmpeg_ram/decode.rs",
-        "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp", "cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp")
+        "cpp/common/ffmpeg_ffi.h", "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp",
+        "cpp/ffmpeg_ram/ffmpeg_ram_decode.cpp")
     surfaces = codec / "src/ffmpeg_ram/decode"
     surfaces.mkdir(exist_ok=True)
     shutil.copyfile(ROOT / "src/gpu_surface.rs", surfaces / "gpu_surface.rs")
-    for header in ("vaapi_desktop.h", "cuda_readback.h", "desktop_surface.h",
+    for header in ("vaapi_desktop.h", "cuda_readback.h", "cuda_capture.h", "desktop_surface.h",
                    "d3d11_surface.h", "iosurface_desktop.h"):
         shutil.copyfile(ROOT / "src" / header, codec / "cpp/ffmpeg_ram" / header)
     git(codec, "apply", "--whitespace=nowarn", str(patch))

@@ -77,7 +77,6 @@ impl Frame {
         let Some(surface) = self.surface.take() else {
             return !self.pixels.is_empty();
         };
-        gpu_surface::enable_interop(false);
         surface.download(&mut self.pixels)
     }
 

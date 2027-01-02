@@ -1972,20 +1972,33 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                     check_file_clipboard(screen, win, remote_display, root)
                     assert screen.find("直连", exact=True)
                     idle = standby_bytes()
-                    from video_bench import animation
+                    from video_bench import animation, recovery_marker
+                    painted = stack.enter_context(recovery_marker(win))
                     for side in ("client", "host", "both", "motion"):
                         # Drop one direction, including the next input or feedback packet.
                         def outage():
                             nonlocal started
                             assert frame_hits(screen.sample()[1], (65, 90, 226)) < 250
+                            assert not painted(), "marker already visible before the cut"
+                            started = time.monotonic()
                             for blocked in (("client", "host") if side in ("both", "motion") else (side,)):
                                 other = "client" if blocked == "host" else "host"
                                 run(["ip", "netns", "exec", "gw-" + blocked, "nft", "add", "rule",
                                      "ip", "fixture", "direct", "ip", "daddr", nat_lab.GATEWAYS[other], "drop"])
-                            started = time.monotonic()
+
+                        def measure_frame():
+                            nonlocal elapsed
+                            screen.wait("first pixels on restored relay", painted, timeout=6, interval=0.002)
+                            first = time.monotonic() - started
+                            threshold = 280 if side == "motion" else 250
+                            screen.wait("fresh frame on restored relay",
+                                        lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > threshold,
+                                        timeout=6, interval=0.008)
+                            elapsed = time.monotonic() - started
+                            print(f"RECOVERY {side} first_ms={first * 1000:.1f} "
+                                  f"full_ms={elapsed * 1000:.1f}", flush=True)
 
                         def repaint():
-                            nonlocal elapsed
                             if side != "host":
                                 print(f"MEASURE first replayed key {(time.monotonic() - started) * 1000:.1f} ms", flush=True)
                             # While only the viewer's uplink is blocked, the
@@ -1993,10 +2006,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                             # Trigger this repaint after the remote GTK entry
                             # received the replayed Tab, before further editing.
                             run(["xsetroot", "-display", remote_display, "-solid", "#415ae2"])
-                            screen.wait("fresh frame on restored relay",
-                                        lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 250,
-                                        timeout=6, interval=0.008)
-                            elapsed = time.monotonic() - started
+                            measure_frame()
 
                         elapsed = None
                         if side == "motion":
@@ -2006,10 +2016,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                                 time.sleep(0.8)
                                 outage()
                                 mark()
-                                screen.wait("moving video on restored relay",
-                                            lambda: frame_hits(screen.sample()[1], (65, 90, 226)) > 280,
-                                            timeout=6, interval=0.008)
-                                elapsed = time.monotonic() - started
+                                measure_frame()
                         elif side != "host":
                             check_keyboard(screen, win, remote_display, cut=outage, after_tab=repaint)
                         else:

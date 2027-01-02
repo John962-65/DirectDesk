@@ -95,6 +95,58 @@ def measure(host, client, bins, wait, resolution, minimum):
     host.call("set_controlled", enabled=False)
 
 
+def image_reader():
+    x11 = ctypes.CDLL("libX11.so.6")
+    ptr = ctypes.c_void_p
+    win = ctypes.c_ulong
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ptr
+    x11.XDefaultRootWindow.argtypes = [ptr]
+    x11.XDefaultRootWindow.restype = win
+    x11.XGetImage.argtypes = [ptr, win, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+    x11.XGetImage.restype = ptr
+    x11.XGetPixel.argtypes = [ptr, ctypes.c_int, ctypes.c_int]
+    x11.XGetPixel.restype = ctypes.c_ulong
+    x11.XDestroyImage.argtypes = [ptr]
+    x11.XCloseDisplay.argtypes = [ptr]
+    return x11
+
+
+def scanline(x11, display, window, x, y, width):
+    image = x11.XGetImage(display, window, x, y, width, 1, -1, 2)
+    assert image
+    try:
+        return tuple(x11.XGetPixel(image, offset, 0)
+                     for offset in range(0, width, max(1, width // 75)))
+    finally:
+        x11.XDestroyImage(image)
+
+
+@contextlib.contextmanager
+def recovery_marker(window):
+    """Observe the upper half of the remote canvas in the isolated 1100 × 800 client."""
+    x11 = image_reader()
+    display = x11.XOpenDisplay(None)
+    assert display
+
+    def visible():
+        # Require both ends of the stripe. A single moving band or cursor
+        # cannot mark recovery. The caller also verifies a full screenshot.
+        pixels = scanline(x11, display, int(window), 432, 276, 240)
+        for group in (pixels[:20], pixels[-20:]):
+            hits = sum(abs((v >> 16 & 255) - 65) + abs((v >> 8 & 255) - 90)
+                       + abs((v & 255) - 226) < 53 for v in group)
+            if hits < 15:
+                return False
+        return True
+
+    try:
+        yield visible
+    finally:
+        x11.XCloseDisplay(display)
+
+
 def scanline_rates(x11, display, window, x, y, width, seconds, interval=0.003):
     """Count changes visible to X11. A sample may miss frames, especially on a busy GPU."""
     previous = None
@@ -102,13 +154,7 @@ def scanline_rates(x11, display, window, x, y, width, seconds, interval=0.003):
     for second in range(1, seconds + 1):
         count = 0
         while time.monotonic() < started + second:
-            image = x11.XGetImage(display, window, x, y, width, 1, -1, 2)
-            assert image
-            try:
-                pixels = tuple(x11.XGetPixel(image, offset, 0)
-                               for offset in range(0, width, max(1, width // 75)))
-            finally:
-                x11.XDestroyImage(image)
+            pixels = scanline(x11, display, window, x, y, width)
             if previous is not None and previous != pixels:
                 count += 1
             previous = pixels
@@ -129,20 +175,7 @@ def window_rates(screen, display, resolution):
 
     # A single scanline through the moving bands avoids transferring the
     # entire native surface on every poll. Only aggregate counts leave here.
-    x11 = ctypes.CDLL("libX11.so.6")
-    ptr = ctypes.c_void_p
-    win = ctypes.c_ulong
-    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    x11.XOpenDisplay.restype = ptr
-    x11.XDefaultRootWindow.argtypes = [ptr]
-    x11.XDefaultRootWindow.restype = win
-    x11.XGetImage.argtypes = [ptr, win, ctypes.c_int, ctypes.c_int,
-                             ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
-    x11.XGetImage.restype = ptr
-    x11.XGetPixel.argtypes = [ptr, ctypes.c_int, ctypes.c_int]
-    x11.XGetPixel.restype = ctypes.c_ulong
-    x11.XDestroyImage.argtypes = [ptr]
-    x11.XCloseDisplay.argtypes = [ptr]
+    x11 = image_reader()
     window = x11.XOpenDisplay(None)
     assert window
     root = x11.XDefaultRootWindow(window)

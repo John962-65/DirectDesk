@@ -87,7 +87,7 @@ pub struct Session {
     texture: Option<TextureHandle>,
     renderer: Option<video::Renderer>,
     fallback: Vec<u8>,
-    disable_nv12: bool,
+    retry_nv12_at: Option<Instant>,
     upload: Option<Arc<egui::ColorImage>>,
     displays: Vec<Display>,
     view: view::View,
@@ -182,7 +182,7 @@ impl Session {
             texture: None,
             renderer: None,
             fallback: Vec::new(),
-            disable_nv12: false,
+            retry_nv12_at: None,
             upload: None,
             displays: Vec::new(),
             view: view::View::default(),
@@ -454,7 +454,7 @@ impl Session {
 
     fn upload_video(&mut self, ctx: &Context, gl: Option<&Arc<eframe::glow::Context>>) {
         let size = [self.frame.width, self.frame.height];
-        if self.frame.nv12 && !self.disable_nv12 {
+        if self.frame.nv12 && self.retry_nv12_at.is_none_or(|at| Instant::now() >= at) {
             if self.renderer.is_none() {
                 self.renderer = gl.and_then(video::Renderer::new);
             }
@@ -465,12 +465,13 @@ impl Session {
             {
                 self.texture = None;
                 self.upload = None;
+                self.retry_nv12_at = None;
                 self.tools.playback.submit(&self.frame, true);
                 // The registered textures own the pixels after unmap.
                 self.frame.surface = None;
                 return;
             }
-            self.disable_nv12 = true;
+            self.retry_nv12_at = Some(Instant::now() + Duration::from_secs(2));
         }
         self.renderer = None;
         let options = egui::TextureOptions::LINEAR;

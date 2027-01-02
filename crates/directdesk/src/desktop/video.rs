@@ -220,7 +220,7 @@ impl Renderer {
     }
 
     pub fn upload(&mut self, frame: &mut Frame) -> bool {
-        if frame.surface.is_some() {
+        if let Some(surface) = frame.surface.as_ref() {
             // SAFETY: the same GL thread owns the textures and their registrations.
             let uploaded = unsafe {
                 let previous = self
@@ -233,12 +233,15 @@ impl Renderer {
             };
             if uploaded {
                 self.size = [frame.width, frame.height];
+                surface.presented();
                 self.resident = true;
                 return true;
             }
         }
         self.interop = Default::default();
-        if self.resident && self.textures.len() > 2 {
+        // A hardware upload did not allocate the CPU unpack buffer. Refresh
+        // both its storage and the plane textures on the first fallback frame.
+        if self.resident {
             self.size = [0, 0];
         }
         self.resident = false;

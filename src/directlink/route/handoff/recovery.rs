@@ -172,10 +172,31 @@ impl Liveness {
         }
     }
 
+    fn stall_deadline(&self) -> Option<Instant> {
+        if !self.established {
+            return None;
+        }
+        if self.moving() {
+            Some(self.received + 3 * PULSE)
+        } else if self.asymmetric || self.interactive {
+            Some(self.received + QUICK_GAP)
+        } else {
+            None
+        }
+    }
+
     fn stalled(&self, now: Instant) -> bool {
-        self.established
-            && ((self.age(now) >= QUICK_GAP && (self.asymmetric || self.interactive))
-                || (self.age(now) >= 3 * PULSE && self.moving()))
+        self.stall_deadline().is_some_and(|at| now >= at)
+    }
+
+    // A heartbeat is paced by writes. Detect losses relative to the last
+    // received byte instead, without waiting for another heartbeat tick.
+    fn next_check(&self, silence: Instant) -> Instant {
+        if self.established && !self.pending {
+            silence.min(self.received + 2 * PULSE)
+        } else {
+            self.stall_deadline().map_or(silence, |at| at.min(silence))
+        }
     }
 }
 
@@ -662,15 +683,26 @@ async fn run(
                 health.sent(&data, journal.sent, Instant::now());
                 frame
             }
-            _ = tokio::time::sleep_until(deadline), if backup => {
+            _ = tokio::time::sleep_until(health.next_check(deadline)), if backup => {
                 // A fragmented keyframe can take several pulses to complete.
-                // Check byte progress once more at the exact cutoff.
+                // Recheck actual byte progress before acting on silence.
+                let now = Instant::now();
                 let current = direct.rx_progress();
-                if current == progress {
+                if current != progress {
+                    health.progress(now);
+                    progress = current;
+                    deadline = now + SILENCE;
+                } else if now >= deadline {
                     break "no_progress";
+                } else if health.stalled(now) {
+                    break "interactive_stall";
+                } else if let Some(seq) = health.probe(now) {
+                    backup = send_control(&mut relay, PROBE, seq).await;
+                    if !backup {
+                        journal.clear_pending();
+                    }
+                    last_keep = now;
                 }
-                progress = current;
-                deadline = Instant::now() + SILENCE;
                 continue;
             }
             _ = tick.tick() => {
@@ -679,18 +711,6 @@ async fn run(
                     health.progress(Instant::now());
                     progress = current;
                     deadline = Instant::now() + SILENCE;
-                }
-                if backup && health.stalled(Instant::now()) {
-                    break "interactive_stall";
-                }
-                if backup {
-                    if let Some(seq) = health.probe(Instant::now()) {
-                        backup = send_control(&mut relay, PROBE, seq).await;
-                        if !backup {
-                            journal.clear_pending();
-                        }
-                        last_keep = Instant::now();
-                    }
                 }
                 if !writes.is_empty() {
                     continue;
@@ -760,6 +780,25 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_timer_follows_receive_progress_and_sleeps_after_probing_idle_paths() {
+        let start = Instant::now();
+        let mut path = Liveness::new(start);
+        let silence = start + SILENCE;
+        assert_eq!(path.next_check(silence), silence);
+        let last = start + Duration::from_millis(16);
+        path.progress(last);
+        let probe = last + 2 * PULSE;
+        assert_eq!(path.next_check(silence), probe);
+        assert!(path.probe(probe).is_some());
+        assert_eq!(path.next_check(silence), silence);
+        path.sent(&[0x7a], 1, probe);
+        assert_eq!(path.next_check(silence), last + QUICK_GAP);
+        path.progress(probe);
+        assert_eq!(path.next_check(silence), probe + 2 * PULSE);
+        assert_eq!(path.next_check(probe + PULSE), probe + PULSE);
+    }
 
     #[test]
     fn fast_barrier_requires_stalled_input_or_a_fresh_asymmetric_reply() {

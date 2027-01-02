@@ -205,6 +205,32 @@ pub mod x11 {
     mod tests {
         use super::*;
 
+        #[cfg(feature = "hwcodec")]
+        #[test]
+        fn x11_encoder_borrows_only_the_requested_tightly_packed_bgra_frame() {
+            use crate::{Frame, PixelBuffer};
+            let mut layout = format();
+            layout.pixfmt = Pixfmt::BGRA;
+            layout.stride = vec![layout.w * 4];
+            layout.u = 0;
+            let data = vec![17; layout.w * layout.h * 4];
+            let mut output = Vec::new();
+            let mut scratch = Vec::new();
+            let frame = Frame::PixelBuffer(PixelBuffer::new(&data, Pixfmt::BGRA, 64, 32));
+            let input = frame.to(layout.clone(), &mut output, &mut scratch).unwrap();
+            assert!(std::ptr::eq(input.yuv().unwrap(), data.as_slice()));
+            assert!(output.is_empty() && scratch.is_empty());
+            for (pixels, fmt, width, height) in [
+                (&data[..], Pixfmt::RGBA, 64, 32),
+                (&data[..], Pixfmt::BGRA, 32, 64),
+                (&data[1..], Pixfmt::BGRA, 64, 32),
+                (&data[..], Pixfmt::BGRA, 63, 32),
+            ] {
+                let frame = Frame::PixelBuffer(PixelBuffer::new(pixels, fmt, width, height));
+                assert!(frame.to(layout.clone(), &mut output, &mut scratch).is_err());
+            }
+        }
+
         fn format() -> EncodeYuvFormat {
             EncodeYuvFormat {
                 pixfmt: Pixfmt::NV12,
