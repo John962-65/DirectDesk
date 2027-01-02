@@ -57,3 +57,136 @@ diff --git a/flutter/lib/mobile/pages/remote_page.dart b/flutter/lib/mobile/page
        ]);
  
    Widget getBodyForMobile() {
+diff --git a/flutter/lib/common/widgets/setting_widgets.dart b/flutter/lib/common/widgets/setting_widgets.dart
+--- a/flutter/lib/common/widgets/setting_widgets.dart
++++ b/flutter/lib/common/widgets/setting_widgets.dart
+@@ -195,7 +195,6 @@
+             apiServer: controllers[2].text.trim(),
+             key: controllers[3].text.trim())
+         .encode();
+-    debugPrint("ServerConfig export: $text");
+     Clipboard.setData(ClipboardData(text: text));
+     showToast(translate('Export server configuration successfully'));
+   }
+diff --git a/flutter/lib/mobile/widgets/dialog.dart b/flutter/lib/mobile/widgets/dialog.dart
+--- a/flutter/lib/mobile/widgets/dialog.dart
++++ b/flutter/lib/mobile/widgets/dialog.dart
+@@ -59,8 +59,9 @@
+   Map<String, dynamic> options = {};
+   try {
+     options = jsonDecode(await bind.mainGetOptions());
+-  } catch (e) {
+-    print("Invalid server config: $e");
++  } catch (_) {
++    showToast(translate("Invalid server configuration"));
++    return;
+   }
+   showServerSettingsWithValue(
+       ServerConfig.fromOptions(options), dialogManager, setState);
+diff --git a/flutter/lib/mobile/pages/home_page.dart b/flutter/lib/mobile/pages/home_page.dart
+--- a/flutter/lib/mobile/pages/home_page.dart
++++ b/flutter/lib/mobile/pages/home_page.dart
+@@ -49,7 +49,7 @@
+     _pages.clear();
+     if (!bind.isIncomingOnly()) {
+       _pages.add(ConnectionPage(
+-        appBarActions: [],
++        appBarActions: [if (ScanButton.available) ScanButton()],
+       ));
+     }
+     if (isAndroid && !bind.isOutgoingOnly()) {
+diff --git a/flutter/lib/mobile/pages/settings_page.dart b/flutter/lib/mobile/pages/settings_page.dart
+--- a/flutter/lib/mobile/pages/settings_page.dart
++++ b/flutter/lib/mobile/pages/settings_page.dart
+@@ -32,7 +32,7 @@
+   final icon = Icon(Icons.settings);
+ 
+   @override
+-  final appBarActions = bind.isDisableSettings() ? [] : [ScanButton()];
++  final appBarActions = [if (ScanButton.available) ScanButton()];
+ 
+   @override
+   State<SettingsPage> createState() => _SettingsState();
+@@ -1229,10 +1229,16 @@
+ }
+ 
+ class ScanButton extends StatelessWidget {
++  static bool get available =>
++      !bind.isDisableSettings() &&
++      bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y' &&
++      bind.mainGetBuildinOption(key: kOptionHideServerSetting) != 'Y';
++
+   @override
+   Widget build(BuildContext context) {
+     return IconButton(
+-      icon: Icon(Icons.qr_code_scanner),
++      tooltip: '扫码配置 ID 服务',
++      icon: Icon(Icons.qr_code_scanner, semanticLabel: '扫码配置 ID 服务'),
+       onPressed: () {
+         Navigator.push(
+           context,
+diff --git a/flutter/lib/mobile/pages/scan_page.dart b/flutter/lib/mobile/pages/scan_page.dart
+--- a/flutter/lib/mobile/pages/scan_page.dart
++++ b/flutter/lib/mobile/pages/scan_page.dart
+@@ -20,6 +20,7 @@
+   QRViewController? controller;
+   final GlobalKey qrKey = GlobalKey(debugLabel: 'QR');
+   StreamSubscription? scanSubscription;
++  bool _reviewing = false;
+ 
+   @override
+   void reassemble() {
+@@ -35,7 +36,7 @@
+   Widget build(BuildContext context) {
+     return Scaffold(
+       appBar: AppBar(
+-        title: const Text('Scan QR'),
++        title: const Text('扫码配置'),
+         actions: [
+           _buildImagePickerButton(),
+           _buildFlashToggleButton(),
+@@ -111,7 +112,8 @@
+   Widget _buildImagePickerButton() {
+     return IconButton(
+       color: Colors.white,
+-      icon: Icon(Icons.image_search),
++      tooltip: '从相册选择配置码',
++      icon: Icon(Icons.image_search, semanticLabel: '从相册选择配置码'),
+       iconSize: 32.0,
+       onPressed: _pickImage,
+     );
+@@ -146,20 +148,22 @@
+     super.dispose();
+   }
+ 
+-  void showServerSettingFromQr(String data) async {
+-    closeConnection();
+-    await controller?.pauseCamera();
+-    if (!data.startsWith('config=')) {
++  void showServerSettingFromQr(String data) {
++    if (!mounted || _reviewing) return;
++    late final ServerConfig config;
++    try {
++      if (!data.startsWith('config=')) throw const FormatException();
++      config = ServerConfig.decode(data.substring(7));
++      if (config.idServer.trim().isEmpty) throw const FormatException();
++    } catch (_) {
+       showToast('Invalid QR code');
+       return;
+     }
+-    try {
+-      final sc = ServerConfig.decode(data.substring(7));
+-      Timer(Duration(milliseconds: 60), () {
+-        showServerSettingsWithValue(sc, gFFI.dialogManager, null);
+-      });
+-    } catch (e) {
+-      showToast('Invalid QR code');
+-    }
++
++    // Only dismiss the scanner. A second camera event must never open
++    // another confirmation dialog or pop the page underneath it.
++    _reviewing = true;
++    Navigator.of(context).pop();
++    showServerSettingsWithValue(config, gFFI.dialogManager, null);
+   }
+ }

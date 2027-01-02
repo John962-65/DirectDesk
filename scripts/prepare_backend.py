@@ -149,7 +149,7 @@ def main():
     if config.count(old) != 1:
         raise RuntimeError("Unexpected upstream application name")
     (DESKTOP / common / name_file).write_bytes(config.replace(old, b'RwLock::new("DirectDesk".to_owned())'))
-    git(DESKTOP / common, "restore", "--source=HEAD", "--", "src/webrtc.rs", "src/stream.rs", "src/lib.rs")
+    git(DESKTOP / common, "restore", "--source=HEAD", "--", "src/webrtc.rs", "src/stream.rs", "src/tcp.rs", "src/lib.rs")
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-direct-ice.patch"))
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-id-directory.patch"))
     git(DESKTOP / common, "apply", "--whitespace=nowarn", str(ROOT / "patches/hbb-common-desktop.patch"))

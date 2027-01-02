@@ -3,10 +3,8 @@ use crate::{
     settings::Signaling,
     theme,
 };
-use eframe::egui::{self, Color32, Ui};
-use qrcodegen::{QrCode, QrCodeEcc};
+use eframe::egui::{self, Ui};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -19,7 +17,7 @@ pub struct Devices {
     name: String,
     signaling: Signaling,
     pasted: Zeroizing<String>,
-    invite: Option<(QrCode, Instant)>,
+    invite: Option<theme::TimedQr>,
     confirm_leave: bool,
     selected: String,
     ssh_user: String,
@@ -150,9 +148,7 @@ impl Devices {
     pub fn invite(&mut self, value: Value) {
         if let Value::String(raw) = value {
             let code = Zeroizing::new(raw);
-            self.invite = QrCode::encode_text(&code, QrCodeEcc::Medium)
-                .ok()
-                .map(|code| (code, Instant::now() + Duration::from_secs(60)));
+            self.invite = theme::TimedQr::new(&code);
         }
     }
     pub fn joined(&mut self) {
@@ -246,43 +242,7 @@ impl Devices {
                     backend.network("start", json!({}));
                 }
             });
-            if self
-                .invite
-                .as_ref()
-                .is_some_and(|(_, until)| Instant::now() >= *until)
-            {
-                self.hide_invite();
-            }
-            if let Some((code, until)) = &self.invite {
-                let side = code.size() + 8;
-                let scale = (300. / side as f32).floor().max(1.);
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::Vec2::splat(side as f32 * scale),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(rect, 0, Color32::WHITE);
-                for y in 0..code.size() {
-                    for x in 0..code.size() {
-                        if code.get_module(x, y) {
-                            let point =
-                                rect.min + egui::vec2((x + 4) as f32, (y + 4) as f32) * scale;
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_size(point, egui::Vec2::splat(scale)),
-                                0,
-                                Color32::BLACK,
-                            );
-                        }
-                    }
-                }
-                theme::note(
-                    ui,
-                    format!(
-                        "二维码包含入网凭据，{} 秒后隐藏",
-                        until.saturating_duration_since(Instant::now()).as_secs() + 1
-                    ),
-                );
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
-            }
+            theme::TimedQr::show(ui, &mut self.invite, "二维码包含入网凭据");
         });
         theme::card(ui, |ui| {
             if self.confirm_leave {

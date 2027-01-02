@@ -6,13 +6,13 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use hbb_common::{
     anyhow::{bail, ensure, Context},
-    futures::{stream::FuturesUnordered, StreamExt},
+    futures::{stream::FuturesUnordered, SinkExt, StreamExt},
     log,
     tokio::{
         self,
         sync::{mpsc, oneshot},
         task::JoinHandle,
-        time::{interval, timeout, Instant, MissedTickBehavior},
+        time::{interval, timeout, timeout_at, Instant, MissedTickBehavior},
     },
     ResultType, Stream,
 };
@@ -321,11 +321,17 @@ struct Journal {
 // The protobuf Message oneof uses length-delimited fields 6 and 11 for
 // video and audio. Keep input, clipboard, file and session state ordered.
 fn ephemeral(data: &[u8]) -> bool {
-    matches!(data, [0x32 | 0x5a, ..] | [0xda, 0x02, ..])
+    // A v2 key-up snapshot is safe to replay across a handoff. A held
+    // stick, button, or key must be renewed by a fresh viewer sample.
+    matches!(data, [0x32 | 0x5a, ..] | [0xda, 0x02, ..]) && !mapped_release(data)
+}
+
+fn mapped_release(data: &[u8]) -> bool {
+    matches!(data, [0xda, 0x02, 5, 2, 0, 0, 0, 0])
 }
 
 fn reliable_input(data: &[u8]) -> bool {
-    matches!(data, [0x52 | 0x7a, ..] | [0xd2, 0x01, ..])
+    matches!(data, [0x52 | 0x7a, ..] | [0xd2, 0x01, ..]) || mapped_release(data)
 }
 
 fn clipboard(data: &[u8]) -> bool {
@@ -572,6 +578,50 @@ async fn send_control(relay: &mut Stream, kind: u8, value: u64) -> bool {
     matches!(timeout(STALL, relay.send_raw(bytes)).await, Ok(Ok(())))
 }
 
+enum DirectEvent {
+    Packet(Option<std::io::Result<BytesMut>>),
+    Flushed,
+    WriteFailed,
+}
+
+// Keep TCP's framed reader and writer together. The existing codec owns
+// partially received packets and partially written frames across select!
+// cancellations. Queue exactly one frame before polling both directions.
+async fn direct_event(stream: &mut Stream, flush_by: Option<Instant>) -> DirectEvent {
+    use std::{
+        future::{poll_fn, Future},
+        pin::pin,
+        task::Poll,
+    };
+    if let (Stream::Tcp(tcp), Some(deadline)) = (&mut *stream, flush_by) {
+        let event = poll_fn(|cx| {
+            // A busy reverse channel may always have a packet ready. Enforce
+            // the original send deadline even when timeout_at polls I/O first.
+            if Instant::now() >= deadline {
+                return Poll::Ready(DirectEvent::WriteFailed);
+            }
+            match tcp.0.poll_flush_unpin(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(DirectEvent::Flushed),
+                Poll::Ready(Err(_)) => Poll::Ready(DirectEvent::WriteFailed),
+                Poll::Pending => pin!(tcp.next()).poll(cx).map(DirectEvent::Packet),
+            }
+        });
+        return timeout_at(deadline, event)
+            .await
+            .unwrap_or(DirectEvent::WriteFailed);
+    }
+    DirectEvent::Packet(stream.next().await)
+}
+
+fn receive_progress(stream: &Stream) -> Option<u64> {
+    match stream {
+        // A single TCP video frame can take longer than a heartbeat. The
+        // framed reader appends to this buffer until it has a full record.
+        Stream::Tcp(tcp) => Some(tcp.read_buffer().len() as u64),
+        _ => stream.rx_progress(),
+    }
+}
+
 async fn run(
     mut direct: Stream,
     mut relay: Stream,
@@ -600,15 +650,16 @@ async fn run(
     let mut last_keep = Instant::now();
     // The marker on the relay can take longer than a direct round trip.
     let mut deadline = Instant::now() + Duration::from_secs(4);
-    health.byte_progress = direct.rx_progress();
+    health.byte_progress = receive_progress(&direct);
     let mut oversized = None;
     let mut peer_return = None;
     direct.set_send_timeout(SILENCE.as_millis() as u64);
-    // Exactly one SCTP write owns the send gate. Poll reads even when
-    // that write is blocked. Abandon it only when retiring this stream.
+    // Only one frame at a time may own either transport's send gate.
     let mut writes = FuturesUnordered::new();
+    let mut flush_by = None;
     let mut last_write = None;
     let cause = loop {
+        let writable = writes.is_empty() && flush_by.is_none();
         let send = tokio::select! {
             _ = incoming.closed() => bail!("desktop closed"),
             Some(result) = writes.next(), if !writes.is_empty() => {
@@ -637,7 +688,7 @@ async fn run(
                     }
                     Ok((REPLY, seq, _)) => {
                         let now = Instant::now();
-                        if health.observe_bytes(direct.rx_progress(), now) {
+                        if health.observe_bytes(receive_progress(&direct), now) {
                             deadline = now + SILENCE;
                         }
                         health.reply(seq);
@@ -666,11 +717,17 @@ async fn run(
                 }
                 continue;
             }
-            packet = direct.next() => {
-                let data = match packet {
-                    Some(Ok(data)) => data,
-                    Some(Err(_)) => break "read_failed",
-                    None => break "closed",
+            event = direct_event(&mut direct, flush_by) => {
+                let data = match event {
+                    DirectEvent::Packet(Some(Ok(data))) => data,
+                    DirectEvent::Packet(Some(Err(_))) => break "read_failed",
+                    DirectEvent::Packet(None) => break "closed",
+                    DirectEvent::WriteFailed => break "write_failed",
+                    DirectEvent::Flushed => {
+                        last_write = Some(Instant::now());
+                        flush_by = None;
+                        continue;
+                    }
                 };
                 if let Some(message) = journal.receive(data)? {
                     health.observe_video(&message, Instant::now());
@@ -681,11 +738,11 @@ async fn run(
                 if let Some(started) = started.take() {
                     let _ = started.send(());
                 }
-                health.byte_progress = direct.rx_progress();
+                health.byte_progress = receive_progress(&direct);
                 deadline = Instant::now() + SILENCE;
                 continue;
             }
-            msg = outgoing.recv(), if writes.is_empty() => {
+            msg = outgoing.recv(), if writable => {
                 let data = msg.context("desktop closed")?;
                 let Some(frame) = journal.record(data.clone(), backup) else {
                     oversized = Some(data);
@@ -696,7 +753,7 @@ async fn run(
             }
             _ = tokio::time::sleep_until(health.next_check(deadline)), if backup => {
                 let now = Instant::now();
-                if health.observe_bytes(direct.rx_progress(), now) {
+                if health.observe_bytes(receive_progress(&direct), now) {
                     deadline = now + SILENCE;
                 } else if now >= deadline {
                     break "no_progress";
@@ -713,10 +770,10 @@ async fn run(
             }
             _ = tick.tick() => {
                 let now = Instant::now();
-                if health.observe_bytes(direct.rx_progress(), now) {
+                if health.observe_bytes(receive_progress(&direct), now) {
                     deadline = now + SILENCE;
                 }
-                if !writes.is_empty() {
+                if !writable {
                     continue;
                 }
                 if backup && last_keep.elapsed() >= Duration::from_secs(12) {
@@ -732,17 +789,21 @@ async fn run(
                 envelope(HEARTBEAT, journal.delivered, &[])
             }
         };
-        // TCP send_bytes writes pre-encrypted frames. send_raw applies
-        // the freshly negotiated session keys and sequence counters.
-        if let Stream::WebRTC(rtc) = &direct {
-            let mut writer = rtc.clone();
-            writes.push(async move { writer.send_bytes(send).await });
-            continue;
+        match &mut direct {
+            Stream::WebRTC(rtc) => {
+                let mut writer = rtc.clone();
+                writes.push(async move { writer.send_bytes(send).await });
+            }
+            Stream::Tcp(tcp) => {
+                // The previous frame has already flushed. Feed encodes once
+                // without waiting for the peer's receive window to reopen.
+                if tcp.queue_desktop_frame(&send).await.is_err() {
+                    break "write_failed";
+                }
+                flush_by = Some(Instant::now() + SILENCE);
+            }
+            _ => bail!("unexpected direct transport"),
         }
-        if direct.send_raw(send.to_vec()).await.is_err() {
-            break "write_failed";
-        }
-        last_write = Some(Instant::now());
     };
     drop(writes);
     drop(direct);
@@ -953,6 +1014,107 @@ mod tests {
         (Stream::from(client, addr), Stream::from(server, peer))
     }
 
+    fn encrypted_duplex() -> (hbb_common::tcp::FramedStream, hbb_common::tcp::FramedStream) {
+        use hbb_common::{sodiumoxide::crypto::secretbox, tcp::FramedStream};
+        let address = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+        let (a, b) = tokio::io::duplex(256);
+        let mut producer = FramedStream::from(a, address);
+        let mut viewer = FramedStream::from(b, address);
+        let key = secretbox::gen_key();
+        producer.set_key(key.clone());
+        viewer.set_key(key);
+        (producer, viewer)
+    }
+
+    #[tokio::test]
+    async fn ready_reverse_input_cannot_extend_a_blocked_video_deadline() {
+        let (mut producer, mut viewer) = encrypted_duplex();
+        let video = vec![0x32; 65536];
+        producer.queue_desktop_frame(&video).await.unwrap();
+        assert!(producer.queue_desktop_frame(&video).await.is_err());
+        let mut stream = Stream::Tcp(producer);
+        viewer.send_raw(vec![1]).await.unwrap();
+        viewer.send_raw(vec![2]).await.unwrap();
+        assert!(matches!(
+            direct_event(&mut stream, Some(Instant::now() + STALL)).await,
+            DirectEvent::Packet(Some(Ok(data))) if data[..] == [1]
+        ));
+        assert!(matches!(
+            direct_event(&mut stream, Some(Instant::now())).await,
+            DirectEvent::WriteFailed
+        ));
+    }
+
+    #[tokio::test]
+    async fn tcp_video_backpressure_keeps_encrypted_input_and_frame_order() {
+        use hbb_common::futures::FutureExt;
+        let (mut producer, mut viewer) = encrypted_duplex();
+        // Retain the existing stream's framing and counters across the upgrade.
+        viewer.send_raw(b"preview".to_vec()).await.unwrap();
+        assert_eq!(producer.next().await.unwrap().unwrap(), b"preview"[..]);
+        let (mut standby, relay) = tcp_pair().await;
+        standby.send_raw(READY.to_vec()).await.unwrap();
+        let (tx, outgoing) = mpsc::channel(2);
+        let (incoming, mut rx) = mpsc::channel(2);
+        let (_samples, samples) = mpsc::channel(1);
+        let frame = Bytes::from(vec![0x32; 65536]);
+        tx.send(frame.clone()).await.unwrap();
+        let worker = tokio::spawn(run(
+            Stream::Tcp(producer),
+            relay,
+            outgoing,
+            incoming,
+            samples,
+            None,
+        ));
+
+        // Stop reading midway through the large frame. Its final bytes cannot
+        // fit until the viewer actively drains this 256-byte channel again.
+        timeout(STALL, async {
+            while viewer.read_buffer().is_empty() {
+                if let Some(data) = viewer.next().now_or_never() {
+                    assert_eq!(data.unwrap().unwrap()[0], HEARTBEAT);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for event in [b"down".as_slice(), b"up"] {
+            viewer
+                .send_raw(envelope(RECORD, 0, event).to_vec())
+                .await
+                .unwrap();
+            let received = timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .expect("input blocked behind a TCP video write")
+                .unwrap();
+            assert_eq!(received, event);
+        }
+        let video = timeout(STALL, viewer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(video[0], RECORD);
+        assert_eq!(&video[9..], frame.as_ref());
+        tx.send(Bytes::from_static(b"next")).await.unwrap();
+        timeout(STALL, async {
+            loop {
+                let data = viewer.next().await.unwrap().unwrap();
+                if data[0] == RECORD {
+                    assert_eq!(&data[9..], b"next");
+                    break;
+                }
+                assert_eq!(data[0], HEARTBEAT);
+            }
+        })
+        .await
+        .unwrap();
+        drop(rx);
+        assert!(timeout(STALL, worker).await.unwrap().unwrap().is_err());
+    }
+
     #[tokio::test]
     async fn lost_standby_marker_cannot_stall_the_first_direct_input() {
         let (mut viewer, mut host) = tcp_pair().await;
@@ -1109,6 +1271,13 @@ mod tests {
             .is_some());
         assert!(journal.pending.is_empty());
         assert_eq!(journal.sent, 1);
+        let held = Bytes::from_static(&[0xda, 0x02, 5, 2, 1, 0, 0, 0]);
+        let released = Bytes::from_static(&[0xda, 0x02, 5, 2, 0, 0, 0, 0]);
+        journal.record(held, true).unwrap();
+        journal.record(released.clone(), true).unwrap();
+        assert_eq!(journal.pending.len(), 1);
+        assert_eq!(journal.pending[0], (3, released));
+        assert!(journal.return_packet(true).len() > 9);
     }
 
     #[test]

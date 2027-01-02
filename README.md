@@ -51,7 +51,7 @@ sudo ./install-linux.sh --bin-dir ./bin --sidecar-dir ./sidecar --invite-file /p
 
 新版访客通过 ID 登录后，若首帧来自中继，双方启用 WebRTC 且允许直连时，DirectDesk 会在原会话中再次尝试 UDP 打洞。普通「连接」支持输入密码或由对方点击接受。选择「更多方式 → 请求对方确认」时，需先由对方接受，收到首帧后才会尝试访客直连。试连期间可以继续操作，成功后标签显示「直连」。两端都需升级。严格的 NAT、UDP 封锁或候选线路质量差时，会继续使用中继。
 
-**直连后掉线怎么办？** 两端都支持线路恢复时，访客从加密 TCP 中继切到 WebRTC 后，画面和输入走直连，原中继保持待命。若直连停顿，或连续三次实测中继明显更快，应用会在原标签页恢复中继画面，补送尚未确认的操作，再试直连。单独失去备用中继时仍可继续使用直连。两条线路同时失效时需要重新连接。
+**直连后掉线怎么办？** 两端都支持线路恢复时，访客从加密 TCP 中继切到 WebRTC 或 TCP 直连后，画面和输入走直连，原中继保持待命。若直连停顿，或连续三次实测中继明显更快，应用会在原标签页恢复中继画面，补送尚未确认的操作，再试直连。单独失去备用中继时仍可继续使用直连。两条线路同时失效时需要重新连接。
 
 **弱网下如何减少卡顿？** 双方会短暂等待乱序数据，再请求补发缺失的包。近期出现丢包时，发送端还会给密集数据加纠错包，帮助接收端在本地恢复单个丢包。
 
@@ -150,7 +150,7 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 
 **画质 → 真彩 4:4:4** 适合彩色文字、设计图和代码。开启后优先协商 VP9 或 AV1，请以菜单里的实际采样状态为准。关闭时恢复之前的编码偏好。Windows 被控端可在「代理与加速」调整 HDR 高光压缩，接收端以 SDR 显示。
 
-**手柄** 仅在已加密且获得键鼠权限的当前会话中工作。Windows 主控端使用 XInput，Linux 和 macOS 主控端使用 SDL2。选择「映射为键盘」后可自定义 A、B、X、Y，左摇杆对应 WASD。原生手柄透传需要被控端已具备可用的 Windows ViGEmBus 或 Linux uinput 权限。切换标签或窗口失焦会释放输入。
+**手柄** 仅在已加密且获得键鼠权限的当前会话中工作。Windows 主控端使用 XInput，Linux 和 macOS 主控端使用 SDL2。选择「映射为键盘」后可自定义 A、B、X、Y，左摇杆对应 WASD。原生手柄透传需要被控端已具备可用的 Windows ViGEmBus 或 Linux uinput 权限。两端使用新版时，按住按钮或摇杆可持续操作。切换标签、窗口失焦、拔出手柄或撤销权限会释放输入。中途断线后，被控端在最后一次更新的 700 毫秒后自动松键。
 
 **虚拟显示器** 可在支持 IDD 的 Windows 被控端通过「显示」添加或移除。Linux 无显示器工作站可安装桌面包和 Xvfb、xauth、xrandr、D-Bus、桌面会话组件，以空闲账号运行 `directdesk --check-virtual-display 2560x1440@120` 验证模式，再用 `directdesk --virtual-display 2560x1440@120` 启动临时桌面。支持 720p60、1080p60/120、1440p60/120 和 4K60。虚拟屏刷新率与远控帧率分别协商。注销临时桌面即可结束该会话。
 
@@ -166,6 +166,8 @@ Windows 和 Linux 用户使用系统 TUN 时，可在「代理与加速 → ID �
 ### Android 测试版
 
 ARM64 测试包使用独立应用标识 `org.directdesk.client`。核对摘要并安装后，在连接页输入、粘贴或选择最近连接的设备 ID，按提示输入访问密码或等待被控端确认。手机和电脑需使用同一 ID 服务。当前 Android 版本的验收范围为主控端 ID 连接、桌面画面和触控。私网配对和跨网开机助手使用桌面版。测试签名 APK 供预发布体验，切换到不同签名时需先卸载同应用标识的测试包。
+
+若电脑使用 Guest 安装包或已启用自建 ID 服务，在电脑端打开 **代理与加速 → 手机扫码配置**。在手机连接页点右上角扫码，可用相机或从相册选择图片。核对并确认后输入电脑 ID。二维码只包含当前 ID 服务器、首个中继和签名公钥，显示 60 秒。切换服务后先重启电脑端再扫码。登录仍需电脑端确认或密码。
 
 连接后点右下角触控板。单指移动，轻触单击，双指滚动，按住左键配合另一指拖动。快捷键栏支持 Esc、Tab、方向键和翻页键，滑动可找到复制、粘贴、全选、撤销和保存。连接 Mac 时自动使用 Cmd 组合键。收起或切到后台时自动松开按键。
 
@@ -202,7 +204,7 @@ Congestion, public relay policy, capture rate, codecs and display speed affect t
 
 **Low-latency display.** On the controlling computer, enable **代理与加速 → 低延迟显示** to try reducing the time between input and visible feedback. The default follows the active graphics driver. You can override it or restore automatic selection. Exit and reopen the main window after changing it. When enabled, the main window requests presentation without vertical sync. The driver or compositor may override that request. If you notice tearing or higher power use, clear the checkbox and reopen the main window.
 
-**Color and games.** Enable **画质 → 真彩 4:4:4** for fine color detail. Check the negotiated sampling mode before comparing results. Windows hosts can compress HDR highlights for SDR viewers. In **手柄**, select keyboard mapping or native forwarding for a secure, authorized desktop. Controllers use XInput on Windows and SDL2 on Linux and macOS. Native targets require an existing ViGEmBus on Windows or writable uinput on Linux.
+**Color and games.** Enable **画质 → 真彩 4:4:4** for fine color detail. Check the negotiated sampling mode before comparing results. Windows hosts can compress HDR highlights for SDR viewers. In **手柄**, select keyboard mapping or native forwarding for a secure, authorized desktop. Controllers use XInput on Windows and SDL2 on Linux and macOS. Native targets require an existing ViGEmBus on Windows or writable uinput on Linux. With updated peers, keyboard mappings support held buttons and stick directions. Switching tabs, losing focus, unplugging the controller or revoking permission releases the controls. After a disconnect the host releases keys 700 ms after the last update.
 
 **Virtual displays.** Windows hosts with an available IDD expose virtual monitor controls under **显示**. A headless Linux desktop with Xvfb, xauth, xrandr, D-Bus and a session manager can run `directdesk --check-virtual-display 1920x1080@120`, then `directdesk --virtual-display 1920x1080@120` from an idle account. Sign out of that desktop to stop it.
 
@@ -211,6 +213,8 @@ Congestion, public relay policy, capture rate, codecs and display speed affect t
 **Wake-on-LAN.** Keep power connected and enable wake in the target firmware and wired adapter. On the same LAN, open **我的设备 → 远程开机** and enter the target MAC address. For remote wake, pair the requesting computer with an always-on desktop helper on the target LAN. On the helper, select the requester and choose **设备设置**. Verify the device public key shown in **安全与访问**, register one fixed target MAC and select **允许此设备请求代发**. On the requester, select **通过此助手唤醒** next to the helper. The helper can revoke this grant independently of desktop login. Delivery confirms the local broadcast. Wait for the target to come online before connecting.
 
 **Android touchpad.** Open the lower-right touchpad in an active session. Move with one finger, scroll with two, hold the left button to drag and use the shortcut bar for navigation.
+
+**Phone setup.** On a desktop with an active Guest or self-hosted ID service, open **代理与加速 → 手机扫码配置**. Tap the scan button on the phone's connection page and use the camera or select an image. Check the details and confirm. The QR code shows the current ID server, first relay and verification key for 60 seconds. Restart the desktop after changing servers before sharing a new code. Host approval or a password is still required.
 
 **Android preview.** Install the verified ARM64 test APK and enter, paste or select a recent computer ID. Complete the host's normal approval or password challenge. Both devices must use the same ID server. This preview covers outgoing ID sessions, video and touch input. Pairing and wake helpers use the desktop application. An APK signed by another key requires removing the test build with the same application ID first.
 

@@ -69,6 +69,8 @@ Run `--id-mode ice-nat-alt --relay-delay-ms 50` to keep a 350 ms host path avail
 
 The 50 ms ICE check pacing follows RFC 8445 section 14.2 and the dual-stack test exercises the address-family interleaving described in RFC 8421. Port-block sampling and measured-RTT nomination are DirectDesk policies.
 
+The Linux ID quality test uses python3-pyzbar to decode the displayed phone configuration. It checks the exact field set and confirms the code disappears when hidden or after leaving the page. The simultaneous TCP modes measure recovery with new pixels from an animation marked only after the direct path is cut.
+
 Run each of the following ID modes with `--relay-delay-ms 50`. The test holds back the candidate preview until the first relayed frame is visible, then checks standby byte counts, two fresh video colors, mouse input and UDP counters on the expected interfaces.
 
 * `ice-nat-stride` gives the two routers opposite sequential port allocations. Three STUN destinations answer initial probes out of order. Both ends need a prediction from ordered samples on one socket to reach each other. `ice-nat-wide` uses steps of +30 and −20. `ice-nat-shift` offsets the next allocation by one port. `ice-nat-skip` consumes one extra allocation.
@@ -170,7 +172,7 @@ python3 scripts/package_android.py v0.1.0-alpha.9 --build 9 --test-signing --out
 
 The test signing flag requires a prerelease revision. For distribution, supply the local signing configuration in the generated Android project's `key.properties` and omit the flag. The packager verifies the APK signature, application ID, version, SDK, release mode, every ARM64 ELF header, and all license and notice bytes. Use a separate output directory from the desktop release manifest.
 
-To run the UI check, install the API 34 Google APIs x86_64 emulator image with ARM64 translation and allow the test account to open KVM. The Linux desktop test prerequisites also apply. The command creates an isolated network and PID namespace, a new AVD and a private ADB server. It installs the APK, checks that an empty ID is rejected, configures a signed test ID service, completes a password login, receives two distinct screen colors and checks taps on the receiver. The emulator uses its own temporary profile and exits after the test.
+For the UI check, install python3-qrcode and the API 34 Google APIs x86_64 emulator image with ARM64 translation and allow the test account to open KVM. The Linux desktop test prerequisites also apply. The command creates an isolated network and PID namespace, a new AVD and a private ADB server. It installs the APK, checks that an empty ID is rejected, imports a signed test directory through the gallery, checks both cancellation and confirmation, completes a password login, receives two distinct screen colors and checks taps on the receiver. The emulator uses its own temporary profile and exits after the test.
 
 ```sh
 python3 scripts/android_e2e.py <librustdesk-test-binary> <sidecar-dir> <arm64-apk>

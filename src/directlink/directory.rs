@@ -240,6 +240,27 @@ impl Directory {
         }
     }
 
+    /// Use the directory loaded for this process, never an unsaved editor
+    /// value or a private-network invitation.
+    #[cfg(feature = "native")]
+    pub fn active() -> Option<&'static Self> {
+        MANAGED_SERVER.get()
+    }
+
+    /// The phone's ID service dialog accepts a single relay and asks the
+    /// user to confirm. Keep this an allowlist independent of profile fields.
+    #[cfg(feature = "native")]
+    pub fn mobile_setup(&self) -> Option<String> {
+        self.validate().ok()?;
+        let payload = serde_json::json!({
+            "host": self.server,
+            "relay": self.relay_address(),
+            "key": self.key,
+            "api": "",
+        });
+        Some(format!("config={payload}"))
+    }
+
     // A profile is an indivisible option. A session must never combine a new
     // server with an old public key or saved passwords from another authority.
     #[cfg(feature = "native")]
@@ -442,6 +463,36 @@ mod tests {
         profile.relay.clear();
         assert!(profile.validate().is_ok());
         assert_eq!(profile.relay_address(), "[2001:db8::6]:22021");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn mobile_setup_only_shares_the_effective_directory_and_first_relay() {
+        let mut profile = Directory {
+            server: "id.example.org:22020".into(),
+            key: crate::encode64([5; 32]),
+            ..Default::default()
+        };
+        for (relays, expected) in [
+            ("", "id.example.org:22021"),
+            ("a.example.org:443,b.example.org:8443", "a.example.org:443"),
+        ] {
+            profile.relay = relays.into();
+            let code = profile.mobile_setup().unwrap();
+            let payload: serde_json::Value =
+                serde_json::from_str(code.strip_prefix("config=").unwrap()).unwrap();
+            assert_eq!(
+                payload,
+                json!({
+                    "host": profile.server, "relay": expected, "key": profile.key, "api": ""
+                })
+            );
+        }
+        profile.relay = "user@relay.example:443".into();
+        assert!(profile.mobile_setup().is_none());
+        profile.relay.clear();
+        profile.key = crate::encode64([2; 64]);
+        assert!(profile.mobile_setup().is_none());
     }
 
     #[test]

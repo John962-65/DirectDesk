@@ -3,6 +3,9 @@ use eframe::egui::{
     TextStyle, Ui,
 };
 
+use qrcodegen::{QrCode, QrCodeEcc};
+use std::time::{Duration, Instant};
+
 pub const ACCENT: Color32 = Color32::from_rgb(29, 97, 207);
 pub const INK: Color32 = Color32::from_rgb(21, 45, 80);
 pub const MUTED: Color32 = Color32::from_rgb(78, 102, 136);
@@ -147,6 +150,67 @@ pub fn label(ui: &mut Ui, title: &str) {
 
 pub fn note(ui: &mut Ui, message: impl Into<String>) {
     ui.label(RichText::new(message).color(MUTED).size(14.));
+}
+
+pub struct TimedQr {
+    code: QrCode,
+    until: Instant,
+}
+
+impl TimedQr {
+    pub fn new(text: &str) -> Option<Self> {
+        Some(Self {
+            code: QrCode::encode_text(text, QrCodeEcc::Medium).ok()?,
+            until: Instant::now() + Duration::from_secs(60),
+        })
+    }
+
+    pub fn show(ui: &mut Ui, slot: &mut Option<Self>, message: &str) {
+        let Some(Self { code, until }) = slot.as_ref() else {
+            return;
+        };
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            *slot = None;
+            return;
+        }
+        // Preserve a four-module quiet zone on each side. Align the module
+        // boundaries to physical pixels even at fractional display scaling.
+        let pixels = ui.ctx().pixels_per_point();
+        let side = (code.size() + 8) as f32;
+        let step = (ui.available_width().min(300.) * pixels / side)
+            .floor()
+            .max(1.)
+            / pixels;
+        let (rect, _) =
+            ui.allocate_exact_size(egui::Vec2::splat(side * step), egui::Sense::hover());
+        let start = egui::pos2(
+            (rect.min.x * pixels).round() / pixels,
+            (rect.min.y * pixels).round() / pixels,
+        );
+        ui.painter().rect_filled(rect, 0, Color32::WHITE);
+        for y in 0..code.size() {
+            for x in 0..code.size() {
+                if code.get_module(x, y) {
+                    let point = start + egui::vec2((x + 4) as f32, (y + 4) as f32) * step;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(point, egui::Vec2::splat(step)),
+                        0,
+                        Color32::BLACK,
+                    );
+                }
+            }
+        }
+        note(
+            ui,
+            format!(
+                "{message}，{} 秒后隐藏",
+                remaining.as_secs_f32().ceil() as u64
+            ),
+        );
+        ui.ctx()
+            .request_repaint_after(remaining.min(Duration::from_secs(1)));
+    }
 }
 
 pub fn primary(ui: &mut Ui, title: &str) -> egui::Response {

@@ -91,6 +91,7 @@ pub struct Settings {
     acceleration: Value,
     directory: Option<(engine::native::Directory, bool)>,
     editing_directory: bool,
+    mobile_qr: Option<theme::TimedQr>,
     restart_directory: bool,
     directory_error: Option<&'static str>,
     signaling: Signaling,
@@ -351,7 +352,12 @@ impl Settings {
         self.directory = serde_json::from_value(data).ok();
     }
 
+    pub fn hide_mobile_qr(&mut self) {
+        self.mobile_qr = None;
+    }
+
     pub fn directory_saved(&mut self) {
+        self.hide_mobile_qr();
         self.restart_directory = true;
         self.editing_directory = false;
         self.directory = None;
@@ -368,6 +374,8 @@ impl Settings {
             theme::note(ui, "设置已保存。重启后台服务和客户端后生效，也可重启设备。");
         }
         if !self.editing_directory {
+            let active =
+                engine::native::Directory::active().filter(|_| !self.restart_directory && !busy);
             ui.horizontal_wrapped(|ui| {
                 ui.label(if *custom {
                     "已选择自建服务"
@@ -376,16 +384,40 @@ impl Settings {
                 });
                 if ui.button("自定义 ID 与中继").clicked() {
                     self.editing_directory = true;
+                    self.mobile_qr = None;
                     self.directory_error = None;
+                }
+                if let Some(current) = active {
+                    if self.mobile_qr.is_some() {
+                        if ui.button("隐藏配置码").clicked() {
+                            self.mobile_qr = None;
+                        }
+                    } else if ui.button("手机扫码配置").clicked() {
+                        self.mobile_qr = current
+                            .mobile_setup()
+                            .and_then(|text| theme::TimedQr::new(&text));
+                    }
                 }
                 if *custom
                     && ui
                         .add_enabled(!busy, egui::Button::new("恢复默认配置"))
                         .clicked()
                 {
+                    self.mobile_qr = None;
                     backend.submit("save_directory", Action::SaveDirectory(None));
                 }
             });
+            if self.mobile_qr.is_some() {
+                theme::note(
+                    ui,
+                    "在手机连接页点右上角扫码并核对服务器。连接电脑时仍需授权。",
+                );
+                theme::TimedQr::show(
+                    ui,
+                    &mut self.mobile_qr,
+                    "仅含 ID 服务器、首个中继和验证公钥",
+                );
+            }
             return;
         }
         theme::note(

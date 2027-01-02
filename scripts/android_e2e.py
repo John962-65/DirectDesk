@@ -1,6 +1,8 @@
 """Test an ARM64 controller APK against an isolated Linux desktop and ID server."""
 import argparse
 import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import re
@@ -44,9 +46,9 @@ def emulator(width, height, density):
 avd.ini.displayname=DirectDeskTest
 abi.type=x86_64
 hw.cpu.arch=x86_64
-hw.cpu.ncore=6
+hw.cpu.ncore=4
 hw.keyboard=yes
-hw.ramSize=4096
+hw.ramSize=2304
 hw.gpu.enabled=yes
 hw.gpu.mode=swiftshader_indirect
 hw.lcd.width={width}
@@ -160,8 +162,7 @@ def start_app():
 
 
 def configure(authority):
-    # This AVD has only a loopback route and a fresh app profile. Set its
-    # test directory and public verification key before opening the ID page.
+    # Forward only the two fixture ports into this loopback-only AVD.
     shell("am", "force-stop", APP)
     adb("root")
     time.sleep(2)
@@ -173,17 +174,60 @@ def configure(authority):
     profile = "/data/data/" + APP + "/app_flutter/"
     owner = shell("stat", "-c", "%u", profile)
     assert owner.isdecimal() and int(owner) >= 10000
-    settings = {
-        "DirectDesk2.toml": (f'custom-rendezvous-server = "127.0.0.1:{authority["port"]}"\n'
-                             f'key = "{authority["authority"]}"\n'),
-        "DirectDesk_local.toml": 'touch-mode = "Y"\n',
+    path = profile + "DirectDesk_local.toml"
+    adb("shell", "-T", "cat > " + path, data=b'[options]\ntouch-mode = "Y"\n')
+    shell("chown", owner + ":" + owner, path)
+    shell("chmod", "600", path)
+    shell("restorecon", path)
+    review_setup(authority, profile + "DirectDesk2.toml")
+
+
+def review_setup(authority, profile):
+    import qrcode
+
+    # The AVD has no camera. Exercise the same QR parser via Android's
+    # image picker, with just one image in the disposable photo library.
+    data = {
+        "api": "",
+        "host": f'127.0.0.1:{authority["port"]}',
+        "key": authority["authority"],
+        "relay": f'127.0.0.1:{authority["relay"]}',
     }
-    for name, values in settings.items():
-        path = profile + name
-        adb("shell", "-T", "cat > " + path, data=("[options]\n" + values).encode())
-        shell("chown", owner + ":" + owner, path)
-        shell("chmod", "600", path)
-        shell("restorecon", path)
+    raw = "config=" + json.dumps(data, separators=(",", ":"))
+    image = io.BytesIO()
+    qrcode.make(raw).convert("RGB").save(image, format="PNG")
+    picture = "/sdcard/Pictures/DirectDesk-setup.png"
+    adb("shell", "-T", "cat > " + picture, data=image.getvalue())
+    shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + picture)
+    shell("pm", "grant", APP, "android.permission.CAMERA")
+    start_app()
+
+    def thumbnail():
+        return next((n for n in nodes("com.google.android.providers.media.module")
+                     if n["resource-id"].endswith("/icon_thumbnail")), None)
+
+    def review():
+        return any(data["host"] in n.get("text", "") for n in nodes())
+
+    def accepted():
+        stored = adb("exec-out", "cat", profile, check=False)
+        return all(data[field].encode() in stored for field in ("host", "relay", "key"))
+
+    for confirm in (False, True):
+        activate(wait("open scanner", lambda: control("扫码配置 ID 服务")))
+        activate(wait("open photo picker", lambda: control("从相册选择配置码")))
+        activate(wait("select setup code", thumbnail))
+        wait("review imported ID server", review)
+        assert not accepted(), "server changed before user confirmation"
+        actions = ("确定", "OK") if confirm else ("取消", "Cancel")
+        activate(wait("server review action", lambda: next(
+            (n for n in nodes() if (n.get("content-desc") or n.get("text")) in actions), None)))
+        wait("close server review", lambda: not review())
+        if confirm:
+            wait("confirmed ID directory", accepted)
+        else:
+            assert not accepted(), "server changed after cancelling"
+    print("PASS Android QR setup, cancel preserved settings, explicit approval saved the directory", flush=True)
 
 
 def dismiss_fullscreen_guide():

@@ -6,7 +6,7 @@ use crate::theme;
 use eframe::egui::{self, Context, Modifiers, Ui};
 use engine::{
     flutter_ffi as api,
-    native::gamepad::{self, Report},
+    native::gamepad::{self, Report, Snapshot, KEYS},
 };
 use source::Source;
 use std::time::{Duration, Instant};
@@ -20,10 +20,6 @@ enum Mode {
     Native,
 }
 
-const KEYS: [&str; 19] = [
-    "SPACE", "ENTER", "ESCAPE", "TAB", "LEFT", "RIGHT", "UP", "DOWN", "A", "D", "W", "S", "J", "K",
-    "L", "E", "Q", "F", "R",
-];
 const PRESET: [usize; 4] = [0, 2, 12, 13];
 
 #[derive(Default)]
@@ -31,8 +27,8 @@ pub(super) struct Controller {
     mode: Mode,
     source: Option<Source>,
     next: Option<Instant>,
-    last: Option<(Report, Instant)>,
-    keys: u32,
+    last: Option<(Snapshot, Instant)>,
+    pub held_keys: bool,
     mapping: Option<[usize; 4]>,
     pub supported: bool,
     disconnected: bool,
@@ -101,6 +97,9 @@ impl Controller {
                 theme::note(ui, "仅控制当前会话，离开窗口会释放按键。");
             }
             if mode == Mode::Keys {
+                if !self.held_keys {
+                    theme::note(ui, "远端使用兼容按键模式，升级远端可支持长按。");
+                }
                 let mapping = self.mapping.get_or_insert_with(|| {
                     let saved = api::main_get_local_option("directdesk-controller-keys".into()).0;
                     parse_mapping(&saved).unwrap_or(PRESET)
@@ -110,10 +109,10 @@ impl Controller {
                 theme::note(ui, "左摇杆 WASD · 十字键方向键 · LB / RB 对应 Q / E");
                 for (index, name) in ["A", "B", "X", "Y"].iter().enumerate() {
                     egui::ComboBox::from_label(*name)
-                        .selected_text(KEYS[mapping[index]])
+                        .selected_text(KEYS[mapping[index]].0)
                         .show_ui(ui, |ui| {
-                            for (i, key) in KEYS.iter().enumerate() {
-                                ui.selectable_value(&mut mapping[index], i, *key);
+                            for (i, &(key, _)) in KEYS.iter().enumerate() {
+                                ui.selectable_value(&mut mapping[index], i, key);
                             }
                         });
                 }
@@ -123,16 +122,17 @@ impl Controller {
                 if previous != *mapping {
                     api::main_set_local_option(
                         "directdesk-controller-keys".into(),
-                        mapping.map(|i| KEYS[i]).join(","),
+                        mapping.map(|i| KEYS[i].0).join(","),
                     );
                 }
             }
         });
     }
 
-    fn update_keys(&mut self, id: Uuid, next: u32) {
-        for (i, name) in KEYS.iter().enumerate() {
-            if (self.keys ^ next) & (1 << i) != 0 {
+    fn compatibility_keys(id: Uuid, previous: u32, next: u32) {
+        for (i, &(name, _)) in KEYS.iter().enumerate() {
+            if (previous ^ next) & (1 << i) != 0 {
+                let name = if name == "ENTER" { "RETURN" } else { name };
                 input::key(
                     id,
                     &format!("VK_{name}"),
@@ -141,15 +141,20 @@ impl Controller {
                 );
             }
         }
-        self.keys = next;
     }
 
     pub fn release(&mut self, id: Uuid) {
-        if self.last.take().is_some() && self.mode == Mode::Native {
-            gamepad::send(id, None);
-        }
-        if self.keys != 0 {
-            self.update_keys(id, 0);
+        match self.last.take() {
+            Some((Snapshot::Keys(mask), _)) if !self.held_keys => {
+                Self::compatibility_keys(id, mask, 0);
+            }
+            Some((Snapshot::Keys(_), _)) => {
+                gamepad::send(id, Some(Snapshot::Keys(0)));
+            }
+            Some((Snapshot::Native(_), _)) => {
+                gamepad::send(id, None);
+            }
+            None => {}
         }
     }
 
@@ -175,18 +180,41 @@ impl Controller {
             self.release(id);
             return;
         };
+        let snapshot = match self.mode {
+            Mode::Native if self.supported => Snapshot::Native(report),
+            Mode::Keys => {
+                let mask = mapped(report, self.mapping.unwrap_or(PRESET));
+                if mask == 0 {
+                    self.release(id);
+                    return;
+                }
+                Snapshot::Keys(mask)
+            }
+            _ => {
+                self.release(id);
+                return;
+            }
+        };
+        // Compare the mapped state, not raw analog noise. An unchanged
+        // direction still renews its lease while the stick is held.
         if self.last.is_some_and(|(old, at)| {
-            old == report && now.duration_since(at) < Duration::from_millis(150)
+            old == snapshot && now.duration_since(at) < Duration::from_millis(150)
         }) {
             return;
         }
-        self.last = Some((report, now));
-        match self.mode {
-            Mode::Native if self.supported => {
-                gamepad::send(id, Some(report));
+        if let Snapshot::Keys(mask) = snapshot {
+            if !self.held_keys {
+                let previous = match self.last {
+                    Some((Snapshot::Keys(previous), _)) => previous,
+                    _ => 0,
+                };
+                Self::compatibility_keys(id, previous, mask);
+                self.last = Some((snapshot, now));
+                return;
             }
-            Mode::Keys => self.update_keys(id, mapped(report, self.mapping.unwrap_or(PRESET))),
-            _ => self.release(id),
+        }
+        if gamepad::send(id, Some(snapshot)) {
+            self.last = Some((snapshot, now));
         }
     }
 }
@@ -196,7 +224,7 @@ fn parse_mapping(saved: &str) -> Option<[usize; 4]> {
     let mut keys = [0; 4];
     for key in &mut keys {
         let name = names.next()?;
-        *key = KEYS.iter().position(|&k| k == name)?;
+        *key = KEYS.iter().position(|&(k, _)| k == name)?;
     }
     names.next().is_none().then_some(keys)
 }

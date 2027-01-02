@@ -269,8 +269,9 @@ impl Session {
                 self.displays =
                     serde_json::from_value(event_data(&event, "displays")).unwrap_or_default();
                 if name == "peer_info" {
-                    self.controller.supported =
-                        event_data(&event, "platform_additions")["directdesk_gamepad"] == 1;
+                    let capabilities = event_data(&event, "platform_additions");
+                    self.controller.supported = capabilities["directdesk_gamepad"] == 1;
+                    self.controller.held_keys = capabilities["directdesk_gamepad_keys"] == 2;
                     self.current = text(&event, "current_display").parse().unwrap_or(0);
                     self.cursor.embedded = event_data(&event, "displays")
                         .get(self.current)

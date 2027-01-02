@@ -227,6 +227,7 @@ impl App {
         self.sync_active_session();
         self.home.hide_password();
         self.devices.hide_invite();
+        self.settings.hide_mobile_qr();
     }
 
     // A file tab can borrow the drop target of its already-authorized desktop.
@@ -295,6 +296,7 @@ impl App {
     fn navigate(&mut self, page: Page) {
         self.home.hide_password();
         self.devices.hide_invite();
+        self.settings.hide_mobile_qr();
         self.settings.clear_password();
         self.page = page;
         self.next_refresh = Instant::now();
@@ -591,6 +593,7 @@ impl eframe::App for App {
         if !ctx.input(|i| i.focused) {
             self.home.hide_password();
             self.devices.hide_invite();
+            self.settings.hide_mobile_qr();
         }
         let video = self
             .active

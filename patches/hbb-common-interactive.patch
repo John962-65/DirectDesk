@@ -33,3 +33,23 @@ diff --git a/src/webrtc.rs b/src/webrtc.rs
      pub fn detach_desktop(&mut self) {
          self.desktop = None;
      }
+diff --git a/src/tcp.rs b/src/tcp.rs
+--- a/src/tcp.rs
++++ b/src/tcp.rs
+@@ -205,5 +205,16 @@
+             msg = key.enc(&msg);
+         }
+         self.send_bytes(bytes::Bytes::from(msg)).await?;
++        Ok(())
++    }
++
++    /// Stage one authenticated record for the desktop's duplex I/O loop.
++    /// The caller must flush it before queuing the next record.
++    pub async fn queue_desktop_frame(&mut self, msg: &[u8]) -> ResultType<()> {
++        if !self.0.write_buffer().is_empty() {
++            bail!("previous desktop frame still pending");
++        }
++        let key = self.2.as_mut().context("unsecured desktop transport")?;
++        self.0.feed(Bytes::from(key.enc(msg))).await?;
+         Ok(())
+     }

@@ -411,6 +411,66 @@ Gtk.main()
     print("PASS remote keyboard text, tab, escape, navigation and editing", flush=True)
 
 
+def check_controller(screen, win, remote_display):
+    """Check held keys on the receiver X server, including lease renewal."""
+    import ctypes as ct
+
+    assert remote_display == ":70" and Path.home() == Path("/tmp/session")
+    state = Path.home() / "pad-state"
+    lib = ct.CDLL("libX11.so.6")
+    lib.XOpenDisplay.restype = ct.c_void_p
+    display = ct.c_void_p(lib.XOpenDisplay(remote_display.encode()))
+    assert display.value
+
+    def held(symbol):
+        code = lib.XKeysymToKeycode(display, ct.c_ulong(ord(symbol)))
+        assert 8 <= code <= 255
+        bitmap = (ct.c_ubyte * 32)()
+        lib.XQueryKeymap(display, bitmap)
+        return bool(bitmap[code // 8] & (1 << (code % 8)))
+
+    def expect(label, symbol, pressed):
+        screen.wait(label, lambda: held(symbol) == pressed, timeout=5, interval=0.02)
+
+    def mode(name):
+        screen.focus_editor(win, "手柄")
+        screen.focus_editor(win, name)
+        if screen.find("映射为键盘"):
+            screen.focus_editor(win, "手柄")
+        screen.wait("closed gamepad menu", lambda: not screen.find("映射为键盘"), timeout=5)
+
+    try:
+        state.write_text("0")
+        mode("映射为键盘")
+        for action, symbol in (("a", " "), ("j", "j"), ("d", "d"), ("e", "e")):
+            assert not held(symbol)
+            state.write_text(action)
+            expect("mapped button down " + action, symbol, True)
+            # A stick position must survive more than one 700 ms lease.
+            time.sleep(1.1 if action == "d" else 0.2)
+            assert held(symbol), "mapped key did not stay down"
+            state.write_text("0")
+            expect("mapped button up " + action, symbol, False)
+        state.write_text("j")
+        expect("held J", "j", True)
+        run(["xdotool", "windowminimize", "--sync", win])
+        expect("window focus loss", "j", False)
+        state.write_text("0")
+        run(["xdotool", "windowmap", "--sync", win, "windowactivate", "--sync", win])
+        state.write_text("d")
+        expect("stick D", "d", True)
+        state.write_text("x")
+        expect("unplugged stick", "d", False)
+        state.write_text("a")
+        expect("reconnected A", " ", True)
+        mode("关闭")
+        expect("disabled gamepad", " ", False)
+    finally:
+        state.unlink(missing_ok=True)
+        lib.XCloseDisplay(display)
+    print("PASS gamepad mapped holds, focus loss, hotplug and disable on the receiver", flush=True)
+
+
 def receiver_dimensions(remote_display):
     text = run(["xrandr", "--query"], env=dict(os.environ, DISPLAY=remote_display))
     match = re.search(rb"current (\d+) x (\d+)", text)
@@ -1389,6 +1449,13 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             local_home.mkdir()
             (local_home / "Downloads").mkdir()
             env["HOME"] = str(local_home)
+        if id_mode == "native":
+            # The viewer loads the fixture only inside this disposable namespace.
+            pad = root / "controller"
+            pad.mkdir()
+            run(["gcc", "-std=c11", "-fPIC", "-shared", "-Wall", "-Werror",
+                 HERE.parent / "fixtures/controller.c", "-o", pad / "libSDL2-2.0.so.0"])
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(pad), env.get("LD_LIBRARY_PATH")]))
         activate_accessibility()
         if managed:
             stale = client_config / "directdesk" / "DirectDesk2.toml"
@@ -1453,6 +1520,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             edit_relay(f'{directory}:1, {directory}:{authority["relay"]}, {directory}:1')
             screen.click("保存 ID 与中继")
             screen.see("已选择自建服务")
+            assert not screen.find("手机扫码配置"), "restart required before sharing a new directory"
             run(["xdotool", "windowactivate", "--sync", win, "key", "alt+F4"])
             assert client.wait(timeout=20) == 0
             client = background(stack, [*client_ns, app / "directdesk"], env)
@@ -1462,6 +1530,28 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
             screen.see("输入对方 ID")
             screen.click("代理与加速")
             assert low_latency_checked() and not screen.find(restart_hint)
+            from pyzbar.pyzbar import ZBarSymbol, decode
+
+            def scanned():
+                return decode(screen.screenshot(), symbols=[ZBarSymbol.QRCODE])
+
+            screen.click("手机扫码配置")
+            screen.see("仅含 ID 服务器")
+            codes = screen.wait("rendered mobile setup", scanned, timeout=6)
+            assert len(codes) == 1 and codes[0].data.startswith(b"config=")
+            assert json.loads(codes[0].data[7:]) == {
+                "host": f'{directory}:{authority["port"]}', "relay": f"{directory}:1",
+                "key": authority["authority"], "api": "",
+            }
+            screen.click("隐藏配置码")
+            screen.wait("code cleared", lambda: not scanned(), timeout=5)
+            screen.click("手机扫码配置")
+            screen.see("隐藏配置码")
+            screen.click("远程控制", exact=True)
+            screen.click("代理与加速")
+            screen.see("手机扫码配置")
+            assert not scanned()
+            print("PASS rendered phone configuration, first relay, manual hide and page change", flush=True)
             screen.click("低延迟显示", exact=True)
             screen.see(restart_hint)
             assert not low_latency_checked()
@@ -1859,13 +1949,25 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                     assert screen.find("直连", exact=True)
                     print("PASS desktop remained direct after losing standby", flush=True)
                 if id_mode in TCP_MODES:
-                    for side in ("client", "host"):
-                        if over_v6:
-                            run(["ip", "netns", "exec", side, "nft", "insert", "rule",
-                                 "inet", "lab", "input", "iifname", "path0", "ip6", "nexthdr", "tcp", "drop"])
-                        else:
-                            run(["ip", "netns", "exec", "gw-" + side, "nft", "insert", "rule",
-                                 "ip", "fixture", "direct", "ip", "protocol", "tcp", "drop"])
+                    from video_bench import animation, recovery_marker
+                    with recovery_marker(win) as painted, animation(640, 480, display=remote_display, hz=60) as mark:
+                        time.sleep(0.8)
+                        assert not painted(), "motion marker visible before TCP loss"
+                        started = time.monotonic()
+                        for side in ("client", "host"):
+                            if over_v6:
+                                run(["ip", "netns", "exec", side, "nft", "insert", "rule",
+                                     "inet", "lab", "input", "iifname", "path0", "ip6", "nexthdr", "tcp", "drop"])
+                            else:
+                                run(["ip", "netns", "exec", "gw-" + side, "nft", "insert", "rule",
+                                     "ip", "fixture", "direct", "ip", "protocol", "tcp", "drop"])
+                        mark()
+                        screen.wait("TCP video resumed after blackout", painted, timeout=6, interval=0.002)
+                        first = time.monotonic() - started
+                        screen.wait("full TCP recovery marker", lambda: frame_hits(
+                            screen.sample()[1], (65, 90, 226)) > 280, timeout=6, interval=0.008)
+                        print(f"RECOVERY {id_mode} first_ms={first * 1000:.1f} "
+                              f"full_ms={(time.monotonic() - started) * 1000:.1f}", flush=True)
                     screen.wait("recover after direct TCP loss", lambda: screen.find("中继", exact=True), timeout=8)
                     check_pointer("TCP recovery")
                     assert windows() == [win] and relay_active()
@@ -2069,6 +2171,7 @@ def private(binary, bundle, managed, id_mode, outage, video, relay_delay_ms, vid
                 assert run(["ss", "-Hnt", "state", "established", "sport", "=", f':{authority["direct"]}']).strip()
                 screen.see("直连")
                 check_pointer()
+                check_controller(screen, win, remote_display)
                 check_keyboard(screen, win, remote_display)
                 screen.click("首页", exact=True)
                 screen.see("输入对方 ID")
